@@ -108,10 +108,10 @@ impl SculptEq {
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let v = [
-                self.low_cut.next(),
-                self.mid_freq.next(),
-                self.mid_gain.next(),
-                self.high_cut.next(),
+                self.low_cut.tick(),
+                self.mid_freq.tick(),
+                self.mid_gain.tick(),
+                self.high_cut.tick(),
             ];
             if v != self.last {
                 self.update_coeffs(v);

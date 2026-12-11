@@ -7,7 +7,7 @@
 // future-incompat lint on newer rustc; nothing in our code triggers it.
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
-use fraility_dsp::WallEngine;
+use fraility_dsp::{EngineParams, Transport, WallEngine};
 use nih_plug::prelude::*;
 use nih_plug_egui::{
     create_egui_editor,
@@ -22,6 +22,8 @@ const RAILING: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEB);
 pub struct FrailitySynth {
     params: Arc<FrailitySynthParams>,
     engine: WallEngine,
+    /// Phase 3 maps the nih-plug params onto this every block.
+    engine_params: EngineParams,
 }
 
 #[derive(Params)]
@@ -43,6 +45,7 @@ impl Default for FrailitySynth {
         Self {
             params: Arc::new(FrailitySynthParams::default()),
             engine: WallEngine::new(),
+            engine_params: EngineParams::default(),
         }
     }
 }
@@ -81,7 +84,7 @@ impl Plugin for FrailitySynth {
                     .show(ctx, |ui| {
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                RichText::new("FRAILITY SYNTH — phase 1")
+                                RichText::new("FRAILITY SYNTH — phase 2")
                                     .monospace()
                                     .size(18.0)
                                     .color(RAILING),
@@ -96,12 +99,13 @@ impl Plugin for FrailitySynth {
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        _context: &mut impl InitContext<Self>,
+        context: &mut impl InitContext<Self>,
     ) -> bool {
         self.engine.initialize(
             buffer_config.sample_rate,
             buffer_config.max_buffer_size as usize,
         );
+        context.set_latency_samples(self.engine.latency_samples());
         true
     }
 
@@ -117,15 +121,27 @@ impl Plugin for FrailitySynth {
     ) -> ProcessStatus {
         // Drain note events; voices arrive in Phase 3.
         while context.next_event().is_some() {}
+        let transport = host_transport(context.transport());
 
         let channels = buffer.as_slice();
         for channel in channels.iter_mut() {
             channel.fill(0.0);
         }
         if let [left, right, ..] = channels {
-            self.engine.process_stereo(left, right);
+            // Phase 3 passes the Dry Synth / Raw Noise tap here; until the
+            // voices exist the (silent) input copy stands in for it.
+            self.engine
+                .process_block(left, right, None, &self.engine_params, &transport);
         }
         ProcessStatus::Normal
+    }
+}
+
+fn host_transport(t: &nih_plug::prelude::Transport) -> Transport {
+    Transport {
+        playing: t.playing,
+        tempo_bpm: t.tempo,
+        pos_beats: t.pos_beats(),
     }
 }
 

@@ -252,12 +252,12 @@ impl Dirt {
     fn process_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
         let dry_l = sanitize(in_l, INPUT_LIMIT);
         let dry_r = sanitize(in_r, INPUT_LIMIT);
-        let drive = self.drive.next();
-        let crush = self.crush.next();
-        let mix = self.mix.next();
-        let offset = self.offset.next();
-        let analog_fade = self.analog_fade.next();
-        let digital_fade = self.digital_fade.next();
+        let drive = self.drive.tick();
+        let crush = self.crush.tick();
+        let mix = self.mix.tick();
+        let offset = self.offset.tick();
+        let analog_fade = self.analog_fade.tick();
+        let digital_fade = self.digital_fade.tick();
         self.r_delay.push(dry_r);
 
         if drive == 0.0 && crush == 0.0 {

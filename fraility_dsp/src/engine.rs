@@ -1,0 +1,540 @@
+//! The Wall Engine: the fixed shared chain
+//! `Dirt 1 -> Lush Reverb -> Sculpt EQ -> Dirt 2 -> Chop Sequencer -> Mix Pocket`.
+//!
+//! Input is sanitized (NaN/inf become silence, then a hard clamp to ±64) before
+//! anything else touches it. The Drop tap enters at the Chop Sequencer:
+//! plugins either pass their own tap (synth: Dry Synth / Raw Noise) or `None`
+//! to use a copy of the engine input (FX: Dry Input).
+
+use crate::chop::ChopSequencer;
+use crate::dirt::Dirt;
+use crate::params::{EngineParams, StepMode, Transport};
+use crate::pocket::MixPocket;
+use crate::reverb::LushReverb;
+use crate::sculpt::SculptEq;
+use crate::util::{param01, sanitize, Smoother};
+
+/// Every input (and drop tap) sample is clamped to this magnitude.
+pub const INPUT_LIMIT: f32 = 64.0;
+const MASTER_SMOOTH_MS: f32 = 20.0;
+
+/// What the UI needs to know about the block just processed.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EngineReport {
+    /// Chop Sequencer step (0..16) at the end of the block.
+    pub step: u8,
+    pub step_mode: StepMode,
+    /// Safety limiter gain reduction at the end of the block, positive dB.
+    pub gain_reduction_db: f32,
+    /// Absolute output peak per channel over the block.
+    pub peak: [f32; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct WallEngine {
+    sample_rate: f32,
+    max_block: usize,
+    dirt1: Dirt,
+    reverb: LushReverb,
+    sculpt: SculptEq,
+    dirt2: Dirt,
+    chop: ChopSequencer,
+    pocket: MixPocket,
+    dry: [Vec<f32>; 2],
+    drop: [Vec<f32>; 2],
+    master_mix: Smoother,
+    needs_snap: bool,
+}
+
+impl Default for WallEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WallEngine {
+    pub const DEFAULT_SAMPLE_RATE: f32 = 44_100.0;
+    pub const DEFAULT_MAX_BLOCK: usize = 512;
+
+    pub fn new() -> Self {
+        let mut e = Self {
+            sample_rate: Self::DEFAULT_SAMPLE_RATE,
+            max_block: Self::DEFAULT_MAX_BLOCK,
+            dirt1: Dirt::new(),
+            reverb: LushReverb::new(),
+            sculpt: SculptEq::new(),
+            dirt2: Dirt::new(),
+            chop: ChopSequencer::new(),
+            pocket: MixPocket::new(),
+            dry: Default::default(),
+            drop: Default::default(),
+            master_mix: Smoother::new(1.0),
+            needs_snap: true,
+        };
+        e.initialize(Self::DEFAULT_SAMPLE_RATE, Self::DEFAULT_MAX_BLOCK);
+        e
+    }
+
+    /// Called from the plugin's `initialize()` (not real-time). Allocates
+    /// every delay line, reverb tank, stutter ring and scratch buffer.
+    pub fn initialize(&mut self, sample_rate: f32, max_block: usize) {
+        self.sample_rate = if sample_rate.is_finite() && sample_rate >= 1_000.0 {
+            sample_rate.min(1_536_000.0)
+        } else {
+            Self::DEFAULT_SAMPLE_RATE
+        };
+        self.max_block = max_block.clamp(1, 1 << 16);
+        let sr = self.sample_rate;
+        self.dirt1.initialize(sr);
+        self.reverb.initialize(sr);
+        self.sculpt.initialize(sr);
+        self.dirt2.initialize(sr);
+        self.chop.initialize(sr);
+        self.pocket.initialize(sr);
+        for buf in self.dry.iter_mut().chain(self.drop.iter_mut()) {
+            *buf = vec![0.0; self.max_block];
+        }
+        self.master_mix.set_time(MASTER_SMOOTH_MS, sr);
+        self.reset();
+    }
+
+    /// Clears all internal state (tails, ring buffers, envelopes).
+    pub fn reset(&mut self) {
+        self.dirt1.reset();
+        self.reverb.reset();
+        self.sculpt.reset();
+        self.dirt2.reset();
+        self.chop.reset();
+        self.pocket.reset();
+        self.needs_snap = true;
+    }
+
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
+    pub fn max_block(&self) -> usize {
+        self.max_block
+    }
+
+    /// Latency added by the safety limiter lookahead.
+    pub fn latency_samples(&self) -> u32 {
+        self.pocket.latency() as u32
+    }
+
+    /// Samples that needed the limiter's last-resort hard clamp (should stay 0).
+    pub fn limiter_clamp_hits(&self) -> u64 {
+        self.pocket.limiter().clamp_hits()
+    }
+
+    /// Processes one stereo block in place. If the slices differ in length,
+    /// only the common prefix is touched. Blocks longer than `max_block` are
+    /// split internally. A drop tap shorter than the block reads as silence.
+    pub fn process_block(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        drop_tap: Option<(&[f32], &[f32])>,
+        params: &EngineParams,
+        transport: &Transport,
+    ) -> EngineReport {
+        self.dirt1.set_params(&params.dirt1);
+        self.reverb.set_params(&params.reverb);
+        self.sculpt.set_params(&params.sculpt);
+        self.dirt2.set_params(&params.dirt2);
+        self.chop.set_params(&params.chop);
+        self.pocket.set_params(&params.pocket);
+        self.master_mix.set_target(param01(params.master_mix));
+        if self.needs_snap {
+            self.needs_snap = false;
+            self.master_mix.snap_to_target();
+        }
+        self.chop.sync(transport);
+
+        let n = left.len().min(right.len());
+        let mut peak = [0.0_f32; 2];
+        let mut offset = 0;
+        while offset < n {
+            let len = (n - offset).min(self.max_block);
+            let range = offset..offset + len;
+            let (Some(l), Some(r)) = (left.get_mut(range.clone()), right.get_mut(range)) else {
+                break;
+            };
+            self.process_chunk(l, r, drop_tap, offset);
+            for (p, ch) in peak.iter_mut().zip([&*l, &*r]) {
+                *p = ch.iter().fold(*p, |m, v| m.max(v.abs()));
+            }
+            offset += len;
+        }
+
+        let (step, step_mode) = self.chop.current();
+        EngineReport {
+            step,
+            step_mode,
+            gain_reduction_db: self.pocket.limiter().gain_reduction_db(),
+            peak,
+        }
+    }
+
+    fn process_chunk(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        drop_tap: Option<(&[f32], &[f32])>,
+        offset: usize,
+    ) {
+        let len = left.len();
+        let [dry_l, dry_r] = &mut self.dry;
+        let (Some(dry_l), Some(dry_r)) = (dry_l.get_mut(..len), dry_r.get_mut(..len)) else {
+            return;
+        };
+        for (((l, r), dl), dr) in left
+            .iter_mut()
+            .zip(right.iter_mut())
+            .zip(dry_l.iter_mut())
+            .zip(dry_r.iter_mut())
+        {
+            *l = sanitize(*l, INPUT_LIMIT);
+            *r = sanitize(*r, INPUT_LIMIT);
+            *dl = *l;
+            *dr = *r;
+        }
+
+        let use_tap = if let Some((tap_l, tap_r)) = drop_tap {
+            let [drop_l, drop_r] = &mut self.drop;
+            for (dst, src) in [(drop_l, tap_l), (drop_r, tap_r)] {
+                for (i, d) in dst.iter_mut().take(len).enumerate() {
+                    *d = sanitize(src.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT);
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        self.dirt1.process_block(left, right);
+        self.reverb.process_block(left, right);
+        self.sculpt.process_block(left, right);
+        self.dirt2.process_block(left, right);
+
+        let [dry_l, dry_r] = &self.dry;
+        let [tap_l, tap_r] = &self.drop;
+        let (src_l, src_r) = if use_tap {
+            (tap_l, tap_r)
+        } else {
+            (dry_l, dry_r)
+        };
+        self.chop.process_block(left, right, src_l, src_r);
+
+        // Master dry/wet (FX Stage 1B), before the limiter so the ceiling holds.
+        for (((l, r), dl), dr) in left
+            .iter_mut()
+            .zip(right.iter_mut())
+            .zip(dry_l.iter())
+            .zip(dry_r.iter())
+        {
+            let m = self.master_mix.tick();
+            if m < 1.0 {
+                *l = dl + m * (*l - dl);
+                *r = dr + m * (*r - dr);
+            }
+        }
+
+        self.pocket.process_block(left, right);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::*;
+    use crate::pocket::CEILING_DB;
+    use crate::test_util::{peak, sine, Noise, SR};
+    use crate::util::db_to_gain;
+
+    fn engine(max_block: usize) -> WallEngine {
+        let mut e = WallEngine::new();
+        e.initialize(SR, max_block);
+        e
+    }
+
+    /// Runs `left/right` through the engine in host blocks of `block` samples
+    /// with a playing transport at 120 BPM.
+    fn run(
+        e: &mut WallEngine,
+        left: &mut [f32],
+        right: &mut [f32],
+        tap: Option<(&[f32], &[f32])>,
+        params: &EngineParams,
+        block: usize,
+    ) {
+        let mut pos = 0;
+        let n = left.len();
+        while pos < n {
+            let len = block.min(n - pos);
+            let beats = pos as f64 * 120.0 / 60.0 / SR as f64;
+            let t = tap.map(|(l, r)| (&l[pos..pos + len], &r[pos..pos + len]));
+            e.process_block(
+                &mut left[pos..pos + len],
+                &mut right[pos..pos + len],
+                t,
+                params,
+                &Transport::playing_at(120.0, beats),
+            );
+            pos += len;
+        }
+    }
+
+    fn ceiling() -> f32 {
+        db_to_gain(CEILING_DB)
+    }
+
+    fn extreme() -> EngineParams {
+        let mut chop = ChopParams {
+            smooth: 0.0,
+            ..ChopParams::NEUTRAL
+        };
+        chop.patterns[0] = std::array::from_fn(|i| match i % 4 {
+            0 => StepMode::FullWall,
+            1 => StepMode::Stutter,
+            2 => StepMode::Drop,
+            _ => StepMode::DeadSilence,
+        });
+        EngineParams {
+            dirt1: DirtParams {
+                analog_mode: AnalogMode::ShoegazeFuzz,
+                drive: 1.0,
+                digital_mode: DigitalMode::Bitcrush,
+                crush: 1.0,
+                mix: 1.0,
+                stereo_offset: true,
+            },
+            reverb: ReverbParams {
+                size: 1.0,
+                mix: 1.0,
+                tone: 1.0,
+                sway: 1.0,
+                freeze: false,
+            },
+            sculpt: SculptParams {
+                low_cut_hz: 500.0,
+                mid_freq_hz: 2_000.0,
+                mid_gain_db: 18.0,
+                high_cut_hz: 20_000.0,
+            },
+            dirt2: DirtParams {
+                analog_mode: AnalogMode::AmpSag,
+                drive: 1.0,
+                digital_mode: DigitalMode::SampleRateReduction,
+                crush: 1.0,
+                mix: 1.0,
+                stereo_offset: true,
+            },
+            chop,
+            pocket: PocketParams {
+                active: true,
+                scoop: 1.0,
+                width: 2.0,
+            },
+            master_mix: 1.0,
+        }
+    }
+
+    #[test]
+    fn neutral_chain_is_a_delayed_identity_in_band() {
+        let mut e = engine(512);
+        let lat = e.latency_samples() as usize;
+        let src = sine(1_000.0, 0.5, SR as usize);
+        let (mut l, mut r) = (src.clone(), src.clone());
+        run(&mut e, &mut l, &mut r, None, &EngineParams::neutral(), 512);
+        for i in (SR as usize / 2)..l.len() {
+            assert!((l[i] - src[i - lat]).abs() < 0.01, "at {i}");
+        }
+        assert_eq!(l, r);
+    }
+
+    #[test]
+    fn extreme_settings_with_garbage_input_stay_finite_under_ceiling() {
+        let mut e = engine(512);
+        let mut noise = Noise::new(17);
+        let n = 4 * SR as usize;
+        let mut l = noise.block(n, 1.0e3);
+        let mut r = noise.block(n, 1.0e3);
+        for i in (0..n).step_by(997) {
+            l[i] = [f32::NAN, f32::INFINITY, -1.0e30, 1.0e30][i % 4];
+            r[i] = [f32::NEG_INFINITY, f32::NAN, 1.0e30, -1.0e30][i % 4];
+        }
+        let mut p = extreme();
+        let half = n / 2;
+        run(&mut e, &mut l[..half], &mut r[..half], None, &p, 512);
+        p.reverb.freeze = true;
+        run(&mut e, &mut l[half..], &mut r[half..], None, &p, 512);
+        assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
+        assert!(peak(&l).max(peak(&r)) <= ceiling());
+        assert_eq!(e.limiter_clamp_hits(), 0);
+    }
+
+    #[test]
+    fn drop_steps_expose_the_raw_tap_through_the_whole_chain() {
+        let mut p = extreme();
+        p.chop.patterns[0] = [StepMode::Drop; STEPS];
+        p.reverb.freeze = true;
+        p.pocket = PocketParams::NEUTRAL;
+        let n = SR as usize;
+        let mut noise = Noise::new(23);
+
+        // Synth: an explicit drop tap (e.g. Dry Synth).
+        let mut e = engine(256);
+        let lat = e.latency_samples() as usize;
+        let tap_l = sine(440.0, 0.3, n);
+        let tap_r = sine(660.0, 0.3, n);
+        let mut l = noise.block(n, 4.0);
+        let mut r = noise.block(n, 4.0);
+        run(&mut e, &mut l, &mut r, Some((&tap_l, &tap_r)), &p, 512);
+        assert_eq!(&l[lat..], &tap_l[..n - lat]);
+        assert_eq!(&r[lat..], &tap_r[..n - lat]);
+
+        // FX: no tap means the clean Dry Input.
+        let mut e = engine(256);
+        let src_l = noise.block(n, 0.5);
+        let src_r = noise.block(n, 0.5);
+        let (mut l, mut r) = (src_l.clone(), src_r.clone());
+        run(&mut e, &mut l, &mut r, None, &p, 512);
+        assert_eq!(&l[lat..], &src_l[..n - lat]);
+        assert_eq!(&r[lat..], &src_r[..n - lat]);
+    }
+
+    #[test]
+    fn dead_silence_steps_mute_the_wall() {
+        let mut p = EngineParams::default();
+        p.chop.smooth = 0.5;
+        p.chop.patterns[0] = std::array::from_fn(|i| {
+            if i % 2 == 0 {
+                StepMode::FullWall
+            } else {
+                StepMode::DeadSilence
+            }
+        });
+        let mut e = engine(512);
+        let lat = e.latency_samples() as usize;
+        let mut noise = Noise::new(31);
+        let n = 24_000;
+        let mut l = noise.block(n, 0.8);
+        let mut r = noise.block(n, 0.8);
+        run(&mut e, &mut l, &mut r, None, &p, 480);
+        // Step 1 spans samples 6000..12000 (120 BPM, 1/16, 48 kHz).
+        let quiet = &l[6_000 + lat + 480..12_000 + lat];
+        assert!(peak(quiet) < 1.0e-4, "{}", peak(quiet));
+        assert!(peak(&l[1_000..5_000]) > 0.05);
+    }
+
+    #[test]
+    fn output_is_independent_of_host_block_size() {
+        let mut p = extreme();
+        p.chop.smooth = 0.4;
+        p.reverb.mix = 0.5;
+        p.master_mix = 0.8;
+        let n = SR as usize;
+        let mut noise = Noise::new(41);
+        let src_l = noise.block(n, 0.5);
+        let src_r = noise.block(n, 0.5);
+        let tap = noise.block(n, 0.2);
+
+        let mut reference = (src_l.clone(), src_r.clone());
+        let mut e = engine(512);
+        run(
+            &mut e,
+            &mut reference.0,
+            &mut reference.1,
+            Some((&tap, &tap)),
+            &p,
+            n,
+        );
+
+        let mut e = engine(512);
+        let (mut l, mut r) = (src_l.clone(), src_r.clone());
+        let mut pos = 0;
+        let mut sizes = Noise::new(5);
+        while pos < n {
+            let len = ((sizes.next().abs() * 700.0) as usize + 1).min(n - pos);
+            let beats = pos as f64 * 120.0 / 60.0 / SR as f64;
+            e.process_block(
+                &mut l[pos..pos + len],
+                &mut r[pos..pos + len],
+                Some((&tap[pos..pos + len], &tap[pos..pos + len])),
+                &p,
+                &Transport::playing_at(120.0, beats),
+            );
+            pos += len;
+        }
+        assert!(
+            reference.0 == l && reference.1 == r,
+            "block size changed the output"
+        );
+    }
+
+    #[test]
+    fn odd_shapes_and_rates_do_not_panic() {
+        for sr in [22_050.0, 44_100.0, 96_000.0, 192_000.0] {
+            let mut e = WallEngine::new();
+            e.initialize(sr, 64);
+            let p = extreme();
+            let t = Transport::stopped(Some(140.0));
+            let mut l = vec![0.5; 1_000]; // longer than max_block
+            let mut r = vec![-0.5; 700]; // mismatched
+            let short_tap = [0.1_f32; 10];
+            e.process_block(&mut l, &mut r, Some((&short_tap, &short_tap)), &p, &t);
+            e.process_block(&mut [], &mut [], None, &p, &t);
+            let mut noise = Noise::new(3);
+            let mut l = noise.block(sr as usize, 1.0);
+            let mut r = noise.block(sr as usize, 1.0);
+            for (cl, cr) in l.chunks_mut(64).zip(r.chunks_mut(64)) {
+                e.process_block(cl, cr, None, &p, &t);
+            }
+            assert!(l
+                .iter()
+                .chain(r.iter())
+                .all(|v| v.is_finite() && v.abs() <= ceiling()));
+            e.reset();
+        }
+    }
+
+    #[test]
+    fn report_tracks_step_and_limiter() {
+        let mut e = engine(512);
+        let mut p = EngineParams::neutral();
+        p.chop.patterns[0][3] = StepMode::Stutter;
+        let mut l = vec![8.0; 512];
+        let mut r = vec![8.0; 512];
+        // Beat 0.75 is step 3 at 1/16.
+        let rep = e.process_block(
+            &mut l,
+            &mut r,
+            None,
+            &p,
+            &Transport::playing_at(120.0, 0.75),
+        );
+        assert_eq!(rep.step, 3);
+        assert_eq!(rep.step_mode, StepMode::Stutter);
+        assert!(rep.gain_reduction_db > 10.0);
+        assert!(rep.peak[0] <= ceiling());
+    }
+
+    #[test]
+    fn initialize_sanitizes_bad_host_values() {
+        let mut e = WallEngine::new();
+        e.initialize(f32::NAN, 0);
+        assert_eq!(e.sample_rate(), WallEngine::DEFAULT_SAMPLE_RATE);
+        assert_eq!(e.max_block(), 1);
+        let mut l = [0.25_f32; 8];
+        let mut r = [0.25_f32; 8];
+        e.process_block(
+            &mut l,
+            &mut r,
+            None,
+            &EngineParams::default(),
+            &Transport::default(),
+        );
+        assert!(l.iter().all(|v| v.is_finite()));
+    }
+}

@@ -1,0 +1,148 @@
+//! Verifies that `WallEngine::process_block` never touches the heap.
+//!
+//! Runs without the libtest harness (`harness = false` in Cargo.toml) so no
+//! other thread can allocate while the counter is armed.
+
+use fraility_dsp::*;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+struct CountingAlloc;
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if ARMED.load(Ordering::Relaxed) {
+            EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ARMED.load(Ordering::Relaxed) {
+            EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if ARMED.load(Ordering::Relaxed) {
+            EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+const ANALOG: [AnalogMode; 3] = [
+    AnalogMode::Overdrive,
+    AnalogMode::ShoegazeFuzz,
+    AnalogMode::AmpSag,
+];
+const DIGITAL: [DigitalMode; 3] = [
+    DigitalMode::HardClip,
+    DigitalMode::Bitcrush,
+    DigitalMode::SampleRateReduction,
+];
+const MODES: [StepMode; 4] = [
+    StepMode::FullWall,
+    StepMode::DeadSilence,
+    StepMode::Stutter,
+    StepMode::Drop,
+];
+
+fn main() {
+    const MAX_BLOCK: usize = 256;
+    const SR: f32 = 48_000.0;
+    let mut engine = WallEngine::new();
+    engine.initialize(SR, MAX_BLOCK);
+
+    // Everything the armed region needs is built up front.
+    let param_sets: Vec<EngineParams> = (0..24)
+        .map(|i| {
+            let mut p = EngineParams::default();
+            p.dirt1.analog_mode = ANALOG[i % 3];
+            p.dirt1.digital_mode = DIGITAL[(i / 3) % 3];
+            p.dirt1.drive = (i % 5) as f32 / 4.0;
+            p.dirt1.crush = (i % 4) as f32 / 3.0;
+            p.dirt1.stereo_offset = i % 2 == 0;
+            p.dirt2.analog_mode = ANALOG[(i + 1) % 3];
+            p.dirt2.digital_mode = DIGITAL[(i + 2) % 3];
+            p.dirt2.drive = 1.0;
+            p.dirt2.crush = 0.7;
+            p.reverb.freeze = i % 6 >= 3;
+            p.reverb.sway = 1.0;
+            p.reverb.size = (i % 7) as f32 / 6.0;
+            p.sculpt.mid_gain_db = 18.0;
+            p.sculpt.mid_freq_hz = 250.0 + 200.0 * i as f32;
+            p.chop.smooth = (i % 3) as f32 / 2.0;
+            p.chop.slot = PatternSlot::ALL[i % 4];
+            for (s, pattern) in p.chop.patterns.iter_mut().enumerate() {
+                for (k, step) in pattern.iter_mut().enumerate() {
+                    *step = MODES[(k + s + i) % 4];
+                }
+            }
+            p.pocket.active = i % 5 != 0;
+            p.master_mix = if i % 4 == 0 { 0.5 } else { 1.0 };
+            p
+        })
+        .collect();
+    let block_sizes = [1usize, 7, 64, 255, 256, 257, 1_000];
+    let mut left = vec![0.0_f32; 1_000];
+    let mut right = vec![0.0_f32; 1_000];
+    let tap = vec![0.1_f32; 1_000];
+    let mut seed = 0x1234_5678_u32;
+
+    // Self-check: the counter must see a deliberate allocation.
+    ARMED.store(true, Ordering::SeqCst);
+    drop(std::hint::black_box(vec![1_u8; 16]));
+    ARMED.store(false, Ordering::SeqCst);
+    assert!(
+        EVENTS.swap(0, Ordering::SeqCst) >= 1,
+        "allocation counter is not working"
+    );
+
+    ARMED.store(true, Ordering::SeqCst);
+    let mut pos = 0.0_f64;
+    for round in 0..40 {
+        for (i, params) in param_sets.iter().enumerate() {
+            let n = block_sizes[(round + i) % block_sizes.len()];
+            for (l, r) in left[..n].iter_mut().zip(right[..n].iter_mut()) {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *l = (seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                *r = -*l;
+            }
+            let transport = if round % 3 == 0 {
+                Transport::stopped(Some(90.0))
+            } else {
+                Transport::playing_at(128.0, pos)
+            };
+            let drop_tap = if i % 2 == 0 {
+                Some((&tap[..n], &tap[..n]))
+            } else {
+                None
+            };
+            engine.process_block(
+                &mut left[..n],
+                &mut right[..n],
+                drop_tap,
+                params,
+                &transport,
+            );
+            pos += n as f64 * 128.0 / 60.0 / SR as f64;
+        }
+    }
+    engine.reset();
+    ARMED.store(false, Ordering::SeqCst);
+
+    let events = EVENTS.load(Ordering::SeqCst);
+    assert_eq!(events, 0, "process_block touched the heap {events} times");
+    assert!(left.iter().chain(right.iter()).all(|v| v.is_finite()));
+    println!("no_alloc: ok (0 heap events across 960 blocks)");
+}

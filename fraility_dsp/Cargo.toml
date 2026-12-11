@@ -6,3 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+
+[[test]]
+name = "no_alloc"
+harness = false

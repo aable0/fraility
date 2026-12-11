@@ -130,7 +130,7 @@ impl Smoother {
     }
 
     #[inline]
-    pub fn next(&mut self) -> f32 {
+    pub fn tick(&mut self) -> f32 {
         if self.current != self.target {
             let next = self.target + (self.current - self.target) * self.coeff;
             self.current = if (next - self.target).abs() <= Self::SNAP * (1.0 + self.target.abs()) {
@@ -203,7 +203,7 @@ impl Ramp {
     }
 
     #[inline]
-    pub fn next(&mut self) -> f32 {
+    pub fn tick(&mut self) -> f32 {
         if self.remaining > 0 {
             // Computed from the target (not accumulated) so there is no drift.
             self.remaining -= 1;
@@ -347,26 +347,26 @@ mod tests {
         s.set_target(1.0);
         let mut last = 0.0;
         for _ in 0..48_000 {
-            let v = s.next();
+            let v = s.tick();
             assert!(v >= last && v <= 1.0);
             last = v;
         }
         assert!(s.is_settled());
         assert_eq!(s.value(), 1.0);
         s.snap(0.25);
-        assert_eq!(s.next(), 0.25);
+        assert_eq!(s.tick(), 0.25);
         s.set_target(f32::NAN);
-        assert_eq!(s.next(), 0.25);
+        assert_eq!(s.tick(), 0.25);
     }
 
     #[test]
     fn ramp_is_linear_and_zero_length_jumps() {
         let mut r = Ramp::new(0.0);
         r.set_target(1.0, 4);
-        let v: Vec<f32> = (0..5).map(|_| r.next()).collect();
+        let v: Vec<f32> = (0..5).map(|_| r.tick()).collect();
         assert_eq!(v, vec![0.25, 0.5, 0.75, 1.0, 1.0]);
         r.set_target(0.0, 0);
-        assert_eq!(r.next(), 0.0);
+        assert_eq!(r.tick(), 0.0);
     }
 
     #[test]

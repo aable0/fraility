@@ -7,7 +7,7 @@
 // future-incompat lint on newer rustc; nothing in our code triggers it.
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
-use fraility_dsp::WallEngine;
+use fraility_dsp::{EngineParams, Transport, WallEngine};
 use nih_plug::prelude::*;
 use nih_plug_egui::{
     create_egui_editor,
@@ -22,6 +22,8 @@ const RAILING: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEB);
 pub struct FrailityFx {
     params: Arc<FrailityFxParams>,
     engine: WallEngine,
+    /// Phase 3 maps the nih-plug params onto this every block.
+    engine_params: EngineParams,
 }
 
 #[derive(Params)]
@@ -43,6 +45,7 @@ impl Default for FrailityFx {
         Self {
             params: Arc::new(FrailityFxParams::default()),
             engine: WallEngine::new(),
+            engine_params: EngineParams::default(),
         }
     }
 }
@@ -80,7 +83,7 @@ impl Plugin for FrailityFx {
                     .show(ctx, |ui| {
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                RichText::new("FRAILITY FX — phase 1")
+                                RichText::new("FRAILITY FX — phase 2")
                                     .monospace()
                                     .size(18.0)
                                     .color(RAILING),
@@ -95,12 +98,13 @@ impl Plugin for FrailityFx {
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        _context: &mut impl InitContext<Self>,
+        context: &mut impl InitContext<Self>,
     ) -> bool {
         self.engine.initialize(
             buffer_config.sample_rate,
             buffer_config.max_buffer_size as usize,
         );
+        context.set_latency_samples(self.engine.latency_samples());
         true
     }
 
@@ -112,12 +116,23 @@ impl Plugin for FrailityFx {
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let transport = host_transport(context.transport());
         if let [left, right, ..] = buffer.as_slice() {
-            self.engine.process_stereo(left, right);
+            // `None`: Drop steps expose the clean Dry Input.
+            self.engine
+                .process_block(left, right, None, &self.engine_params, &transport);
         }
         ProcessStatus::Normal
+    }
+}
+
+fn host_transport(t: &nih_plug::prelude::Transport) -> Transport {
+    Transport {
+        playing: t.playing,
+        tempo_bpm: t.tempo,
+        pos_beats: t.pos_beats(),
     }
 }
 

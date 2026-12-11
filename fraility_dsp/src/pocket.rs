@@ -289,9 +289,9 @@ impl MixPocket {
 
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            let scoop = self.scoop.next();
-            let width = self.width.next();
-            let active = self.active.next();
+            let scoop = self.scoop.tick();
+            let width = self.width.tick();
+            let active = self.active.tick();
             let (mut pl, mut pr) = (sanitize(*l, INPUT_LIMIT), sanitize(*r, INPUT_LIMIT));
             if active > 0.0 {
                 if scoop != self.last_scoop {

@@ -221,17 +221,17 @@ impl LushReverb {
         let dry_l = sanitize(in_l, INPUT_LIMIT);
         let dry_r = sanitize(in_r, INPUT_LIMIT);
 
-        let size = self.size.next();
+        let size = self.size.tick();
         if size != self.last_size {
             self.update_decay(size);
         }
-        let tone = self.tone.next();
+        let tone = self.tone.tick();
         if tone != self.last_tone {
             self.update_tone(tone);
         }
-        let mix = self.mix.next();
-        let sway = self.sway.next();
-        let frozen = self.freeze.next();
+        let mix = self.mix.tick();
+        let sway = self.sway.tick();
+        let frozen = self.freeze.tick();
 
         let in_gain = 1.0 - frozen;
         let depth = sway * self.max_depth;

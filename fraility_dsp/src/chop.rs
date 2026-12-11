@@ -217,9 +217,9 @@ impl ChopSequencer {
             }
             self.write_count += 1;
 
-            let gw = self.gains[WALL].next();
-            let gd = self.gains[DROP].next();
-            let gs = self.gains[STUTTER].next();
+            let gw = self.gains[WALL].tick();
+            let gd = self.gains[DROP].tick();
+            let gs = self.gains[STUTTER].tick();
             let (sl, sr) = if gs > 0.0 {
                 self.stutter_sample()
             } else {
