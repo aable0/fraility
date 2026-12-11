@@ -5,6 +5,15 @@
 //! Mix Pocket) arrive in Phase 2. Everything called from the audio thread here
 //! must stay allocation-free and panic-free.
 
+pub mod biquad;
+pub mod params;
+pub mod util;
+
+#[cfg(test)]
+pub(crate) mod test_util;
+
+pub use params::*;
+
 /// The shared processing chain that both plugins feed into.
 #[derive(Debug, Clone)]
 pub struct WallEngine {
