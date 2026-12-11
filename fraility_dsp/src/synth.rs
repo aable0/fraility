@@ -354,11 +354,23 @@ impl Voice {
         self.stealing = false;
     }
 
-    /// Same note again: re-attack from the current level, no phase reset.
+    /// Same note again: continue from the current output level, no phase
+    /// reset. The envelope is rescaled so a new velocity does not step the
+    /// amplitude. Below the new peak it re-attacks; above it (a softer
+    /// re-strike) it glides down through the decay segment.
     fn retrigger(&mut self, velocity: f32, age: u64) {
-        self.velocity_gain = 0.3 + 0.7 * param01(velocity);
+        let gain = 0.3 + 0.7 * param01(velocity);
+        if self.velocity_gain > 0.0 {
+            // Bounded by 1 / 0.3: the gain ratio is at most that.
+            self.env.level *= self.velocity_gain / gain;
+        }
+        self.velocity_gain = gain;
         self.age = age;
-        self.env.stage = Stage::Attack;
+        self.env.stage = if self.env.level < 1.0 {
+            Stage::Attack
+        } else {
+            Stage::Decay
+        };
     }
 
     fn steal(&mut self, note: u8, velocity: f32, age: u64) {
@@ -432,15 +444,21 @@ impl Voice {
             if self.stealing {
                 self.steal_gain -= steal_step;
                 if self.steal_gain <= 0.0 {
+                    // The pending note starts on the next frame, so its
+                    // pitch is computed fresh (not this frame's `dt`s).
                     self.finish_steal();
-                    if self.is_free() {
-                        return;
-                    }
+                    return;
                 }
             }
             let env = self.env.tick(env_c);
             if self.env.stage == Stage::Idle {
-                self.free();
+                // A victim whose envelope ends mid-fade still hands over
+                // its pending note.
+                if self.stealing {
+                    self.finish_steal();
+                } else {
+                    self.free();
+                }
                 return;
             }
             let amp = env * self.velocity_gain * self.steal_gain.max(0.0);
@@ -1028,6 +1046,49 @@ mod tests {
         // Measured: ~0.015 with the 3 ms fade, ~0.13 with a hard cut.
         assert!(max_step < 0.05, "{max_step}");
         assert!(s.sounding_notes().any(|n| n == 70));
+    }
+
+    #[test]
+    fn steal_survives_the_victim_finishing_its_release_mid_fade() {
+        let p = SynthParams {
+            release_ms: 1.0,
+            ..sine_pad()
+        };
+        let mut s = source(256, &p);
+        for n in 40..56 {
+            s.note_on(n, 1.0);
+        }
+        render(&mut s, &p, 2_000, 256);
+        s.note_off(40);
+        render(&mut s, &p, 40, 256);
+        // Voice 40 is releasing (1 ms) and gets stolen; its envelope ends
+        // before the 3 ms fade does.
+        s.note_on(70, 1.0);
+        render(&mut s, &p, 1_000, 256);
+        assert!(s.sounding_notes().any(|n| n == 70));
+        assert_eq!(s.active_voices(), 16);
+    }
+
+    #[test]
+    fn retrigger_at_a_new_velocity_does_not_step_the_level() {
+        let p = SynthParams {
+            unison_voices: 1,
+            release_ms: 2_000.0,
+            ..sine_pad()
+        };
+        let mut s = source(64, &p);
+        s.note_on(40, 1.0);
+        let mut out = render(&mut s, &p, 4_800, 64)[2].clone();
+        s.note_off(40);
+        out.extend(render(&mut s, &p, 2_400, 64)[2].clone());
+        s.note_on(40, 0.0001);
+        out.extend(render(&mut s, &p, 2_400, 64)[2].clone());
+        let max_step = out
+            .windows(2)
+            .skip(100)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_step < 0.01, "{max_step}");
     }
 
     #[test]

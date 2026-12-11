@@ -476,4 +476,46 @@ mod tests {
         assert_eq!(p.release.normalized_value_to_string(1.0, true), "20.00 s");
         assert_eq!(p.osc2_octave.normalized_value_to_string(0.25, true), "-1");
     }
+
+    #[test]
+    fn host_state_saves_and_restores_patterns_and_ab() {
+        use fraility_common::ab::{AbSlot, ParamStore};
+        use fraility_common::patterns::PatternBank;
+        use fraility_dsp::{PatternSlot, StepMode};
+        use std::collections::BTreeMap;
+
+        struct Store<'a>(&'a PatternBank);
+        impl ParamStore for Store<'_> {
+            fn read_params(&self) -> BTreeMap<String, f32> {
+                BTreeMap::from([("d1_drive".to_string(), 0.3)])
+            }
+            fn write_param(&self, _: &str, _: f32) {}
+            fn patterns(&self) -> &PatternBank {
+                self.0
+            }
+        }
+
+        let saved = FrailitySynthParams::default();
+        saved
+            .wall
+            .patterns
+            .set_step(PatternSlot::C, 9, StepMode::Stutter);
+        saved
+            .wall
+            .ab
+            .switch_to(AbSlot::B, &Store(&saved.wall.patterns));
+        let fields = saved.serialize_fields();
+        for key in ["patterns", "ab", "editor-state"] {
+            assert!(fields.contains_key(key), "{key} missing from saved state");
+        }
+
+        let loaded = FrailitySynthParams::default();
+        loaded.deserialize_fields(&fields);
+        assert_eq!(
+            loaded.wall.patterns.step(PatternSlot::C, 9),
+            StepMode::Stutter
+        );
+        assert_eq!(loaded.wall.ab.slots(), saved.wall.ab.slots());
+        assert_eq!(loaded.wall.ab.active(), AbSlot::B);
+    }
 }

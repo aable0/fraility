@@ -53,7 +53,7 @@
 - **Both plugins return `ProcessStatus::KeepAlive`** (VST3 infinite tail / CLAP continue), so hosts never suspend them and cut a tail or frozen wall.
 - **Synth `process()`** walks the block in sections of at most `max_block` samples and splits each section at note-event timings.
 - **FX `process()`** maps `in_gain` to `input_gain_db` and `dry_wet` to `master_mix`.
-- **Tests:** 90 in total plus `no_alloc`, which now also churns synth notes (stealing, pending notes, releases) at 0 heap events. Covered: voice allocation and stealing (including a click test), bus isolation, drop-tap routing through the engine for both Drop Sources, input-gain dry/drop cleanliness, pattern pack/persist, A/B switching/copy/serde/old snapshots, Mutate bounds over 30k seeds, param ID stability and defaults.
+- **Tests:** 94 in total plus `no_alloc`, which now also churns synth notes (stealing, pending notes, releases) at 0 heap events. Covered: voice allocation and stealing (click test, victim ending mid-fade, soft retrigger without a level step), bus isolation, drop-tap routing through the engine for both Drop Sources, input-gain dry/drop cleanliness, pattern pack/persist, A/B switching/copy/serde/old snapshots, Mutate bounds over 30k seeds, param ID stability and defaults, and plugin-level save/restore of `patterns` + `ab`.
 
 ### Parameter IDs (permanent: renaming breaks saved projects)
 - Wall (both): `d1_/d2_` + `analog drive digital crush mix offset`; `rv_size rv_mix rv_tone rv_sway rv_freeze`; `eq_lo eq_mid eq_gain eq_hi`; `ch_rate ch_slot ch_smooth`; `mp_active mp_scoop mp_width`.
