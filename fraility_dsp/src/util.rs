@@ -271,6 +271,11 @@ impl DelayLine {
         self.buf.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn samples(&self) -> &[f32] {
+        &self.buf
+    }
+
     #[inline]
     pub fn push(&mut self, x: f32) {
         if let Some(slot) = self.buf.get_mut(self.pos) {
