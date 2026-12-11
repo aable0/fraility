@@ -11,15 +11,10 @@ use fraility_common::{gui, host_transport, FeedWriter, UiFeed, WallParams, PROCE
 use fraility_dsp::engine::INPUT_GAIN_RANGE_DB;
 use fraility_dsp::WallEngine;
 use nih_plug::prelude::*;
-use nih_plug_egui::{
-    create_egui_editor,
-    egui::{self, Color32, RichText},
-    EguiState,
-};
+use nih_plug_egui::{create_egui_editor, EguiState};
 use std::sync::Arc;
 
-const CANVAS: Color32 = Color32::from_rgb(0x7C, 0x84, 0x8E);
-const RAILING: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEB);
+mod editor;
 
 pub struct FrailityFx {
     params: Arc<FrailityFxParams>,
@@ -48,7 +43,10 @@ impl Default for FrailityFxParams {
     fn default() -> Self {
         let (min, max) = INPUT_GAIN_RANGE_DB;
         Self {
-            editor_state: EguiState::from_size(960, 540),
+            editor_state: {
+                let (w, h) = gui::window_size(gui::FX_SOURCE_W);
+                EguiState::from_size(w, h)
+            },
             input_gain: FloatParam::new("Input Gain", 0.0, FloatRange::Linear { min, max })
                 .with_unit(" dB")
                 .with_step_size(0.1),
@@ -105,24 +103,12 @@ impl Plugin for FrailityFx {
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let params = self.params.clone();
+        let feed = self.feed.feed().clone();
         create_egui_editor(
             self.params.editor_state.clone(),
-            (),
-            |_, _| {},
-            move |ctx, setter, _state| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::default().fill(CANVAS).inner_margin(16.0))
-                    .show(ctx, |ui| {
-                        ui.label(
-                            RichText::new("FRAILITY FX — phase 3 test strip")
-                                .monospace()
-                                .size(18.0)
-                                .color(RAILING),
-                        );
-                        ui.add_space(12.0);
-                        gui::phase3_strip(ui, setter, params.as_ref(), &params.wall);
-                    });
-            },
+            gui::EditorState::default(),
+            gui::build,
+            move |ctx, setter, state| editor::draw(ctx, setter, state, &params, &feed),
         )
     }
 
@@ -207,6 +193,31 @@ mod tests {
     #[test]
     fn plugin_reports_keep_alive() {
         assert!(matches!(PROCESS_STATUS, ProcessStatus::KeepAlive));
+    }
+
+    #[test]
+    fn editor_renders_full_layout_without_overflow() {
+        use fraility_common::gui::testing::{Harness, RecordingContext};
+        let params = FrailityFxParams::default();
+        let size = gui::window_size(gui::FX_SOURCE_W);
+        assert_eq!(params.editor_state.size(), size);
+        let feed = fraility_common::UiFeed::new();
+        let recorder = RecordingContext::default();
+        let mut state = gui::EditorState::default();
+        let mut h = Harness::new(size, |ctx| gui::build(ctx, &mut state));
+        for _ in 0..3 {
+            h.frame(|ctx| {
+                let setter = ParamSetter::new(&recorder);
+                editor::draw(ctx, &setter, &mut state, &params, &feed);
+            });
+        }
+        assert!(
+            state.overflowing().is_empty(),
+            "overflowing: {:?}",
+            state.overflowing()
+        );
+        assert!(h.screen().expand(0.5).contains_rect(h.ctx.used_rect()));
+        assert!(recorder.take().is_empty());
     }
 
     #[test]

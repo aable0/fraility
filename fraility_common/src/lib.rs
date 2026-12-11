@@ -5,7 +5,7 @@
 //! - [`patterns::PatternBank`]: the four Chop patterns, lock-free
 //! - [`ab`]: A/B State Compare
 //! - [`mutate`]: constrained randomization
-//! - [`gui`]: the GUI-thread param store and the temporary Phase 3 strip
+//! - [`gui`]: the shared *Frailty* egui editor, widgets and param store
 //!
 //! The DSP itself lives in the dependency-free `fraility_dsp` crate.
 

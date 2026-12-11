@@ -16,15 +16,10 @@ use fraility_dsp::synth::{
 };
 use fraility_dsp::WallEngine;
 use nih_plug::prelude::*;
-use nih_plug_egui::{
-    create_egui_editor,
-    egui::{self, Color32, RichText},
-    EguiState,
-};
+use nih_plug_egui::{create_egui_editor, EguiState};
 use std::sync::Arc;
 
-const CANVAS: Color32 = Color32::from_rgb(0x7C, 0x84, 0x8E);
-const RAILING: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEB);
+mod editor;
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveChoice {
@@ -177,7 +172,10 @@ impl Default for FrailitySynthParams {
     fn default() -> Self {
         let d = SynthParams::default();
         Self {
-            editor_state: EguiState::from_size(960, 540),
+            editor_state: {
+                let (w, h) = gui::window_size(gui::SYNTH_SOURCE_W);
+                EguiState::from_size(w, h)
+            },
             osc1_wave: EnumParam::new("Osc 1 Wave", d.osc1.waveform.into()),
             osc1_octave: octave("Osc 1 Octave", d.osc1.octave),
             osc2_wave: EnumParam::new("Osc 2 Wave", d.osc2.waveform.into()),
@@ -294,24 +292,12 @@ impl Plugin for FrailitySynth {
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let params = self.params.clone();
+        let feed = self.feed.feed().clone();
         create_egui_editor(
             self.params.editor_state.clone(),
-            (),
-            |_, _| {},
-            move |ctx, setter, _state| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::default().fill(CANVAS).inner_margin(16.0))
-                    .show(ctx, |ui| {
-                        ui.label(
-                            RichText::new("FRAILITY SYNTH — phase 3 test strip")
-                                .monospace()
-                                .size(18.0)
-                                .color(RAILING),
-                        );
-                        ui.add_space(12.0);
-                        gui::phase3_strip(ui, setter, params.as_ref(), &params.wall);
-                    });
-            },
+            gui::EditorState::default(),
+            gui::build,
+            move |ctx, setter, state| editor::draw(ctx, setter, state, &params, &feed),
         )
     }
 
@@ -483,6 +469,31 @@ mod tests {
         assert_eq!(p.attack.normalized_value_to_string(0.0, true), "0.5 ms");
         assert_eq!(p.release.normalized_value_to_string(1.0, true), "20.00 s");
         assert_eq!(p.osc2_octave.normalized_value_to_string(0.25, true), "-1");
+    }
+
+    #[test]
+    fn editor_renders_full_layout_without_overflow() {
+        use fraility_common::gui::testing::{Harness, RecordingContext};
+        let params = FrailitySynthParams::default();
+        let size = gui::window_size(gui::SYNTH_SOURCE_W);
+        assert_eq!(params.editor_state.size(), size);
+        let feed = fraility_common::UiFeed::new();
+        let recorder = RecordingContext::default();
+        let mut state = gui::EditorState::default();
+        let mut h = Harness::new(size, |ctx| gui::build(ctx, &mut state));
+        for _ in 0..3 {
+            h.frame(|ctx| {
+                let setter = ParamSetter::new(&recorder);
+                editor::draw(ctx, &setter, &mut state, &params, &feed);
+            });
+        }
+        assert!(
+            state.overflowing().is_empty(),
+            "overflowing: {:?}",
+            state.overflowing()
+        );
+        assert!(h.screen().expand(0.5).contains_rect(h.ctx.used_rect()));
+        assert!(recorder.take().is_empty());
     }
 
     #[test]
