@@ -8,7 +8,9 @@
 pub mod biquad;
 pub mod dirt;
 pub mod params;
+pub mod pocket;
 pub mod reverb;
+pub mod sculpt;
 pub mod util;
 
 #[cfg(test)]
