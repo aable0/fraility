@@ -44,6 +44,15 @@ pub fn rt60_for_size(size: f32) -> f32 {
     RT60_MIN * (RT60_MAX / RT60_MIN).powf(param01(size))
 }
 
+/// Inverse of [`rt60_for_size`]; RT60 values outside 0.25..60 s are clamped.
+pub fn size_for_rt60(rt60_s: f32) -> f32 {
+    if !rt60_s.is_finite() {
+        return 0.5;
+    }
+    let rt = rt60_s.clamp(RT60_MIN, RT60_MAX);
+    (rt / RT60_MIN).ln() / (RT60_MAX / RT60_MIN).ln()
+}
+
 #[derive(Debug, Clone, Default)]
 struct Allpass {
     line: DelayLine,

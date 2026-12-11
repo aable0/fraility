@@ -9,5 +9,6 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 fraility_dsp.workspace = true
+fraility_common.workspace = true
 nih_plug.workspace = true
 nih_plug_egui.workspace = true

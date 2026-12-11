@@ -1,0 +1,425 @@
+//! Host parameters for the shared Wall Engine (Stages 2–7), plus the
+//! persisted pattern bank and A/B slots. Both plugins nest [`WallParams`].
+//!
+//! Parameter IDs are permanent: renaming one breaks saved projects and
+//! automation. Every stage smooths internally, so these params use no
+//! nih-plug smoothing and are read once per block with `.value()`.
+
+use crate::ab::AbStore;
+use crate::formatters as fmt;
+use crate::patterns::PatternBank;
+use fraility_dsp::{
+    AnalogMode, ChopParams, ChopRate, DigitalMode, DirtParams, EngineParams, PatternSlot,
+    PocketParams, ReverbParams, SculptParams,
+};
+use nih_plug::prelude::*;
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalogChoice {
+    #[id = "overdrive"]
+    #[name = "Overdrive"]
+    Overdrive,
+    #[id = "fuzz"]
+    #[name = "Shoegaze Fuzz"]
+    ShoegazeFuzz,
+    #[id = "sag"]
+    #[name = "Amp Sag"]
+    AmpSag,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigitalChoice {
+    #[id = "clip"]
+    #[name = "Hard Clip"]
+    HardClip,
+    #[id = "bitcrush"]
+    #[name = "Bitcrush"]
+    Bitcrush,
+    #[id = "srr"]
+    #[name = "Sample-Rate Reduction"]
+    SampleRateReduction,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateChoice {
+    #[id = "8th"]
+    #[name = "1/8"]
+    Eighth,
+    #[id = "16th"]
+    #[name = "1/16"]
+    Sixteenth,
+    #[id = "32nd"]
+    #[name = "1/32"]
+    ThirtySecond,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotChoice {
+    #[id = "a"]
+    A,
+    #[id = "b"]
+    B,
+    #[id = "c"]
+    C,
+    #[id = "d"]
+    D,
+}
+
+macro_rules! mirror {
+    ($ours:ident <=> $dsp:ident { $($v:ident),+ $(,)? }) => {
+        impl From<$ours> for $dsp {
+            fn from(x: $ours) -> Self {
+                match x { $($ours::$v => $dsp::$v),+ }
+            }
+        }
+        impl From<$dsp> for $ours {
+            fn from(x: $dsp) -> Self {
+                match x { $($dsp::$v => $ours::$v),+ }
+            }
+        }
+    };
+}
+
+mirror!(AnalogChoice <=> AnalogMode { Overdrive, ShoegazeFuzz, AmpSag });
+mirror!(DigitalChoice <=> DigitalMode { HardClip, Bitcrush, SampleRateReduction });
+mirror!(RateChoice <=> ChopRate { Eighth, Sixteenth, ThirtySecond });
+mirror!(SlotChoice <=> PatternSlot { A, B, C, D });
+
+/// Parameter IDs that code outside the `Params` derive needs (Mutate).
+pub mod ids {
+    pub const D1_ANALOG: &str = "d1_analog";
+    pub const D1_DRIVE: &str = "d1_drive";
+    pub const D1_DIGITAL: &str = "d1_digital";
+    pub const D2_ANALOG: &str = "d2_analog";
+    pub const D2_DRIVE: &str = "d2_drive";
+    pub const D2_DIGITAL: &str = "d2_digital";
+    pub const EQ_MID: &str = "eq_mid";
+    pub const CH_SLOT: &str = "ch_slot";
+}
+
+fn percent(name: impl Into<String>, default: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
+        .with_unit("%")
+        .with_value_to_string(formatters::v2s_f32_percentage(0))
+        .with_string_to_value(formatters::s2v_f32_percentage())
+}
+
+fn hz(name: &str, default: f32, (min, max): (f32, f32)) -> FloatParam {
+    FloatParam::new(
+        name,
+        default,
+        FloatRange::Skewed {
+            min,
+            max,
+            factor: FloatRange::skew_factor(-2.0),
+        },
+    )
+    .with_value_to_string(formatters::v2s_f32_hz_then_khz(0))
+    .with_string_to_value(formatters::s2v_f32_hz_then_khz())
+}
+
+/// One Dirt slot (Dirt 1 and Dirt 2 share this control set).
+#[derive(Params)]
+pub struct DirtGroup {
+    #[id = "analog"]
+    pub analog: EnumParam<AnalogChoice>,
+    #[id = "drive"]
+    pub drive: FloatParam,
+    #[id = "digital"]
+    pub digital: EnumParam<DigitalChoice>,
+    #[id = "crush"]
+    pub crush: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    #[id = "offset"]
+    pub stereo_offset: BoolParam,
+}
+
+impl DirtGroup {
+    pub fn new(label: &str, d: DirtParams) -> Self {
+        Self {
+            analog: EnumParam::new(format!("{label} Circuit"), d.analog_mode.into()),
+            drive: percent(format!("{label} Drive"), d.drive),
+            digital: EnumParam::new(format!("{label} Crush Mode"), d.digital_mode.into()),
+            crush: percent(format!("{label} Crush"), d.crush),
+            mix: percent(format!("{label} Mix"), d.mix),
+            stereo_offset: BoolParam::new(format!("{label} Stereo Offset"), d.stereo_offset),
+        }
+    }
+
+    pub fn to_dsp(&self) -> DirtParams {
+        DirtParams {
+            analog_mode: self.analog.value().into(),
+            drive: self.drive.value(),
+            digital_mode: self.digital.value().into(),
+            crush: self.crush.value(),
+            mix: self.mix.value(),
+            stereo_offset: self.stereo_offset.value(),
+        }
+    }
+}
+
+#[derive(Params)]
+pub struct WallParams {
+    #[nested(id_prefix = "d1", group = "Dirt 1")]
+    pub dirt1: DirtGroup,
+
+    #[id = "rv_size"]
+    pub reverb_size: FloatParam,
+    #[id = "rv_mix"]
+    pub reverb_mix: FloatParam,
+    #[id = "rv_tone"]
+    pub reverb_tone: FloatParam,
+    #[id = "rv_sway"]
+    pub reverb_sway: FloatParam,
+    #[id = "rv_freeze"]
+    pub reverb_freeze: BoolParam,
+
+    #[id = "eq_lo"]
+    pub low_cut: FloatParam,
+    #[id = "eq_mid"]
+    pub mid_freq: FloatParam,
+    #[id = "eq_gain"]
+    pub mid_gain: FloatParam,
+    #[id = "eq_hi"]
+    pub high_cut: FloatParam,
+
+    #[nested(id_prefix = "d2", group = "Dirt 2")]
+    pub dirt2: DirtGroup,
+
+    #[id = "ch_rate"]
+    pub chop_rate: EnumParam<RateChoice>,
+    #[id = "ch_slot"]
+    pub chop_slot: EnumParam<SlotChoice>,
+    #[id = "ch_smooth"]
+    pub chop_smooth: FloatParam,
+
+    #[id = "mp_active"]
+    pub pocket_active: BoolParam,
+    #[id = "mp_scoop"]
+    pub pocket_scoop: FloatParam,
+    #[id = "mp_width"]
+    pub pocket_width: FloatParam,
+
+    /// The four Chop Sequencer patterns (A–D).
+    #[persist = "patterns"]
+    pub patterns: PatternBank,
+    /// A/B State Compare slots.
+    #[persist = "ab"]
+    pub ab: AbStore,
+}
+
+impl Default for WallParams {
+    fn default() -> Self {
+        let d = EngineParams::default();
+        let ReverbParams {
+            size,
+            mix,
+            tone,
+            sway,
+            freeze,
+        } = d.reverb;
+        Self {
+            dirt1: DirtGroup::new("Dirt 1", d.dirt1),
+            reverb_size: FloatParam::new(
+                "Reverb Size",
+                size,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_value_to_string(fmt::v2s_reverb_size())
+            .with_string_to_value(fmt::s2v_reverb_size()),
+            reverb_mix: percent("Reverb Mix", mix),
+            reverb_tone: percent("Reverb Tone", tone),
+            reverb_sway: percent("Reverb Sway", sway),
+            reverb_freeze: BoolParam::new("Reverb Freeze", freeze),
+
+            low_cut: hz("Low Cut", d.sculpt.low_cut_hz, SculptParams::LOW_CUT_RANGE),
+            mid_freq: hz(
+                "Mid Freq",
+                d.sculpt.mid_freq_hz,
+                SculptParams::MID_FREQ_RANGE,
+            ),
+            mid_gain: {
+                let (min, max) = SculptParams::MID_GAIN_RANGE;
+                FloatParam::new(
+                    "Mid Boost",
+                    d.sculpt.mid_gain_db,
+                    FloatRange::Linear { min, max },
+                )
+                .with_unit(" dB")
+                .with_value_to_string(formatters::v2s_f32_rounded(1))
+            },
+            high_cut: hz(
+                "High Cut",
+                d.sculpt.high_cut_hz,
+                SculptParams::HIGH_CUT_RANGE,
+            ),
+
+            dirt2: DirtGroup::new("Dirt 2", d.dirt2),
+
+            chop_rate: EnumParam::new("Chop Rate", d.chop.rate.into()),
+            chop_slot: EnumParam::new("Chop Pattern", d.chop.slot.into()),
+            chop_smooth: percent("Click / Smooth", d.chop.smooth),
+
+            pocket_active: BoolParam::new("Mix Pocket", d.pocket.active)
+                .with_value_to_string(fmt::v2s_active_bypass())
+                .with_string_to_value(fmt::s2v_active_bypass()),
+            pocket_scoop: percent("Center Scoop", d.pocket.scoop),
+            pocket_width: FloatParam::new(
+                "Stereo Width",
+                d.pocket.width,
+                FloatRange::Linear { min: 0.0, max: 2.0 },
+            )
+            .with_unit("%")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+
+            patterns: PatternBank::from_patterns(&d.chop.patterns),
+            ab: AbStore::default(),
+        }
+    }
+}
+
+impl WallParams {
+    /// Current values as engine params (stack-only, real-time safe).
+    /// `master_mix` is 1 and `input_gain_db` 0; the FX overrides both.
+    pub fn engine_params(&self) -> EngineParams {
+        EngineParams {
+            dirt1: self.dirt1.to_dsp(),
+            reverb: ReverbParams {
+                size: self.reverb_size.value(),
+                mix: self.reverb_mix.value(),
+                tone: self.reverb_tone.value(),
+                sway: self.reverb_sway.value(),
+                freeze: self.reverb_freeze.value(),
+            },
+            sculpt: SculptParams {
+                low_cut_hz: self.low_cut.value(),
+                mid_freq_hz: self.mid_freq.value(),
+                mid_gain_db: self.mid_gain.value(),
+                high_cut_hz: self.high_cut.value(),
+            },
+            dirt2: self.dirt2.to_dsp(),
+            chop: ChopParams {
+                rate: self.chop_rate.value().into(),
+                patterns: self.patterns.load(),
+                slot: self.chop_slot.value().into(),
+                smooth: self.chop_smooth.value(),
+            },
+            pocket: PocketParams {
+                active: self.pocket_active.value(),
+                scoop: self.pocket_scoop.value(),
+                width: self.pocket_width.value(),
+            },
+            master_mix: 1.0,
+            input_gain_db: 0.0,
+        }
+    }
+
+    /// The pattern slot currently selected by the `ch_slot` parameter.
+    pub fn active_slot(&self) -> PatternSlot {
+        self.chop_slot.value().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn defaults_map_to_the_engine_defaults() {
+        assert_eq!(
+            WallParams::default().engine_params(),
+            EngineParams::default()
+        );
+    }
+
+    #[test]
+    fn param_ids_are_stable() {
+        let p = WallParams::default();
+        let ids: BTreeSet<String> = p.param_map().into_iter().map(|(id, _, _)| id).collect();
+        let expected: BTreeSet<String> = [
+            "d1_analog",
+            "d1_drive",
+            "d1_digital",
+            "d1_crush",
+            "d1_mix",
+            "d1_offset",
+            "rv_size",
+            "rv_mix",
+            "rv_tone",
+            "rv_sway",
+            "rv_freeze",
+            "eq_lo",
+            "eq_mid",
+            "eq_gain",
+            "eq_hi",
+            "d2_analog",
+            "d2_drive",
+            "d2_digital",
+            "d2_crush",
+            "d2_mix",
+            "d2_offset",
+            "ch_rate",
+            "ch_slot",
+            "ch_smooth",
+            "mp_active",
+            "mp_scoop",
+            "mp_width",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(ids, expected);
+        for id in [
+            ids::D1_ANALOG,
+            ids::D1_DRIVE,
+            ids::D1_DIGITAL,
+            ids::D2_ANALOG,
+            ids::D2_DRIVE,
+            ids::D2_DIGITAL,
+            ids::EQ_MID,
+            ids::CH_SLOT,
+        ] {
+            assert!(ids.contains(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn persisted_fields_round_trip() {
+        let p = WallParams::default();
+        p.patterns
+            .set_step(PatternSlot::B, 7, fraility_dsp::StepMode::Stutter);
+        let fields = p.serialize_fields();
+        assert!(fields.contains_key("patterns") && fields.contains_key("ab"));
+        let q = WallParams::default();
+        q.deserialize_fields(&fields);
+        assert_eq!(q.patterns.load(), p.patterns.load());
+    }
+
+    #[test]
+    fn display_strings() {
+        let p = WallParams::default();
+        assert_eq!(
+            p.reverb_size.normalized_value_to_string(0.0, true),
+            "0.25 s"
+        );
+        assert_eq!(
+            p.reverb_size.normalized_value_to_string(1.0, true),
+            "60.0 s"
+        );
+        let n = p.reverb_size.string_to_normalized_value("60 s").unwrap();
+        assert!((n - 1.0).abs() < 1e-4);
+        assert_eq!(
+            p.pocket_active.normalized_value_to_string(1.0, true),
+            "Active"
+        );
+        assert_eq!(
+            p.pocket_active.normalized_value_to_string(0.0, true),
+            "Bypass"
+        );
+        assert_eq!(p.pocket_width.normalized_value_to_string(1.0, true), "200%");
+        assert_eq!(p.chop_rate.normalized_value_to_string(0.5, true), "1/16");
+    }
+}

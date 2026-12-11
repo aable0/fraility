@@ -3,7 +3,8 @@
 Read `@SPEC.md` for the full DSP architecture, parameter list, and Frailty-inspired UI specification.
 
 ## Workspace Layout
-- `fraility_dsp`: Shared 6-stage DSP core (Dirt 1, Lush Reverb, Sculpt EQ, Dirt 2, Chop Sequencer, Mix Pocket).
+- `fraility_dsp`: Shared 6-stage DSP core (Dirt 1, Lush Reverb, Sculpt EQ, Dirt 2, Chop Sequencer, Mix Pocket) plus the synth source (`synth` module). Dependency-free and host-agnostic.
+- `fraility_common`: nih-plug glue shared by both plugins: `WallParams` (Wall Engine host params, persisted pattern bank and A/B slots), A/B compare, Mutate, GUI param store.
 - `fraility_synth` (DAW name "Fraility Synth"): Instrument plugin (`nih-plug` + `egui`) feeding polyphonic synth + noise into `fraility_dsp`.
 - `fraility_fx` (DAW name "Fraility FX"): Audio effect twin feeding stereo input into `fraility_dsp`.
 - `xtask`: `nih_plug_xtask` bundler for VST3 and CLAP builds.

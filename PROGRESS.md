@@ -34,6 +34,37 @@
 - Plugins call the new API with `EngineParams::default()` and the host transport. Real parameter wiring is Phase 3.
 - Performance: about 2% of one core for stereo at 48 kHz (release build).
 
+## Done — Phase 3: synth source, FX input, params, persistent state
+- **Synth source** (`fraility_dsp::synth`, host-agnostic):
+  - 16 fixed voices. A note goes to a free voice, else steals the oldest releasing voice, else the oldest voice. A stolen voice fades out over 3 ms before the new note starts; same-note retrigger reuses its voice.
+  - Osc 1/2: Saw/Square (polyBLEP), Triangle, Sine; octave −2..+2; equal-power Osc Mix; Osc Level.
+  - Unison 1–7 sub-oscillators with 0–50 ct detune, spread across the stereo field.
+  - Cross-Mod: Osc 1 phase-modulates Osc 2 (up to 8 rad, sanitized).
+  - Per-voice stereo noise under the ADSR: White, Static Crackle, Harsh Hiss.
+  - Renders separate osc ("Dry Synth") and noise ("Raw Noise") buses; `drop_tap(DropSource)` picks the Drop tap.
+  - Worst case (16 voices × 7 unison × 2 osc, cross-mod, noise) is about 9.5% of one core at 48 kHz.
+- **Engine:** new `EngineParams.input_gain_db` (±24 dB, smoothed), applied after the dry capture. Dry/wet and the FX Drop tap stay clean at unity. `Transport::advanced_by` lets the synth split a host block without upsetting the Chop clock.
+- **`fraility_common`** (new crate, nih-plug glue shared by both plugins):
+  - `WallParams`: every Wall Engine param, the persisted pattern bank (`"patterns"`) and A/B slots (`"ab"`). Defaults equal `EngineParams::default()`. No nih-plug smoothing, because every stage smooths internally.
+  - `PatternBank`: 4 × `AtomicU32` (2 bits per step), lock-free for the audio thread. Factory patterns: A full wall, B off-beat gate, C stutter fill, D drop alternation.
+  - `AbStore`: the live state is the active slot. Switch captures and applies; Copy A→B / B→A applies live when the destination is active. Snapshots are keyed by param ID (normalized values) and include all 4 patterns.
+  - `mutate`: pure and seeded. Per Dirt slot: analog mode flip p=0.35, digital p=0.25, drive ±0.05..0.2 within 0..0.9. Mid freq moves ±1 octave max. 2–4 steps of the active pattern flip to Stutter/Drop/Silence, with at most 8 Dead Silence steps.
+  - `gui`: `GuiParamStore` (host-visible begin/set/end gestures) and a temporary Phase 3 strip in both editors: A|B, A→B, B→A, MUTATE, pattern A–D, 16 clickable steps.
+- **Both plugins return `ProcessStatus::KeepAlive`** (VST3 infinite tail / CLAP continue), so hosts never suspend them and cut a tail or frozen wall.
+- **Synth `process()`** walks the block in sections of at most `max_block` samples and splits each section at note-event timings.
+- **FX `process()`** maps `in_gain` to `input_gain_db` and `dry_wet` to `master_mix`.
+- **Tests:** 90 in total plus `no_alloc`, which now also churns synth notes (stealing, pending notes, releases) at 0 heap events. Covered: voice allocation and stealing (including a click test), bus isolation, drop-tap routing through the engine for both Drop Sources, input-gain dry/drop cleanliness, pattern pack/persist, A/B switching/copy/serde/old snapshots, Mutate bounds over 30k seeds, param ID stability and defaults.
+
+### Parameter IDs (permanent: renaming breaks saved projects)
+- Wall (both): `d1_/d2_` + `analog drive digital crush mix offset`; `rv_size rv_mix rv_tone rv_sway rv_freeze`; `eq_lo eq_mid eq_gain eq_hi`; `ch_rate ch_slot ch_smooth`; `mp_active mp_scoop mp_width`.
+- Synth: `osc1_wave osc1_oct osc2_wave osc2_oct osc_mix osc_lvl uni_voices uni_detune xmod noise_lvl noise_mode env_a env_d env_s env_r drop_src`.
+- FX: `in_gain dry_wet`.
+- Persisted fields: `patterns`, `ab`, `editor-state`.
+
+### Known limitations
+- Pattern step edits and A/B slot changes are not parameters, so they don't mark the host project dirty (nih-plug TODO in `persist.rs`). Touch any knob before saving if only steps changed.
+- The plugins haven't been auditioned in a host yet. Tests cover the DSP and state logic, and the bundles build, but nothing has run in REAPER or Ableton.
+
 ## Commands
 ```sh
 cargo check --workspace
@@ -50,11 +81,10 @@ Note: bundling several packages needs `-p` before each one.
 - The download cache at `~/.xwin-cache` (~1.1 GB) is safe to delete.
 - To reinstall the toolchain: `sudo pacman -S --needed rustup && rustup default stable && rustup target add x86_64-pc-windows-msvc && cargo install --locked xwin && xwin --accept-license splat --output ~/.xwin`
 
-## Next — Phase 3
-- `fraility_synth`:
-  - polyphonic voice allocator, Osc 1/2 (waveforms, octave, mix), unison detune, cross-mod FM, noise generator (3 modes), ADSR
-  - render the Dry Synth / Raw Noise taps for `drop_tap`, with a Drop Source switch
-- `fraility_fx`: Input Gain (−24..+24 dB) and Dry/Wet mapped to `master_mix`.
-- nih-plug params for every `EngineParams` field, with state serialization: A/B slots and the 4 sequencer patterns as persisted state.
-- Check the host-facing `ProcessStatus`. Both plugins return `Normal`, so a host may suspend FX on silent input and cut the reverb tail or frozen wall. Look at `Tail`/`KeepAlive` in the pinned nih-plug.
-- Audition in REAPER and tune the first-pass voicings: drive ranges, reverb wet level and tank headroom at max size, stutter slice (1/4 step) and the 1 kHz scoop.
+## Next — Phase 4: Frailty UI
+- Replace the Phase 3 strip with the full single-screen egui layout from SPEC §5:
+  - custom rotary knobs, the 7-stage grid, the A/B top bar and Mutate
+  - the 16-step Chop strip with a live playhead (needs the `EngineReport` sent to the GUI, lock-free)
+  - the reactive RGB-dither scope and chroma-noise grain
+- Audition in REAPER and tune the first-pass voicings: drive ranges, reverb wet level and tank headroom at max size, stutter slice, the 1 kHz scoop, and synth gain staging (`VOICE_GAIN` / `NOISE_GAIN`).
+- Optional: sustain pedal (CC64, needs `MidiConfig::MidiCCs`), and a host-dirty nudge for pattern edits.

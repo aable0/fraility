@@ -1,0 +1,15 @@
+[package]
+name = "fraility_common"
+description = "nih-plug glue shared by Fraility Synth and Fraility FX: Wall Engine params, pattern bank, A/B compare, Mutate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fraility_dsp.workspace = true
+nih_plug.workspace = true
+nih_plug_egui.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

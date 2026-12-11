@@ -1,13 +1,15 @@
-//! Fraility FX: stereo audio input -> Wall Engine.
+//! Fraility FX: stereo audio input -> Input Gain -> Wall Engine -> Dry/Wet.
 //!
-//! Phase 1 stub: passes stereo audio through the shared `fraility_dsp` engine
-//! and opens a placeholder editor window.
+//! Stage 1B: Input Gain drives Dirt 1 only. The clean input is both the dry
+//! side of the master Dry/Wet and the Drop tap (`drop_tap: None`).
 
 // Upstream `vst3_com::vtable` (expanded by `nih_export_vst3!`) trips this
 // future-incompat lint on newer rustc; nothing in our code triggers it.
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
-use fraility_dsp::{EngineParams, Transport, WallEngine};
+use fraility_common::{gui, host_transport, WallParams, PROCESS_STATUS};
+use fraility_dsp::engine::INPUT_GAIN_RANGE_DB;
+use fraility_dsp::WallEngine;
 use nih_plug::prelude::*;
 use nih_plug_egui::{
     create_egui_editor,
@@ -22,21 +24,48 @@ const RAILING: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEB);
 pub struct FrailityFx {
     params: Arc<FrailityFxParams>,
     engine: WallEngine,
-    /// Phase 3 maps the nih-plug params onto this every block.
-    engine_params: EngineParams,
 }
 
 #[derive(Params)]
 pub struct FrailityFxParams {
     #[persist = "editor-state"]
     editor_state: Arc<EguiState>,
+
+    /// Input Gain into Dirt 1, `-24..=24` dB.
+    #[id = "in_gain"]
+    pub input_gain: FloatParam,
+    /// Master dry/wet.
+    #[id = "dry_wet"]
+    pub dry_wet: FloatParam,
+
+    #[nested(group = "Wall")]
+    pub wall: WallParams,
 }
 
 impl Default for FrailityFxParams {
     fn default() -> Self {
+        let (min, max) = INPUT_GAIN_RANGE_DB;
         Self {
             editor_state: EguiState::from_size(960, 540),
+            input_gain: FloatParam::new("Input Gain", 0.0, FloatRange::Linear { min, max })
+                .with_unit(" dB")
+                .with_step_size(0.1),
+            dry_wet: FloatParam::new("Dry/Wet", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_unit("%")
+                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
+            wall: WallParams::default(),
         }
+    }
+}
+
+impl FrailityFxParams {
+    /// Everything the engine needs for the next block (stack-only).
+    pub fn engine_params(&self) -> fraility_dsp::EngineParams {
+        let mut p = self.wall.engine_params();
+        p.input_gain_db = self.input_gain.value();
+        p.master_mix = self.dry_wet.value();
+        p
     }
 }
 
@@ -45,7 +74,6 @@ impl Default for FrailityFx {
         Self {
             params: Arc::new(FrailityFxParams::default()),
             engine: WallEngine::new(),
-            engine_params: EngineParams::default(),
         }
     }
 }
@@ -73,22 +101,23 @@ impl Plugin for FrailityFx {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        let params = self.params.clone();
         create_egui_editor(
             self.params.editor_state.clone(),
             (),
             |_, _| {},
-            |ctx, _setter, _state| {
+            move |ctx, setter, _state| {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::default().fill(CANVAS))
+                    .frame(egui::Frame::default().fill(CANVAS).inner_margin(16.0))
                     .show(ctx, |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new("FRAILITY FX — phase 2")
-                                    .monospace()
-                                    .size(18.0)
-                                    .color(RAILING),
-                            );
-                        });
+                        ui.label(
+                            RichText::new("FRAILITY FX — phase 3 test strip")
+                                .monospace()
+                                .size(18.0)
+                                .color(RAILING),
+                        );
+                        ui.add_space(12.0);
+                        gui::phase3_strip(ui, setter, params.as_ref(), &params.wall);
                     });
             },
         )
@@ -119,20 +148,13 @@ impl Plugin for FrailityFx {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let transport = host_transport(context.transport());
+        let engine_params = self.params.engine_params();
         if let [left, right, ..] = buffer.as_slice() {
             // `None`: Drop steps expose the clean Dry Input.
             self.engine
-                .process_block(left, right, None, &self.engine_params, &transport);
+                .process_block(left, right, None, &engine_params, &transport);
         }
-        ProcessStatus::Normal
-    }
-}
-
-fn host_transport(t: &nih_plug::prelude::Transport) -> Transport {
-    Transport {
-        playing: t.playing,
-        tempo_bpm: t.tempo,
-        pos_beats: t.pos_beats(),
+        PROCESS_STATUS
     }
 }
 
@@ -153,3 +175,29 @@ impl Vst3Plugin for FrailityFx {
 
 nih_export_clap!(FrailityFx);
 nih_export_vst3!(FrailityFx);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_ids() {
+        let p = FrailityFxParams::default();
+        let ep = p.engine_params();
+        assert_eq!(ep.input_gain_db, 0.0);
+        assert_eq!(ep.master_mix, 1.0);
+        let ids: Vec<String> = p.param_map().into_iter().map(|(id, _, _)| id).collect();
+        for id in ["in_gain", "dry_wet", "d1_drive", "mp_width"] {
+            assert!(ids.iter().any(|i| i == id), "{id}");
+        }
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "duplicate param ids");
+    }
+
+    #[test]
+    fn plugin_reports_keep_alive() {
+        assert!(matches!(PROCESS_STATUS, ProcessStatus::KeepAlive));
+    }
+}

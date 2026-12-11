@@ -144,8 +144,7 @@ impl EnvCoefs {
             attack_inc: 1.0 / samples(p.attack_ms, ATTACK_RANGE_MS, 10.0),
             decay_coef: (LN_MINUS_60DB / samples(p.decay_ms, DECAY_RANGE_MS, 500.0)).exp(),
             sustain: param01(p.sustain),
-            release_coef: (LN_MINUS_60DB / samples(p.release_ms, RELEASE_RANGE_MS, 500.0))
-                .exp(),
+            release_coef: (LN_MINUS_60DB / samples(p.release_ms, RELEASE_RANGE_MS, 500.0)).exp(),
         }
     }
 }
@@ -467,7 +466,10 @@ impl Voice {
             }
             let noise_amp = amp * NOISE_GAIN * f.noise_level[j];
             let [gl, gr] = &mut self.noise;
-            let (nl, nr) = (gl.next(p.noise_mode, noise_c), gr.next(p.noise_mode, noise_c));
+            let (nl, nr) = (
+                gl.next(p.noise_mode, noise_c),
+                gr.next(p.noise_mode, noise_c),
+            );
             if let (Some(dl), Some(dr)) = (noise_l.get_mut(j), noise_r.get_mut(j)) {
                 *dl += nl * noise_amp;
                 *dr += nr * noise_amp;
@@ -692,8 +694,7 @@ impl SynthSource {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| {
-                    v.stealing == want_stealing
-                        && (!want_release || v.env.stage == Stage::Release)
+                    v.stealing == want_stealing && (!want_release || v.env.stage == Stage::Release)
                 })
                 .min_by_key(|(_, v)| v.age)
                 .map(|(i, _)| i)
@@ -1075,7 +1076,11 @@ mod tests {
     #[test]
     fn every_noise_mode_is_bounded_and_distinct() {
         let mut levels = vec![];
-        for mode in [NoiseMode::White, NoiseMode::StaticCrackle, NoiseMode::HarshHiss] {
+        for mode in [
+            NoiseMode::White,
+            NoiseMode::StaticCrackle,
+            NoiseMode::HarshHiss,
+        ] {
             let p = SynthParams {
                 osc_level: 0.0,
                 noise_level: 1.0,
@@ -1123,7 +1128,10 @@ mod tests {
             s.note_on(n, 1.0);
         }
         let out = render(&mut s, &p, SR as usize, 64);
-        assert!(out.iter().flatten().all(|v| v.is_finite() && v.abs() < 16.0));
+        assert!(out
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && v.abs() < 16.0));
         s.note_on(127, f32::NAN);
         s.render(10, 5);
         s.render(0, 10_000);

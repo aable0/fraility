@@ -674,6 +674,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
+name = "fraility_common"
+version = "0.1.0"
+dependencies = [
+ "fraility_dsp",
+ "nih_plug",
+ "nih_plug_egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fraility_dsp"
 version = "0.1.0"
 
@@ -681,6 +692,7 @@ version = "0.1.0"
 name = "fraility_fx"
 version = "0.1.0"
 dependencies = [
+ "fraility_common",
  "fraility_dsp",
  "nih_plug",
  "nih_plug_egui",
@@ -690,6 +702,7 @@ dependencies = [
 name = "fraility_synth"
 version = "0.1.0"
 dependencies = [
+ "fraility_common",
  "fraility_dsp",
  "nih_plug",
  "nih_plug_egui",

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["fraility_dsp", "fraility_synth", "fraility_fx", "xtask"]
+members = ["fraility_dsp", "fraility_common", "fraility_synth", "fraility_fx", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,9 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 fraility_dsp = { path = "fraility_dsp" }
+fraility_common = { path = "fraility_common" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs"] }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }

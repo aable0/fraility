@@ -395,6 +395,19 @@ impl Transport {
             pos_beats: None,
         }
     }
+
+    /// The same transport `samples` later. Use it when one host block is
+    /// processed in several `process_block` calls: the Chop clock re-locks
+    /// to `pos_beats` on every call.
+    pub fn advanced_by(&self, samples: usize, sample_rate: f32) -> Self {
+        let mut t = *self;
+        if let (true, Some(bpm), Some(pos)) = (self.playing, self.tempo_bpm, self.pos_beats) {
+            if bpm.is_finite() && bpm > 0.0 && sample_rate > 0.0 {
+                t.pos_beats = Some(pos + samples as f64 * bpm / 60.0 / sample_rate as f64);
+            }
+        }
+        t
+    }
 }
 
 #[cfg(test)]
@@ -420,9 +433,22 @@ mod tests {
     }
 
     #[test]
+    fn transport_advances_only_when_playing_with_a_position() {
+        let t = Transport::playing_at(120.0, 1.0).advanced_by(24_000, 48_000.0);
+        assert_eq!(t.pos_beats, Some(2.0));
+        let s = Transport::stopped(Some(120.0));
+        assert_eq!(s.advanced_by(1_000, 48_000.0), s);
+    }
+
+    #[test]
     fn step_mode_cycles_through_all_four() {
         let mut m = StepMode::FullWall;
-        for expected in [StepMode::DeadSilence, StepMode::Stutter, StepMode::Drop, StepMode::FullWall] {
+        for expected in [
+            StepMode::DeadSilence,
+            StepMode::Stutter,
+            StepMode::Drop,
+            StepMode::FullWall,
+        ] {
             m = m.next();
             assert_eq!(m, expected);
         }
