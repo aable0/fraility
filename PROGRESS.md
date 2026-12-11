@@ -61,9 +61,55 @@
 - FX: `in_gain dry_wet`.
 - Persisted fields: `patterns`, `ab`, `editor-state`.
 
+## Done — Phase 4: Frailty UI
+- **Audio → UI feed** (`fraility_dsp::feed`, dependency-free):
+  - `UiFeed` is all atomics, shared via `Arc`. It holds a 1024-column scope ring (per-channel min/max over `sr / 2000` samples, about 0.5 s), the Chop step and mode, the limiter GR, held peaks and a heartbeat.
+  - `FeedWriter::push` runs after every `process_block` (per section on the synth), only while the editor is open. It never locks, allocates or panics; `no_alloc` covers it.
+  - Each column has a tag: step mode plus clip intensity from limiter GR. It is 0 up to 1.5 dB (a loud wall riding the ceiling is normal) and full at 9 dB.
+- **Shared editor** (`fraility_common::gui`, one layout for both plugins):
+  - `theme`: the SPEC palette, everything monospace, 0 corner radius.
+  - `widgets`: generic over nih-plug `Param`.
+    - knob: vertical drag (200 px covers the full range), Shift-drag 10× finer, double-click or Ctrl-click resets, value readout
+    - N-way segmented switch for enum and int params
+    - toggle, flat button, GR meter
+    - every change is a begin/set/end host gesture
+  - `texture`: 3 baked 128² chroma-grain textures, tiled once per panel. Alpha is 0.05–0.30 from the average Dirt 1/2 drive, and the frames cycle every 90 ms.
+  - `scope`: 2 px dither, L cyan / R magenta. Fractures:
+    - clipping: RGB split above 15% intensity, plus scatter that grows with intensity squared, and column jitter
+    - Stutter: ghost smear
+    - Drop: amber/acid banding
+    - Dead Silence: grey static
+    - The title also splits chromatically with GR.
+  - `chop`: 16 colour-coded steps with W/S/T/D glyphs.
+    - A press advances a step and latches that mode; dragging paints every step crossed. Right-drag erases to Full Wall.
+    - The playhead shows while audio published a block in the last 250 ms.
+  - `editor`: a fixed pixel budget (`EditorLayout`).
+    - Top bar: title, `A|B`, `COPY A → B` (copies active → other; the label follows the active slot), `MUTATE`, scope, peak LEDs.
+    - Stage row: `01` source · `02` Dirt 1 · `03` Lush Reverb (FREEZE) · `04` Sculpt EQ · `05` Dirt 2 · `07` Mix Pocket (ACTIVE/BYPASS, GR meter).
+    - Full-width `06 CHOP SEQUENCER` strip: pattern A–D, rate, Drop Source, Click/Smooth.
+  - `testing`: a headless harness (recording `GuiContext`, synthetic pointer input), plus an overflow check that reports any panel whose contents spill.
+- **Plugins:** each `editor.rs` holds only its Stage 1 body and its Drop Source slot.
+  - Synth: osc 1/2 wave and octave switches; MIX LEVEL VOICES DETUNE X-MOD NOISE; noise mode; ADSR; Drop `SYNTH|NOISE`.
+  - FX: IN GAIN and DRY/WET; Drop shows a fixed `DRY INPUT`.
+- **Window sizes:** synth 1158×452, FX 902×452 (`gui::window_size`).
+  - The `editor-state` key is unchanged, so a state saved before Phase 4 would reopen at 960×540, clipped. None exists, since nothing has been saved from a host yet.
+- **Tests:** 119 in total, plus `no_alloc`. Added:
+  - feed ring, tags, peaks and sanitizing
+  - widget maths, paint latch, grain, scope merge, layout bounds
+  - headless editor runs that check:
+    - both plugin layouts render with no overflow
+    - a knob drag is exactly one begin…set…end gesture with rising values
+    - a double-click resets to the default
+    - drag-painting steps 3→7 (skipping a frame) latches Dead Silence; right-drag erases
+    - the B cell switches A/B
+    - Mutate flips steps and sends gestures
+- **Visual check:** done with the dev-only standalone build (dummy backend) and a temporary test tone, which was not committed.
+  - Seen working: layout, playhead, pattern switching (via real X clicks), knob drag, and scope fracture across stutter, Drop and limiter GR from 1.4 to 3.5 dB.
+
 ### Known limitations
 - Pattern step edits and A/B slot changes are not parameters, so they don't mark the host project dirty (nih-plug TODO in `persist.rs`). Touch any knob before saving if only steps changed.
-- The plugins haven't been auditioned in a host yet. Tests cover the DSP and state logic, and the bundles build, but nothing has run in REAPER or Ableton.
+- Nothing has run inside REAPER or Ableton yet. The editor was seen only in the standalone build (Linux, X11 through XWayland). Hosts may apply DPI scaling differently; nih-plug's egui reports a 1.0 scale on Windows and Linux unless the host sets one.
+- The scope's fracture thresholds were tuned against a test saw, not real material.
 
 ## Commands
 ```sh
@@ -71,6 +117,7 @@ cargo check --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets
 cargo xtask bundle -p fraility_synth -p fraility_fx --release                                    # -> target/bundled/
+cargo run -p fraility_synth --features standalone -- --backend dummy   # dev-only editor preview (also fraility_fx)
 CARGO_TARGET_DIR=target/windows cargo xtask bundle -p fraility_synth -p fraility_fx --release --target x86_64-pc-windows-msvc  # -> target/windows/bundled/
 ```
 Note: bundling several packages needs `-p` before each one.
@@ -81,10 +128,14 @@ Note: bundling several packages needs `-p` before each one.
 - The download cache at `~/.xwin-cache` (~1.1 GB) is safe to delete.
 - To reinstall the toolchain: `sudo pacman -S --needed rustup && rustup default stable && rustup target add x86_64-pc-windows-msvc && cargo install --locked xwin && xwin --accept-license splat --output ~/.xwin`
 
-## Next — Phase 4: Frailty UI
-- Replace the Phase 3 strip with the full single-screen egui layout from SPEC §5:
-  - custom rotary knobs, the 7-stage grid, the A/B top bar and Mutate
-  - the 16-step Chop strip with a live playhead (needs the `EngineReport` sent to the GUI, lock-free)
-  - the reactive RGB-dither scope and chroma-noise grain
-- Audition in REAPER and tune the first-pass voicings: drive ranges, reverb wet level and tank headroom at max size, stutter slice, the 1 kHz scoop, and synth gain staging (`VOICE_GAIN` / `NOISE_GAIN`).
-- Optional: sustain pedal (CC64, needs `MidiConfig::MidiCCs`), and a host-dirty nudge for pattern edits.
+## Next — Phase 5: host audition and voicing
+- Load the native bundles in REAPER and the Windows VST3 in Ableton (or Wine). Check:
+  - editor DPI and scaling
+  - the playhead with transport running
+  - A/B and Mutate in host undo
+  - automation of `ch_slot`
+- Tune the first-pass voicings: drive ranges, reverb wet level and tank headroom at max size, stutter slice, the 1 kHz scoop, synth gain staging (`VOICE_GAIN` / `NOISE_GAIN`), and the scope fracture thresholds on real material.
+- Optional:
+  - sustain pedal (CC64, needs `MidiConfig::MidiCCs`)
+  - a host-dirty nudge for pattern edits
+  - an EQ response curve in the Sculpt panel

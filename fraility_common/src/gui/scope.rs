@@ -165,7 +165,7 @@ pub fn paint_scope(painter: &Painter, rect: Rect, cols: &[Column], frame: u64) {
                 }
             }
 
-            if t_clip > 0.0 {
+            if t_clip > 0.15 {
                 // RGB channel split.
                 let k = snap(PX + 5.0 * t_clip).max(PX);
                 let red = Color32::from_rgb(0xFF, 0x30, 0x40).gamma_multiply(0.7);
@@ -177,8 +177,10 @@ pub fn paint_scope(painter: &Painter, rect: Rect, cols: &[Column], frame: u64) {
                         px(&mut mesh, sx, hi, c);
                     }
                 }
-                // Scatter.
-                let n = (t_clip * 8.0).ceil() as u32;
+            }
+            if t_clip > 0.0 {
+                // Scatter grows with the square of the intensity.
+                let n = (t_clip * t_clip * 10.0).round() as u32;
                 for _ in 0..n {
                     let sx = snap(x + (rng.unit() - 0.5) * 24.0 * t_clip);
                     let sy = snap(top + rng.unit() * (lane_h - PX));

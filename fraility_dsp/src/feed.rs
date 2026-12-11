@@ -19,7 +19,9 @@ pub const COLUMN_RATE: f32 = 2000.0;
 /// Highest clip intensity stored in a column tag (6 bits).
 pub const CLIP_MAX: u8 = 63;
 /// Limiter gain reduction that maps to full clip intensity.
-const CLIP_FULL_DB: f32 = 6.0;
+const CLIP_FULL_DB: f32 = 9.0;
+/// Gain reduction below this is normal loudness, not "heavy clipping".
+const CLIP_START_DB: f32 = 1.5;
 
 /// Packs a column tag: step mode in bits 0–1, clip intensity in bits 2–7.
 #[inline]
@@ -33,20 +35,19 @@ pub fn unpack_tag(tag: u8) -> (StepMode, u8) {
     (StepMode::from_code(u32::from(tag)), tag >> 2)
 }
 
-/// Clip intensity (0..=63) for a block, from limiter gain reduction and the
-/// output peak.
+/// Clip intensity (0..=63) for a block from the safety limiter's gain
+/// reduction: 0 up to 1.5 dB (a loud wall riding the ceiling is normal),
+/// full at 9 dB. Output peaks are not used: after the limiter, any loud
+/// signal peaks near the ceiling.
 #[inline]
-pub fn clip_intensity(gain_reduction_db: f32, peak: f32) -> u8 {
+pub fn clip_intensity(gain_reduction_db: f32) -> u8 {
     let gr = if gain_reduction_db.is_finite() {
-        gain_reduction_db.max(0.0)
+        gain_reduction_db
     } else {
         0.0
     };
-    let mut clip = (gr / CLIP_FULL_DB * f32::from(CLIP_MAX)).min(f32::from(CLIP_MAX));
-    if peak.is_finite() && peak >= 0.9 {
-        clip = clip.max(8.0);
-    }
-    clip as u8
+    let t = ((gr - CLIP_START_DB) / (CLIP_FULL_DB - CLIP_START_DB)).clamp(0.0, 1.0);
+    (t * f32::from(CLIP_MAX)).round() as u8
 }
 
 /// One scope column as the GUI sees it.
@@ -212,8 +213,7 @@ impl FeedWriter {
     /// Publishes one processed block. Real-time safe: atomics only.
     pub fn push(&mut self, left: &[f32], right: &[f32], report: &EngineReport) {
         let feed = &*self.feed;
-        let block_clip =
-            clip_intensity(report.gain_reduction_db, report.peak[0].max(report.peak[1]));
+        let block_clip = clip_intensity(report.gain_reduction_db);
         let mode = report.step_mode;
         for (&l, &r) in left.iter().zip(right) {
             for ((lo, hi), x) in self.min.iter_mut().zip(self.max.iter_mut()).zip([l, r]) {
@@ -288,10 +288,13 @@ mod tests {
                 assert_eq!(unpack_tag(pack_tag(mode, clip)), (mode, clip.min(CLIP_MAX)));
             }
         }
-        assert_eq!(clip_intensity(0.0, 0.2), 0);
-        assert_eq!(clip_intensity(12.0, 0.2), CLIP_MAX);
-        assert_eq!(clip_intensity(f32::NAN, f32::NAN), 0);
-        assert!(clip_intensity(0.0, 0.95) >= 8);
+        assert_eq!(clip_intensity(0.0), 0);
+        assert_eq!(clip_intensity(1.5), 0);
+        assert!(clip_intensity(3.0) > 0 && clip_intensity(3.0) < CLIP_MAX / 2);
+        assert_eq!(clip_intensity(9.0), CLIP_MAX);
+        assert_eq!(clip_intensity(40.0), CLIP_MAX);
+        assert_eq!(clip_intensity(f32::NAN), 0);
+        assert_eq!(clip_intensity(-3.0), 0);
     }
 
     #[test]

@@ -12,3 +12,13 @@ fraility_dsp.workspace = true
 fraility_common.workspace = true
 nih_plug.workspace = true
 nih_plug_egui.workspace = true
+
+[features]
+# Dev-only standalone window for previewing the editor without a DAW:
+#   cargo run -p fraility_synth --features standalone -- --backend dummy
+standalone = ["nih_plug/standalone"]
+
+[[bin]]
+name = "fraility_synth_standalone"
+path = "src/main.rs"
+required-features = ["standalone"]
