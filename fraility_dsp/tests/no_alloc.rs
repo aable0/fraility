@@ -1,5 +1,5 @@
-//! Verifies that `WallEngine::process_block` and the `SynthSource` real-time
-//! methods never touch the heap.
+//! Verifies that `WallEngine::process_block`, the `SynthSource` real-time
+//! methods and the UI `FeedWriter::push` never touch the heap.
 //!
 //! Runs without the libtest harness (`harness = false` in Cargo.toml) so no
 //! other thread can allocate while the counter is armed.
@@ -61,6 +61,9 @@ fn main() {
     const SR: f32 = 48_000.0;
     let mut engine = WallEngine::new();
     engine.initialize(SR, MAX_BLOCK);
+    let ui_feed = feed::UiFeed::new();
+    let mut feed_writer = feed::FeedWriter::new(ui_feed.clone());
+    feed_writer.initialize(SR);
 
     // Everything the armed region needs is built up front.
     let param_sets: Vec<EngineParams> = (0..24)
@@ -161,13 +164,14 @@ fn main() {
             } else {
                 None
             };
-            engine.process_block(
+            let report = engine.process_block(
                 &mut left[..n],
                 &mut right[..n],
                 drop_tap,
                 params,
                 &transport,
             );
+            feed_writer.push(&left[..n], &right[..n], &report);
             pos += n as f64 * 128.0 / 60.0 / SR as f64;
         }
 
@@ -189,13 +193,14 @@ fn main() {
             synth.render(n / 2, n);
             synth.mix_into(&mut left[..n], &mut right[..n]);
             let tap = synth.drop_tap(synth::DropSource::RawNoise, n);
-            engine.process_block(
+            let report = engine.process_block(
                 &mut left[..n],
                 &mut right[..n],
                 Some(tap),
                 &param_sets[i],
                 &Transport::playing_at(128.0, pos),
             );
+            feed_writer.push(&left[..n], &right[..n], &report);
         }
     }
     synth.reset();
@@ -205,5 +210,8 @@ fn main() {
     let events = EVENTS.load(Ordering::SeqCst);
     assert_eq!(events, 0, "process_block touched the heap {events} times");
     assert!(left.iter().chain(right.iter()).all(|v| v.is_finite()));
-    println!("no_alloc: ok (0 heap events across 960 engine and 480 synth blocks)");
+    assert!(ui_feed.heartbeat() >= 1_440, "feed writer did not publish");
+    println!(
+        "no_alloc: ok (0 heap events across 960 engine and 480 synth blocks, ui feed included)"
+    );
 }

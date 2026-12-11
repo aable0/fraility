@@ -16,6 +16,7 @@ pub mod mutate;
 pub mod patterns;
 pub mod wall;
 
+pub use fraility_dsp::feed::{FeedWriter, UiFeed};
 pub use wall::WallParams;
 
 use nih_plug::prelude::ProcessStatus;

@@ -9,7 +9,7 @@
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 use fraility_common::formatters as fmt;
-use fraility_common::{gui, host_transport, WallParams, PROCESS_STATUS};
+use fraility_common::{gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS};
 use fraility_dsp::synth::{
     DropSource, NoiseMode, OscParams, SynthParams, SynthSource, Waveform, ATTACK_RANGE_MS,
     DECAY_RANGE_MS, DETUNE_RANGE_CENTS, MAX_UNISON, OCTAVE_RANGE, RELEASE_RANGE_MS,
@@ -84,6 +84,8 @@ pub struct FrailitySynth {
     params: Arc<FrailitySynthParams>,
     source: SynthSource,
     engine: WallEngine,
+    /// Scope, playhead and limiter feed for the editor.
+    feed: FeedWriter,
     sample_rate: f32,
 }
 
@@ -250,6 +252,7 @@ impl Default for FrailitySynth {
             params: Arc::new(FrailitySynthParams::default()),
             source: SynthSource::new(),
             engine: WallEngine::new(),
+            feed: FeedWriter::new(UiFeed::new()),
             sample_rate: SynthSource::DEFAULT_SAMPLE_RATE,
         }
     }
@@ -322,6 +325,7 @@ impl Plugin for FrailitySynth {
         self.sample_rate = buffer_config.sample_rate;
         self.source.initialize(buffer_config.sample_rate, max_block);
         self.engine.initialize(buffer_config.sample_rate, max_block);
+        self.feed.initialize(buffer_config.sample_rate);
         context.set_latency_samples(self.engine.latency_samples());
         true
     }
@@ -341,6 +345,7 @@ impl Plugin for FrailitySynth {
         let engine_params = self.params.wall.engine_params();
         let drop_source: DropSource = self.params.drop_source.value().into();
         self.source.set_params(&self.params.synth_params());
+        let editor_open = self.params.editor_state.is_open();
 
         let num_samples = buffer.samples();
         let section_len = self.source.max_block().max(1);
@@ -374,13 +379,16 @@ impl Plugin for FrailitySynth {
                 break;
             };
             self.source.mix_into(l, r);
-            self.engine.process_block(
+            let report = self.engine.process_block(
                 l,
                 r,
                 Some(self.source.drop_tap(drop_source, end - start)),
                 &engine_params,
                 &transport.advanced_by(start, self.sample_rate),
             );
+            if editor_open {
+                self.feed.push(l, r, &report);
+            }
             start = end;
         }
         // Events timed past the end of the buffer (should not happen).

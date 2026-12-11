@@ -14,6 +14,7 @@ pub mod biquad;
 pub mod chop;
 pub mod dirt;
 pub mod engine;
+pub mod feed;
 pub mod params;
 pub mod pocket;
 pub mod reverb;

@@ -7,7 +7,7 @@
 // future-incompat lint on newer rustc; nothing in our code triggers it.
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
-use fraility_common::{gui, host_transport, WallParams, PROCESS_STATUS};
+use fraility_common::{gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS};
 use fraility_dsp::engine::INPUT_GAIN_RANGE_DB;
 use fraility_dsp::WallEngine;
 use nih_plug::prelude::*;
@@ -24,6 +24,8 @@ const RAILING: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEB);
 pub struct FrailityFx {
     params: Arc<FrailityFxParams>,
     engine: WallEngine,
+    /// Scope, playhead and limiter feed for the editor.
+    feed: FeedWriter,
 }
 
 #[derive(Params)]
@@ -74,6 +76,7 @@ impl Default for FrailityFx {
         Self {
             params: Arc::new(FrailityFxParams::default()),
             engine: WallEngine::new(),
+            feed: FeedWriter::new(UiFeed::new()),
         }
     }
 }
@@ -133,6 +136,7 @@ impl Plugin for FrailityFx {
             buffer_config.sample_rate,
             buffer_config.max_buffer_size as usize,
         );
+        self.feed.initialize(buffer_config.sample_rate);
         context.set_latency_samples(self.engine.latency_samples());
         true
     }
@@ -151,8 +155,12 @@ impl Plugin for FrailityFx {
         let engine_params = self.params.engine_params();
         if let [left, right, ..] = buffer.as_slice() {
             // `None`: Drop steps expose the clean Dry Input.
-            self.engine
+            let report = self
+                .engine
                 .process_block(left, right, None, &engine_params, &transport);
+            if self.params.editor_state.is_open() {
+                self.feed.push(left, right, &report);
+            }
         }
         PROCESS_STATUS
     }
