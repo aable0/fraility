@@ -38,6 +38,12 @@ const FREEZE_FADE_MS: f32 = 30.0;
 const RT60_MIN: f32 = 0.25;
 const RT60_MAX: f32 = 60.0;
 
+/// RT60 decay time in seconds for a Size / Decay value in `0..=1`
+/// (0.25 s up to 60 s, exponential). Used by the plugins to display Size.
+pub fn rt60_for_size(size: f32) -> f32 {
+    RT60_MIN * (RT60_MAX / RT60_MIN).powf(param01(size))
+}
+
 #[derive(Debug, Clone, Default)]
 struct Allpass {
     line: DelayLine,
@@ -192,7 +198,7 @@ impl LushReverb {
     }
 
     fn update_decay(&mut self, size: f32) {
-        let rt60 = RT60_MIN * (RT60_MAX / RT60_MIN).powf(size);
+        let rt60 = rt60_for_size(size);
         let denom = rt60 * self.sample_rate;
         for (g, len) in self.gains.iter_mut().zip(self.lengths) {
             *g = 10.0_f32.powf(-3.0 * len as f32 / denom).min(1.0);

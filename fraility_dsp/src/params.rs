@@ -192,6 +192,65 @@ impl PatternSlot {
 
 pub type Pattern = [StepMode; STEPS];
 
+impl StepMode {
+    pub const ALL: [Self; 4] = [Self::FullWall, Self::DeadSilence, Self::Stutter, Self::Drop];
+
+    /// 2-bit code used for packed patterns.
+    #[inline]
+    pub fn code(self) -> u32 {
+        match self {
+            Self::FullWall => 0,
+            Self::DeadSilence => 1,
+            Self::Stutter => 2,
+            Self::Drop => 3,
+        }
+    }
+
+    #[inline]
+    pub fn from_code(code: u32) -> Self {
+        match code & 0b11 {
+            0 => Self::FullWall,
+            1 => Self::DeadSilence,
+            2 => Self::Stutter,
+            _ => Self::Drop,
+        }
+    }
+
+    /// The next mode in UI cycling order (Full Wall -> Silence -> Stutter -> Drop).
+    pub fn next(self) -> Self {
+        Self::from_code(self.code() + 1)
+    }
+}
+
+/// Packs a pattern into 32 bits (2 bits per step, step 0 in the low bits),
+/// so it fits in one lock-free atomic.
+pub fn pack_pattern(pattern: &Pattern) -> u32 {
+    pattern
+        .iter()
+        .enumerate()
+        .fold(0, |acc, (i, m)| acc | (m.code() << (2 * i)))
+}
+
+/// Inverse of [`pack_pattern`]. Every `u32` is a valid pattern.
+pub fn unpack_pattern(bits: u32) -> Pattern {
+    std::array::from_fn(|i| StepMode::from_code(bits >> (2 * i)))
+}
+
+/// Factory patterns for slots A–D.
+pub const DEFAULT_PATTERNS: [Pattern; PATTERN_SLOTS] = {
+    use StepMode::{DeadSilence as S, Drop as D, FullWall as W, Stutter as T};
+    [
+        // A: the full wall.
+        [W; STEPS],
+        // B: off-beat gate.
+        [W, W, S, W, W, W, S, W, W, W, S, W, W, W, S, S],
+        // C: stutter fill on the last beat.
+        [W, W, W, W, W, W, W, W, W, W, W, W, T, T, T, T],
+        // D: drop / wall alternation.
+        [W, W, D, D, W, W, D, D, W, W, D, D, W, S, D, D],
+    ]
+};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChopParams {
     pub rate: ChopRate,
@@ -224,6 +283,7 @@ impl Default for ChopParams {
     fn default() -> Self {
         Self {
             smooth: 0.5,
+            patterns: DEFAULT_PATTERNS,
             ..Self::NEUTRAL
         }
     }
@@ -269,6 +329,9 @@ pub struct EngineParams {
     pub pocket: PocketParams,
     /// Master dry/wet (FX Stage 1B), `0..=1`. Applied before the limiter.
     pub master_mix: f32,
+    /// Input Gain into Dirt 1 (FX Stage 1B), `-24..=24` dB. The dry signal
+    /// (master dry/wet and the FX Drop tap) is taken before this gain.
+    pub input_gain_db: f32,
 }
 
 impl Default for EngineParams {
@@ -286,6 +349,7 @@ impl Default for EngineParams {
             chop: ChopParams::default(),
             pocket: PocketParams::default(),
             master_mix: 1.0,
+            input_gain_db: 0.0,
         }
     }
 }
@@ -301,6 +365,7 @@ impl EngineParams {
             chop: ChopParams::NEUTRAL,
             pocket: PocketParams::NEUTRAL,
             master_mix: 1.0,
+            input_gain_db: 0.0,
         }
     }
 }
@@ -328,6 +393,38 @@ impl Transport {
             playing: false,
             tempo_bpm,
             pos_beats: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pattern_pack_round_trips() {
+        for p in DEFAULT_PATTERNS {
+            assert_eq!(unpack_pattern(pack_pattern(&p)), p);
+        }
+        let mut seed = 0x9E37_79B9_u32;
+        for _ in 0..1_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            assert_eq!(pack_pattern(&unpack_pattern(seed)), seed);
+        }
+        assert_eq!(pack_pattern(&[StepMode::FullWall; STEPS]), 0);
+        let mut one = [StepMode::FullWall; STEPS];
+        one[15] = StepMode::Drop;
+        assert_eq!(pack_pattern(&one), 0b11 << 30);
+    }
+
+    #[test]
+    fn step_mode_cycles_through_all_four() {
+        let mut m = StepMode::FullWall;
+        for expected in [StepMode::DeadSilence, StepMode::Stutter, StepMode::Drop, StepMode::FullWall] {
+            m = m.next();
+            assert_eq!(m, expected);
         }
     }
 }

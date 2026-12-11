@@ -1,4 +1,5 @@
-//! Verifies that `WallEngine::process_block` never touches the heap.
+//! Verifies that `WallEngine::process_block` and the `SynthSource` real-time
+//! methods never touch the heap.
 //!
 //! Runs without the libtest harness (`harness = false` in Cargo.toml) so no
 //! other thread can allocate while the counter is armed.
@@ -97,6 +98,38 @@ fn main() {
     let tap = vec![0.1_f32; 1_000];
     let mut seed = 0x1234_5678_u32;
 
+    let mut synth = synth::SynthSource::new();
+    synth.initialize(SR, MAX_BLOCK);
+    let waves = [
+        synth::Waveform::Saw,
+        synth::Waveform::Square,
+        synth::Waveform::Triangle,
+        synth::Waveform::Sine,
+    ];
+    let noises = [
+        synth::NoiseMode::White,
+        synth::NoiseMode::StaticCrackle,
+        synth::NoiseMode::HarshHiss,
+    ];
+    let synth_sets: Vec<synth::SynthParams> = (0..12)
+        .map(|i| synth::SynthParams {
+            osc1: synth::OscParams {
+                waveform: waves[i % 4],
+                octave: (i % 5) as i32 - 2,
+            },
+            osc2: synth::OscParams {
+                waveform: waves[(i + 1) % 4],
+                octave: -((i % 3) as i32),
+            },
+            unison_voices: (i % 7) as u32 + 1,
+            cross_mod: (i % 3) as f32 / 2.0,
+            noise_level: 0.5,
+            noise_mode: noises[i % 3],
+            release_ms: 5.0 + 40.0 * i as f32,
+            ..synth::SynthParams::default()
+        })
+        .collect();
+
     // Self-check: the counter must see a deliberate allocation.
     ARMED.store(true, Ordering::SeqCst);
     drop(std::hint::black_box(vec![1_u8; 16]));
@@ -137,12 +170,40 @@ fn main() {
             );
             pos += n as f64 * 128.0 / 60.0 / SR as f64;
         }
+
+        // Synth source: note on/off churn with more notes than voices, so
+        // stealing, pending notes and releases all happen while armed.
+        for (i, sp) in synth_sets.iter().enumerate() {
+            let note = ((round * 7 + i * 5) % 96) as u8 + 12;
+            synth.note_on(note, 0.8);
+            synth.note_on(note.wrapping_add(4), 0.6);
+            if i % 3 == 0 {
+                synth.note_off(note);
+            }
+            if round % 10 == 9 && i == 0 {
+                synth.all_notes_off();
+            }
+            synth.set_params(sp);
+            let n = block_sizes[(round + i) % block_sizes.len()].min(MAX_BLOCK);
+            synth.render(0, n / 2);
+            synth.render(n / 2, n);
+            synth.mix_into(&mut left[..n], &mut right[..n]);
+            let tap = synth.drop_tap(synth::DropSource::RawNoise, n);
+            engine.process_block(
+                &mut left[..n],
+                &mut right[..n],
+                Some(tap),
+                &param_sets[i],
+                &Transport::playing_at(128.0, pos),
+            );
+        }
     }
+    synth.reset();
     engine.reset();
     ARMED.store(false, Ordering::SeqCst);
 
     let events = EVENTS.load(Ordering::SeqCst);
     assert_eq!(events, 0, "process_block touched the heap {events} times");
     assert!(left.iter().chain(right.iter()).all(|v| v.is_finite()));
-    println!("no_alloc: ok (0 heap events across 960 blocks)");
+    println!("no_alloc: ok (0 heap events across 960 engine and 480 synth blocks)");
 }

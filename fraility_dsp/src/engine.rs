@@ -12,11 +12,14 @@ use crate::params::{EngineParams, StepMode, Transport};
 use crate::pocket::MixPocket;
 use crate::reverb::LushReverb;
 use crate::sculpt::SculptEq;
-use crate::util::{param01, sanitize, Smoother};
+use crate::util::{db_to_gain, param01, param_range, sanitize, Smoother};
 
 /// Every input (and drop tap) sample is clamped to this magnitude.
 pub const INPUT_LIMIT: f32 = 64.0;
 const MASTER_SMOOTH_MS: f32 = 20.0;
+const INPUT_GAIN_SMOOTH_MS: f32 = 20.0;
+/// Input Gain range (FX Stage 1B), in dB.
+pub const INPUT_GAIN_RANGE_DB: (f32, f32) = (-24.0, 24.0);
 
 /// What the UI needs to know about the block just processed.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -43,6 +46,8 @@ pub struct WallEngine {
     dry: [Vec<f32>; 2],
     drop: [Vec<f32>; 2],
     master_mix: Smoother,
+    /// Linear input gain into Dirt 1 (applied after the dry capture).
+    input_gain: Smoother,
     needs_snap: bool,
 }
 
@@ -69,6 +74,7 @@ impl WallEngine {
             dry: Default::default(),
             drop: Default::default(),
             master_mix: Smoother::new(1.0),
+            input_gain: Smoother::new(1.0),
             needs_snap: true,
         };
         e.initialize(Self::DEFAULT_SAMPLE_RATE, Self::DEFAULT_MAX_BLOCK);
@@ -95,6 +101,7 @@ impl WallEngine {
             *buf = vec![0.0; self.max_block];
         }
         self.master_mix.set_time(MASTER_SMOOTH_MS, sr);
+        self.input_gain.set_time(INPUT_GAIN_SMOOTH_MS, sr);
         self.reset();
     }
 
@@ -145,9 +152,13 @@ impl WallEngine {
         self.chop.set_params(&params.chop);
         self.pocket.set_params(&params.pocket);
         self.master_mix.set_target(param01(params.master_mix));
+        let (lo, hi) = INPUT_GAIN_RANGE_DB;
+        self.input_gain
+            .set_target(db_to_gain(param_range(params.input_gain_db, lo, hi, 0.0)));
         if self.needs_snap {
             self.needs_snap = false;
             self.master_mix.snap_to_target();
+            self.input_gain.snap_to_target();
         }
         self.chop.sync(transport);
 
@@ -194,10 +205,13 @@ impl WallEngine {
             .zip(dry_l.iter_mut())
             .zip(dry_r.iter_mut())
         {
-            *l = sanitize(*l, INPUT_LIMIT);
-            *r = sanitize(*r, INPUT_LIMIT);
-            *dl = *l;
-            *dr = *r;
+            *dl = sanitize(*l, INPUT_LIMIT);
+            *dr = sanitize(*r, INPUT_LIMIT);
+            // Input Gain drives Dirt 1 only: the dry copy (master dry/wet
+            // and the FX Drop tap) stays clean at unity.
+            let g = self.input_gain.tick();
+            *l = sanitize(*dl * g, INPUT_LIMIT);
+            *r = sanitize(*dr * g, INPUT_LIMIT);
         }
 
         let use_tap = if let Some((tap_l, tap_r)) = drop_tap {
@@ -249,7 +263,7 @@ mod tests {
     use super::*;
     use crate::params::*;
     use crate::pocket::CEILING_DB;
-    use crate::test_util::{peak, sine, Noise, SR};
+    use crate::test_util::{peak, rms, sine, Noise, SR};
     use crate::util::db_to_gain;
 
     fn engine(max_block: usize) -> WallEngine {
@@ -337,6 +351,7 @@ mod tests {
                 width: 2.0,
             },
             master_mix: 1.0,
+            input_gain_db: 0.0,
         }
     }
 
@@ -402,6 +417,46 @@ mod tests {
         run(&mut e, &mut l, &mut r, None, &p, 512);
         assert_eq!(&l[lat..], &src_l[..n - lat]);
         assert_eq!(&r[lat..], &src_r[..n - lat]);
+    }
+
+    #[test]
+    fn input_gain_drives_the_wall_but_not_the_dry_or_drop_signal() {
+        let n = SR as usize / 2;
+        let mut noise = Noise::new(91);
+        let src_l = noise.block(n, 0.01);
+        let src_r = noise.block(n, 0.01);
+
+        // 0 % wet at +24 dB: the output is the clean input at unity, delayed.
+        let mut p = EngineParams::neutral();
+        p.input_gain_db = 24.0;
+        p.master_mix = 0.0;
+        let mut e = engine(512);
+        let lat = e.latency_samples() as usize;
+        let (mut l, mut r) = (src_l.clone(), src_r.clone());
+        run(&mut e, &mut l, &mut r, None, &p, 512);
+        assert_eq!(&l[lat..], &src_l[..n - lat]);
+        assert_eq!(&r[lat..], &src_r[..n - lat]);
+
+        // 100 % wet, all Drop: the FX Drop tap is the clean (ungained) input.
+        p.master_mix = 1.0;
+        p.chop.patterns[0] = [StepMode::Drop; STEPS];
+        let mut e = engine(512);
+        let (mut l, mut r) = (src_l.clone(), src_r.clone());
+        run(&mut e, &mut l, &mut r, None, &p, 512);
+        assert_eq!(&l[lat..], &src_l[..n - lat]);
+
+        // 100 % wet, Full Wall: the wall itself is +24 dB hotter than at 0 dB.
+        p.chop.patterns[0] = [StepMode::FullWall; STEPS];
+        let wall = |gain_db: f32| {
+            let mut p = p;
+            p.input_gain_db = gain_db;
+            let mut e = engine(512);
+            let (mut l, mut r) = (src_l.clone(), src_r.clone());
+            run(&mut e, &mut l, &mut r, None, &p, 512);
+            rms(&l[n / 2..])
+        };
+        let gain_db = 20.0 * (wall(24.0) / wall(0.0)).log10();
+        assert!((gain_db - 24.0).abs() < 0.05, "{gain_db}");
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub mod params;
 pub mod pocket;
 pub mod reverb;
 pub mod sculpt;
+pub mod synth;
 pub mod util;
 
 #[cfg(test)]

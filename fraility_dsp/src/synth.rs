@@ -1,0 +1,1231 @@
+//! Stage 1A: the polyphonic chord synth + noise source of Fraility Synth.
+//!
+//! [`SynthSource`] renders two separate stereo buses into buffers allocated in
+//! `initialize()`: the oscillators ("Dry Synth") and the noise generator
+//! ("Raw Noise"). Their sum feeds Dirt 1, and the Drop Source switch picks one
+//! of them as the Wall Engine's drop tap.
+//!
+//! Real-time contract (same as the engine): only `initialize()` allocates.
+//! Voices live in a fixed array, the cross-mod path is sanitized, and every
+//! recursive state is flushed of denormals.
+
+use crate::util::{flush_denormal, lowpass_coeff, param01, param_range, sanitize, Smoother};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+
+/// Fixed polyphony.
+pub const MAX_VOICES: usize = 16;
+/// Maximum unison sub-oscillators per oscillator.
+pub const MAX_UNISON: usize = 7;
+/// Fade-out length of a stolen voice.
+pub const STEAL_FADE_MS: f32 = 3.0;
+
+pub const ATTACK_RANGE_MS: (f32, f32) = (0.5, 10_000.0);
+pub const DECAY_RANGE_MS: (f32, f32) = (1.0, 10_000.0);
+pub const RELEASE_RANGE_MS: (f32, f32) = (1.0, 20_000.0);
+pub const DETUNE_RANGE_CENTS: (f32, f32) = (0.0, 50.0);
+pub const OCTAVE_RANGE: (i32, i32) = (-2, 2);
+/// Peak cross-mod phase-modulation index, in radians.
+pub const CROSS_MOD_MAX_RAD: f32 = 8.0;
+
+const SMOOTH_MS: f32 = 20.0;
+/// Control-rate frame: smoothed values that need transcendental maths
+/// (detune ratios) are refreshed once per frame.
+const FRAME: usize = 16;
+const VOICE_GAIN: f32 = 0.25;
+const NOISE_GAIN: f32 = 0.25;
+/// Envelope level treated as silence when finishing a release.
+const ENV_FLOOR: f32 = 1.0e-4;
+/// ln(0.001): decay/release segments fall 60 dB over their set time.
+const LN_MINUS_60DB: f32 = -6.907_755;
+const UNISON_PAN_WIDTH: f32 = 0.9;
+const CRACKLE_RATE_HZ: f32 = 120.0;
+const CRACKLE_DECAY_MS: f32 = 0.4;
+const HISS_HP_HZ: f32 = 3_000.0;
+/// Cross-mod oscillator input is clamped to this before modulating.
+const XMOD_LIMIT: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Waveform {
+    #[default]
+    Saw,
+    Square,
+    Triangle,
+    Sine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoiseMode {
+    #[default]
+    White,
+    StaticCrackle,
+    HarshHiss,
+}
+
+/// Which isolated bus a `Drop` step exposes on Fraility Synth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DropSource {
+    #[default]
+    DrySynth,
+    RawNoise,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OscParams {
+    pub waveform: Waveform,
+    /// Octave switch, `-2..=2`.
+    pub octave: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SynthParams {
+    pub osc1: OscParams,
+    pub osc2: OscParams,
+    /// Osc 1/2 balance, `0` = Osc 1 only, `1` = Osc 2 only (equal power).
+    pub osc_mix: f32,
+    /// Oscillator bus level, `0..=1` (0 leaves pure noise).
+    pub osc_level: f32,
+    /// Unison sub-oscillators per oscillator, `1..=7`.
+    pub unison_voices: u32,
+    /// Unison spread, `0..=50` cents (outermost pair).
+    pub unison_detune_cents: f32,
+    /// Osc 1 -> Osc 2 phase modulation, `0..=1`.
+    pub cross_mod: f32,
+    /// Noise level, `0..=1`.
+    pub noise_level: f32,
+    pub noise_mode: NoiseMode,
+    pub attack_ms: f32,
+    pub decay_ms: f32,
+    /// Sustain level, `0..=1`.
+    pub sustain: f32,
+    pub release_ms: f32,
+}
+
+impl Default for SynthParams {
+    fn default() -> Self {
+        Self {
+            osc1: OscParams {
+                waveform: Waveform::Saw,
+                octave: 0,
+            },
+            osc2: OscParams {
+                waveform: Waveform::Square,
+                octave: -1,
+            },
+            osc_mix: 0.35,
+            osc_level: 0.8,
+            unison_voices: 5,
+            unison_detune_cents: 18.0,
+            cross_mod: 0.0,
+            noise_level: 0.05,
+            noise_mode: NoiseMode::White,
+            attack_ms: 30.0,
+            decay_ms: 800.0,
+            sustain: 0.8,
+            release_ms: 1_200.0,
+        }
+    }
+}
+
+/// Per-block envelope increments shared by all voices.
+#[derive(Debug, Clone, Copy)]
+struct EnvCoefs {
+    attack_inc: f32,
+    decay_coef: f32,
+    sustain: f32,
+    release_coef: f32,
+}
+
+impl EnvCoefs {
+    fn new(p: &SynthParams, sr: f32) -> Self {
+        let samples = |ms: f32, (lo, hi): (f32, f32), fallback: f32| {
+            (param_range(ms, lo, hi, fallback) * 0.001 * sr).max(1.0)
+        };
+        Self {
+            attack_inc: 1.0 / samples(p.attack_ms, ATTACK_RANGE_MS, 10.0),
+            decay_coef: (LN_MINUS_60DB / samples(p.decay_ms, DECAY_RANGE_MS, 500.0)).exp(),
+            sustain: param01(p.sustain),
+            release_coef: (LN_MINUS_60DB / samples(p.release_ms, RELEASE_RANGE_MS, 500.0))
+                .exp(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Stage {
+    #[default]
+    Idle,
+    Attack,
+    /// Decay towards the sustain level, then hold there.
+    Decay,
+    Release,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Envelope {
+    stage: Stage,
+    level: f32,
+}
+
+impl Envelope {
+    #[inline]
+    fn tick(&mut self, c: &EnvCoefs) -> f32 {
+        match self.stage {
+            Stage::Idle => {}
+            Stage::Attack => {
+                self.level += c.attack_inc;
+                if self.level >= 1.0 {
+                    self.level = 1.0;
+                    self.stage = Stage::Decay;
+                }
+            }
+            Stage::Decay => {
+                self.level = flush_denormal(c.sustain + (self.level - c.sustain) * c.decay_coef);
+                if c.sustain <= 0.0 && self.level < ENV_FLOOR {
+                    self.kill();
+                }
+            }
+            Stage::Release => {
+                self.level = flush_denormal(self.level * c.release_coef);
+                if self.level < ENV_FLOOR {
+                    self.kill();
+                }
+            }
+        }
+        self.level
+    }
+
+    fn kill(&mut self) {
+        self.stage = Stage::Idle;
+        self.level = 0.0;
+    }
+}
+
+/// xorshift32 in `-1..1`.
+#[derive(Debug, Clone, Copy)]
+struct Rng(u32);
+
+impl Rng {
+    fn new(seed: u32) -> Self {
+        Self(seed.max(1))
+    }
+
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+
+    #[inline]
+    fn bipolar(&mut self) -> f32 {
+        (self.next_u32() >> 8) as f32 * (2.0 / (1u32 << 24) as f32) - 1.0
+    }
+
+    #[inline]
+    fn unit(&mut self) -> f32 {
+        (self.next_u32() >> 8) as f32 * (1.0 / (1u32 << 24) as f32)
+    }
+}
+
+/// Per-sample noise constants.
+#[derive(Debug, Clone, Copy)]
+struct NoiseCoefs {
+    crackle_prob: f32,
+    crackle_decay: f32,
+    hiss_lp: f32,
+}
+
+/// One channel of the noise generator.
+#[derive(Debug, Clone, Copy)]
+struct NoiseGen {
+    rng: Rng,
+    crackle: f32,
+    lp: f32,
+}
+
+impl NoiseGen {
+    fn new(seed: u32) -> Self {
+        Self {
+            rng: Rng::new(seed),
+            crackle: 0.0,
+            lp: 0.0,
+        }
+    }
+
+    #[inline]
+    fn next(&mut self, mode: NoiseMode, c: &NoiseCoefs) -> f32 {
+        let white = self.rng.bipolar();
+        match mode {
+            NoiseMode::White => white,
+            NoiseMode::StaticCrackle => {
+                // Sparse random-sign impulses with a very short decay over a
+                // faint hiss bed: vinyl / broken-cable static.
+                if self.rng.unit() < c.crackle_prob {
+                    let amp = 0.4 + 0.6 * self.rng.unit();
+                    self.crackle = if white >= 0.0 { amp } else { -amp } * 2.0;
+                }
+                self.crackle = flush_denormal(self.crackle * c.crackle_decay);
+                self.crackle + 0.03 * white
+            }
+            NoiseMode::HarshHiss => {
+                // High-passed white noise pushed into a hard ceiling.
+                self.lp = flush_denormal(white + c.hiss_lp * (self.lp - white));
+                ((white - self.lp) * 3.0).clamp(-1.0, 1.0)
+            }
+        }
+    }
+}
+
+/// Everything a voice needs for one control frame.
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    len: usize,
+    unison: usize,
+    ratios: [f32; MAX_UNISON],
+    pan: [(f32, f32); MAX_UNISON],
+    g1: [f32; FRAME],
+    g2: [f32; FRAME],
+    xmod: [f32; FRAME],
+    osc_level: [f32; FRAME],
+    noise_level: [f32; FRAME],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Voice {
+    /// `None` when free.
+    note: Option<u8>,
+    velocity_gain: f32,
+    /// Note-on order; lower is older.
+    age: u64,
+    env: Envelope,
+    phase1: [f32; MAX_UNISON],
+    phase2: [f32; MAX_UNISON],
+    /// Gain of the steal fade-out (1 when not stealing).
+    steal_gain: f32,
+    stealing: bool,
+    /// Note to start once the steal fade-out reaches zero.
+    pending: Option<(u8, f32, u64)>,
+    /// The pending note was released before it could start.
+    pending_off: bool,
+    rng: Rng,
+    noise: [NoiseGen; 2],
+}
+
+impl Voice {
+    fn new(index: usize) -> Self {
+        let seed = 0x9E37_79B9_u32.wrapping_mul(index as u32 + 1);
+        Self {
+            note: None,
+            velocity_gain: 0.0,
+            age: 0,
+            env: Envelope::default(),
+            phase1: [0.0; MAX_UNISON],
+            phase2: [0.0; MAX_UNISON],
+            steal_gain: 1.0,
+            stealing: false,
+            pending: None,
+            pending_off: false,
+            rng: Rng::new(seed),
+            noise: [
+                NoiseGen::new(seed ^ 0x1234_5678),
+                NoiseGen::new(seed ^ 0x8765_4321),
+            ],
+        }
+    }
+
+    fn is_free(&self) -> bool {
+        self.note.is_none()
+    }
+
+    fn start(&mut self, note: u8, velocity: f32, age: u64) {
+        self.note = Some(note);
+        self.velocity_gain = 0.3 + 0.7 * param01(velocity);
+        self.age = age;
+        self.env = Envelope {
+            stage: Stage::Attack,
+            level: 0.0,
+        };
+        for p in self.phase1.iter_mut().chain(self.phase2.iter_mut()) {
+            *p = self.rng.unit();
+        }
+        self.steal_gain = 1.0;
+        self.stealing = false;
+    }
+
+    /// Same note again: re-attack from the current level, no phase reset.
+    fn retrigger(&mut self, velocity: f32, age: u64) {
+        self.velocity_gain = 0.3 + 0.7 * param01(velocity);
+        self.age = age;
+        self.env.stage = Stage::Attack;
+    }
+
+    fn steal(&mut self, note: u8, velocity: f32, age: u64) {
+        self.stealing = true;
+        self.pending = Some((note, velocity, age));
+        self.pending_off = false;
+    }
+
+    fn release(&mut self) {
+        if self.env.stage != Stage::Idle {
+            self.env.stage = Stage::Release;
+        }
+    }
+
+    fn free(&mut self) {
+        self.note = None;
+        self.env.kill();
+        self.stealing = false;
+        self.steal_gain = 1.0;
+        self.pending = None;
+        self.pending_off = false;
+    }
+
+    /// Called when the steal fade reaches zero.
+    fn finish_steal(&mut self) {
+        let pending_off = self.pending_off;
+        match self.pending.take() {
+            Some((note, velocity, age)) => {
+                self.start(note, velocity, age);
+                if pending_off {
+                    self.release();
+                }
+                self.pending_off = false;
+            }
+            None => self.free(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render(
+        &mut self,
+        f: &Frame,
+        p: &SynthParams,
+        env_c: &EnvCoefs,
+        noise_c: &NoiseCoefs,
+        steal_step: f32,
+        inv_sr: f32,
+        out: [&mut [f32]; 4],
+    ) {
+        let Some(note) = self.note else {
+            return;
+        };
+        let [osc_l, osc_r, noise_l, noise_r] = out;
+        let base = 440.0 * ((note as f32 - 69.0) / 12.0).exp2();
+        let oct = |o: &OscParams| {
+            let (lo, hi) = OCTAVE_RANGE;
+            (o.octave.clamp(lo, hi) as f32).exp2()
+        };
+        let (f1, f2) = (base * oct(&p.osc1), base * oct(&p.osc2));
+        let n = f.unison;
+        let mut dt1 = [0.0_f32; MAX_UNISON];
+        let mut dt2 = [0.0_f32; MAX_UNISON];
+        for u in 0..n {
+            dt1[u] = (f1 * f.ratios[u] * inv_sr).min(0.45);
+            dt2[u] = (f2 * f.ratios[u] * inv_sr).min(0.45);
+        }
+        let norm = (2.0 / n as f32).sqrt() * VOICE_GAIN;
+        let xmod_scale = CROSS_MOD_MAX_RAD / std::f32::consts::TAU;
+
+        for j in 0..f.len {
+            if self.stealing {
+                self.steal_gain -= steal_step;
+                if self.steal_gain <= 0.0 {
+                    self.finish_steal();
+                    if self.is_free() {
+                        return;
+                    }
+                }
+            }
+            let env = self.env.tick(env_c);
+            if self.env.stage == Stage::Idle {
+                self.free();
+                return;
+            }
+            let amp = env * self.velocity_gain * self.steal_gain.max(0.0);
+
+            let (mut l, mut r) = (0.0, 0.0);
+            let xm = f.xmod[j] * xmod_scale;
+            for u in 0..n {
+                let p1 = self.phase1[u];
+                let o1 = sanitize(wave(p.osc1.waveform, p1, dt1[u]), XMOD_LIMIT);
+                self.phase1[u] = wrap(p1 + dt1[u]);
+                let p2 = self.phase2[u];
+                let o2 = wave(p.osc2.waveform, wrap(p2 + xm * o1), dt2[u]);
+                self.phase2[u] = wrap(p2 + dt2[u]);
+                let s = o1 * f.g1[j] + o2 * f.g2[j];
+                let (pl, pr) = f.pan[u];
+                l += s * pl;
+                r += s * pr;
+            }
+            let osc_amp = amp * norm * f.osc_level[j];
+            if let (Some(ol), Some(or)) = (osc_l.get_mut(j), osc_r.get_mut(j)) {
+                *ol += l * osc_amp;
+                *or += r * osc_amp;
+            }
+            let noise_amp = amp * NOISE_GAIN * f.noise_level[j];
+            let [gl, gr] = &mut self.noise;
+            let (nl, nr) = (gl.next(p.noise_mode, noise_c), gr.next(p.noise_mode, noise_c));
+            if let (Some(dl), Some(dr)) = (noise_l.get_mut(j), noise_r.get_mut(j)) {
+                *dl += nl * noise_amp;
+                *dr += nr * noise_amp;
+            }
+        }
+    }
+}
+
+/// Wraps a phase into `0..1`; non-finite phases restart at 0.
+#[inline]
+fn wrap(p: f32) -> f32 {
+    let w = p - p.floor();
+    if w.is_finite() && w < 1.0 {
+        w
+    } else {
+        0.0
+    }
+}
+
+/// PolyBLEP residual for a discontinuity at phase 0.
+#[inline]
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0 {
+        0.0
+    } else if t < dt {
+        let x = t / dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
+}
+
+/// Fast sine of a phase in cycles (`0..1`), max error about 1e-3.
+#[inline]
+fn fast_sin(phase: f32) -> f32 {
+    // Map to -0.5..0.5 cycles, then a parabola with one correction pass.
+    let t = phase - 0.5;
+    let y = -8.0 * t * (1.0 - 2.0 * t.abs());
+    0.225 * (y * y.abs() - y) + y
+}
+
+#[inline]
+fn wave(w: Waveform, p: f32, dt: f32) -> f32 {
+    match w {
+        Waveform::Saw => 2.0 * p - 1.0 - poly_blep(p, dt),
+        Waveform::Square => {
+            let naive = if p < 0.5 { 1.0 } else { -1.0 };
+            naive + poly_blep(p, dt) - poly_blep(wrap(p + 0.5), dt)
+        }
+        Waveform::Triangle => 1.0 - 4.0 * (p - 0.5).abs(),
+        Waveform::Sine => fast_sin(p),
+    }
+}
+
+/// Unison spread position of sub-oscillator `u` of `n`, in `-1..=1`.
+fn spread(u: usize, n: usize) -> f32 {
+    if n <= 1 {
+        0.0
+    } else {
+        u as f32 / (n - 1) as f32 * 2.0 - 1.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SynthSource {
+    sample_rate: f32,
+    max_block: usize,
+    voices: [Voice; MAX_VOICES],
+    next_age: u64,
+    params: SynthParams,
+    env: EnvCoefs,
+    noise: NoiseCoefs,
+    steal_step: f32,
+    osc_mix: Smoother,
+    osc_level: Smoother,
+    detune: Smoother,
+    cross_mod: Smoother,
+    noise_level: Smoother,
+    needs_snap: bool,
+    /// `[osc L, osc R, noise L, noise R]`, each `max_block` long.
+    buses: [Vec<f32>; 4],
+}
+
+impl Default for SynthSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SynthSource {
+    pub const DEFAULT_SAMPLE_RATE: f32 = 44_100.0;
+    pub const DEFAULT_MAX_BLOCK: usize = 512;
+
+    pub fn new() -> Self {
+        let params = SynthParams::default();
+        let mut s = Self {
+            sample_rate: Self::DEFAULT_SAMPLE_RATE,
+            max_block: Self::DEFAULT_MAX_BLOCK,
+            voices: std::array::from_fn(Voice::new),
+            next_age: 0,
+            params,
+            env: EnvCoefs::new(&params, Self::DEFAULT_SAMPLE_RATE),
+            noise: NoiseCoefs {
+                crackle_prob: 0.0,
+                crackle_decay: 0.0,
+                hiss_lp: 0.0,
+            },
+            steal_step: 1.0,
+            osc_mix: Smoother::new(0.0),
+            osc_level: Smoother::new(0.0),
+            detune: Smoother::new(0.0),
+            cross_mod: Smoother::new(0.0),
+            noise_level: Smoother::new(0.0),
+            needs_snap: true,
+            buses: Default::default(),
+        };
+        s.initialize(Self::DEFAULT_SAMPLE_RATE, Self::DEFAULT_MAX_BLOCK);
+        s
+    }
+
+    /// Not real-time safe: allocates the bus buffers.
+    pub fn initialize(&mut self, sample_rate: f32, max_block: usize) {
+        self.sample_rate = if sample_rate.is_finite() && sample_rate >= 1_000.0 {
+            sample_rate.min(1_536_000.0)
+        } else {
+            Self::DEFAULT_SAMPLE_RATE
+        };
+        self.max_block = max_block.clamp(1, 1 << 16);
+        let sr = self.sample_rate;
+        for bus in self.buses.iter_mut() {
+            *bus = vec![0.0; self.max_block];
+        }
+        for s in [
+            &mut self.osc_mix,
+            &mut self.osc_level,
+            &mut self.detune,
+            &mut self.cross_mod,
+            &mut self.noise_level,
+        ] {
+            s.set_time(SMOOTH_MS, sr);
+        }
+        self.noise = NoiseCoefs {
+            crackle_prob: CRACKLE_RATE_HZ / sr,
+            crackle_decay: (-1.0 / (CRACKLE_DECAY_MS * 0.001 * sr)).exp(),
+            hiss_lp: lowpass_coeff(HISS_HP_HZ, sr),
+        };
+        self.steal_step = 1.0 / (STEAL_FADE_MS * 0.001 * sr).max(1.0);
+        self.env = EnvCoefs::new(&self.params, sr);
+        self.reset();
+    }
+
+    /// Kills every voice and clears all state.
+    pub fn reset(&mut self) {
+        self.voices = std::array::from_fn(Voice::new);
+        self.next_age = 0;
+        for bus in self.buses.iter_mut() {
+            bus.fill(0.0);
+        }
+        self.needs_snap = true;
+    }
+
+    pub fn max_block(&self) -> usize {
+        self.max_block
+    }
+
+    /// Call once per block before rendering.
+    pub fn set_params(&mut self, p: &SynthParams) {
+        self.params = *p;
+        self.params.unison_voices = p.unison_voices.clamp(1, MAX_UNISON as u32);
+        self.env = EnvCoefs::new(p, self.sample_rate);
+        let (dlo, dhi) = DETUNE_RANGE_CENTS;
+        self.osc_mix.set_target(param01(p.osc_mix));
+        self.osc_level.set_target(param01(p.osc_level));
+        self.detune
+            .set_target(param_range(p.unison_detune_cents, dlo, dhi, 0.0));
+        self.cross_mod.set_target(param01(p.cross_mod));
+        self.noise_level.set_target(param01(p.noise_level));
+        if self.needs_snap {
+            self.needs_snap = false;
+            for s in [
+                &mut self.osc_mix,
+                &mut self.osc_level,
+                &mut self.detune,
+                &mut self.cross_mod,
+                &mut self.noise_level,
+            ] {
+                s.snap_to_target();
+            }
+        }
+    }
+
+    /// Starts a note. Velocity `<= 0` is treated as a note-off.
+    pub fn note_on(&mut self, note: u8, velocity: f32) {
+        if velocity.is_nan() || velocity <= 0.0 {
+            self.note_off(note);
+            return;
+        }
+        let age = self.next_age;
+        self.next_age += 1;
+
+        // 1. The same note still sounding: retrigger it in place.
+        if let Some(v) = self
+            .voices
+            .iter_mut()
+            .find(|v| v.note == Some(note) && !v.stealing)
+        {
+            v.retrigger(velocity, age);
+            return;
+        }
+        // 2. A free voice.
+        if let Some(v) = self.voices.iter_mut().find(|v| v.is_free()) {
+            v.start(note, velocity, age);
+            return;
+        }
+        // 3. Steal the oldest releasing voice, else the oldest voice, else
+        //    replace the pending note of the oldest voice already fading out.
+        let oldest = |want_release: bool, want_stealing: bool| {
+            self.voices
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| {
+                    v.stealing == want_stealing
+                        && (!want_release || v.env.stage == Stage::Release)
+                })
+                .min_by_key(|(_, v)| v.age)
+                .map(|(i, _)| i)
+        };
+        let victim = oldest(true, false)
+            .or_else(|| oldest(false, false))
+            .or_else(|| oldest(false, true));
+        if let Some(v) = victim.and_then(|i| self.voices.get_mut(i)) {
+            v.steal(note, velocity, age);
+        }
+    }
+
+    pub fn note_off(&mut self, note: u8) {
+        for v in self.voices.iter_mut() {
+            if v.stealing {
+                if matches!(v.pending, Some((n, _, _)) if n == note) {
+                    v.pending_off = true;
+                }
+            } else if v.note == Some(note) {
+                v.release();
+            }
+        }
+    }
+
+    /// Hard-stops a note (host choke).
+    pub fn choke(&mut self, note: u8) {
+        for v in self.voices.iter_mut() {
+            if v.note == Some(note) && !v.stealing {
+                v.free();
+            } else if v.stealing && matches!(v.pending, Some((n, _, _)) if n == note) {
+                v.pending = None;
+            }
+        }
+    }
+
+    /// Releases every voice.
+    pub fn all_notes_off(&mut self) {
+        for v in self.voices.iter_mut() {
+            if v.stealing {
+                v.pending_off = true;
+            } else {
+                v.release();
+            }
+        }
+    }
+
+    /// Number of voices currently producing sound (including fading ones).
+    pub fn active_voices(&self) -> usize {
+        self.voices.iter().filter(|v| !v.is_free()).count()
+    }
+
+    /// Notes the voices are currently playing (a stealing voice reports its
+    /// pending note), in voice order.
+    pub fn sounding_notes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.voices.iter().filter_map(|v| {
+            if v.stealing {
+                v.pending.map(|(n, _, _)| n)
+            } else {
+                v.note
+            }
+        })
+    }
+
+    /// Renders samples `start..end` of the current block into the buses
+    /// (overwriting them). `end` is clamped to `max_block`.
+    pub fn render(&mut self, start: usize, end: usize) {
+        let end = end.min(self.max_block);
+        if start >= end {
+            return;
+        }
+        let inv_sr = 1.0 / self.sample_rate;
+        let p = self.params;
+        let env_c = self.env;
+        let noise_c = self.noise;
+        let steal_step = self.steal_step;
+        let unison = p.unison_voices.clamp(1, MAX_UNISON as u32) as usize;
+        let [bus_osc_l, bus_osc_r, bus_noise_l, bus_noise_r] = &mut self.buses;
+
+        let mut pos = start;
+        while pos < end {
+            let len = (end - pos).min(FRAME);
+            let range = pos..pos + len;
+            let (Some(ol), Some(or), Some(nl), Some(nr)) = (
+                bus_osc_l.get_mut(range.clone()),
+                bus_osc_r.get_mut(range.clone()),
+                bus_noise_l.get_mut(range.clone()),
+                bus_noise_r.get_mut(range),
+            ) else {
+                return;
+            };
+            for b in [&mut *ol, &mut *or, &mut *nl, &mut *nr] {
+                b.fill(0.0);
+            }
+
+            let detune = self.detune.value();
+            let mut frame = Frame {
+                len,
+                unison,
+                ratios: [1.0; MAX_UNISON],
+                pan: [(0.0, 0.0); MAX_UNISON],
+                g1: [0.0; FRAME],
+                g2: [0.0; FRAME],
+                xmod: [0.0; FRAME],
+                osc_level: [0.0; FRAME],
+                noise_level: [0.0; FRAME],
+            };
+            for u in 0..unison {
+                let s = spread(u, unison);
+                frame.ratios[u] = (s * detune / 1_200.0).exp2();
+                let angle = (s * UNISON_PAN_WIDTH + 1.0) * FRAC_PI_4;
+                frame.pan[u] = (angle.cos(), angle.sin());
+            }
+            for j in 0..len {
+                let m = self.osc_mix.tick() * FRAC_PI_2;
+                frame.g1[j] = m.cos();
+                frame.g2[j] = m.sin();
+                frame.xmod[j] = self.cross_mod.tick();
+                frame.osc_level[j] = self.osc_level.tick();
+                frame.noise_level[j] = self.noise_level.tick();
+                self.detune.tick();
+            }
+
+            for v in self.voices.iter_mut() {
+                v.render(
+                    &frame,
+                    &p,
+                    &env_c,
+                    &noise_c,
+                    steal_step,
+                    inv_sr,
+                    [&mut *ol, &mut *or, &mut *nl, &mut *nr],
+                );
+            }
+            pos += len;
+        }
+    }
+
+    /// The oscillator ("Dry Synth") bus for the first `len` samples.
+    pub fn osc_bus(&self, len: usize) -> (&[f32], &[f32]) {
+        let [l, r, _, _] = &self.buses;
+        (head(l, len), head(r, len))
+    }
+
+    /// The noise ("Raw Noise") bus for the first `len` samples.
+    pub fn noise_bus(&self, len: usize) -> (&[f32], &[f32]) {
+        let [_, _, l, r] = &self.buses;
+        (head(l, len), head(r, len))
+    }
+
+    /// The drop tap selected by the Drop Source switch.
+    pub fn drop_tap(&self, source: DropSource, len: usize) -> (&[f32], &[f32]) {
+        match source {
+            DropSource::DrySynth => self.osc_bus(len),
+            DropSource::RawNoise => self.noise_bus(len),
+        }
+    }
+
+    /// Writes osc + noise (the signal into Dirt 1) for the first
+    /// `min(left.len(), right.len(), max_block)` samples.
+    pub fn mix_into(&self, left: &mut [f32], right: &mut [f32]) {
+        let [osc_l, osc_r, noise_l, noise_r] = &self.buses;
+        for (out, (a, b)) in [(left, (osc_l, noise_l)), (right, (osc_r, noise_r))] {
+            for ((o, x), y) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
+                *o = x + y;
+            }
+        }
+    }
+}
+
+#[inline]
+fn head(buf: &[f32], len: usize) -> &[f32] {
+    buf.get(..len).unwrap_or(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{EngineParams, PocketParams, StepMode, Transport, STEPS};
+    use crate::test_util::{peak, rms, SR};
+    use crate::WallEngine;
+
+    fn source(max_block: usize, p: &SynthParams) -> SynthSource {
+        let mut s = SynthSource::new();
+        s.initialize(SR, max_block);
+        s.set_params(p);
+        s
+    }
+
+    /// Renders `n` samples in `block`-sized chunks; returns (osc L, noise L, mix L).
+    fn render(s: &mut SynthSource, p: &SynthParams, n: usize, block: usize) -> [Vec<f32>; 3] {
+        let mut out = [vec![], vec![], vec![]];
+        let mut pos = 0;
+        while pos < n {
+            let len = block.min(n - pos);
+            s.set_params(p);
+            s.render(0, len);
+            out[0].extend_from_slice(s.osc_bus(len).0);
+            out[1].extend_from_slice(s.noise_bus(len).0);
+            let (mut l, mut r) = (vec![0.0; len], vec![0.0; len]);
+            s.mix_into(&mut l, &mut r);
+            out[2].extend_from_slice(&l);
+            pos += len;
+        }
+        out
+    }
+
+    fn sine_pad() -> SynthParams {
+        SynthParams {
+            osc1: OscParams {
+                waveform: Waveform::Sine,
+                octave: 0,
+            },
+            osc2: OscParams {
+                waveform: Waveform::Sine,
+                octave: 0,
+            },
+            unison_voices: 1,
+            noise_level: 0.0,
+            attack_ms: 5.0,
+            sustain: 1.0,
+            ..SynthParams::default()
+        }
+    }
+
+    #[test]
+    fn sixteen_notes_use_sixteen_voices() {
+        let p = sine_pad();
+        let mut s = source(256, &p);
+        for n in 40..56 {
+            s.note_on(n, 0.8);
+        }
+        assert_eq!(s.active_voices(), 16);
+        let mut notes: Vec<u8> = s.sounding_notes().collect();
+        notes.sort();
+        assert_eq!(notes, (40..56).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn seventeenth_note_steals_oldest_releasing_voice_first() {
+        let p = sine_pad();
+        let mut s = source(256, &p);
+        for n in 40..56 {
+            s.note_on(n, 0.8);
+        }
+        render(&mut s, &p, 2_000, 256);
+        // Release two notes; the older one (42) is stolen, not the oldest overall (40).
+        s.note_off(45);
+        s.note_off(42);
+        s.note_on(60, 0.8);
+        render(&mut s, &p, 1_000, 256);
+        let notes: Vec<u8> = s.sounding_notes().collect();
+        assert!(notes.contains(&60) && !notes.contains(&42), "{notes:?}");
+        assert!(notes.contains(&40) && notes.contains(&45));
+
+        // No releasing voices left (45 still releases, so steal it next)...
+        s.note_on(61, 0.8);
+        render(&mut s, &p, 1_000, 256);
+        let notes: Vec<u8> = s.sounding_notes().collect();
+        assert!(notes.contains(&61) && !notes.contains(&45), "{notes:?}");
+        // ...then the oldest held note (40).
+        s.note_on(62, 0.8);
+        render(&mut s, &p, 1_000, 256);
+        let notes: Vec<u8> = s.sounding_notes().collect();
+        assert!(notes.contains(&62) && !notes.contains(&40), "{notes:?}");
+        assert_eq!(s.active_voices(), 16);
+    }
+
+    #[test]
+    fn retriggering_a_note_reuses_its_voice() {
+        let p = sine_pad();
+        let mut s = source(256, &p);
+        s.note_on(48, 0.8);
+        render(&mut s, &p, 1_000, 256);
+        s.note_off(48);
+        render(&mut s, &p, 100, 256);
+        s.note_on(48, 0.5);
+        s.note_on(48, 0.9);
+        assert_eq!(s.active_voices(), 1);
+        assert_eq!(s.sounding_notes().collect::<Vec<_>>(), vec![48]);
+    }
+
+    #[test]
+    fn released_voices_free_themselves() {
+        let p = SynthParams {
+            release_ms: 50.0,
+            ..sine_pad()
+        };
+        let mut s = source(256, &p);
+        s.note_on(48, 1.0);
+        s.note_on(52, 1.0);
+        render(&mut s, &p, 2_000, 256);
+        s.all_notes_off();
+        // -80 dB at 4/3 of the 50 ms release: gone well within 100 ms.
+        let out = render(&mut s, &p, (0.1 * SR) as usize, 256);
+        assert_eq!(s.active_voices(), 0);
+        assert!(peak(&out[2][out[2].len() - 256..]) == 0.0);
+    }
+
+    #[test]
+    fn zero_sustain_frees_after_decay() {
+        let p = SynthParams {
+            sustain: 0.0,
+            decay_ms: 20.0,
+            ..sine_pad()
+        };
+        let mut s = source(256, &p);
+        s.note_on(48, 1.0);
+        render(&mut s, &p, (0.1 * SR) as usize, 256);
+        assert_eq!(s.active_voices(), 0);
+    }
+
+    #[test]
+    fn voice_stealing_does_not_click() {
+        let p = SynthParams {
+            unison_voices: 1,
+            ..sine_pad()
+        };
+        let mut s = source(128, &p);
+        for n in 30..46 {
+            s.note_on(n, 1.0);
+        }
+        let mut out = render(&mut s, &p, 4_800, 128)[2].clone();
+        // Steal a full-level held voice mid-waveform.
+        s.note_on(70, 1.0);
+        out.extend(render(&mut s, &p, 4_800, 128)[2].clone());
+        let max_step = out
+            .windows(2)
+            .skip(1_000)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        // Measured: ~0.015 with the 3 ms fade, ~0.13 with a hard cut.
+        assert!(max_step < 0.05, "{max_step}");
+        assert!(s.sounding_notes().any(|n| n == 70));
+    }
+
+    #[test]
+    fn note_released_while_its_steal_is_pending_still_releases() {
+        let p = sine_pad();
+        let mut s = source(256, &p);
+        for n in 40..56 {
+            s.note_on(n, 1.0);
+        }
+        s.note_on(70, 1.0);
+        s.note_off(70);
+        render(&mut s, &p, (2.0 * SR) as usize, 256);
+        // Default release (1.2 s) has finished: only the 15 held notes remain.
+        assert_eq!(s.active_voices(), 15);
+        assert!(!s.sounding_notes().any(|n| n == 70));
+    }
+
+    #[test]
+    fn buses_are_isolated() {
+        // Osc level 0: the osc bus is silent, the noise bus is not.
+        let p = SynthParams {
+            osc_level: 0.0,
+            noise_level: 1.0,
+            ..SynthParams::default()
+        };
+        let mut s = source(256, &p);
+        s.note_on(48, 1.0);
+        let out = render(&mut s, &p, 4_800, 256);
+        assert_eq!(peak(&out[0]), 0.0);
+        assert!(rms(&out[1]) > 0.01);
+
+        // Noise level 0: the noise bus is silent, the osc bus is not.
+        let p = SynthParams {
+            noise_level: 0.0,
+            ..SynthParams::default()
+        };
+        let mut s = source(256, &p);
+        s.note_on(48, 1.0);
+        let out = render(&mut s, &p, 4_800, 256);
+        assert_eq!(peak(&out[1]), 0.0);
+        assert!(rms(&out[0]) > 0.01);
+        // The mix is the sum of both buses.
+        assert_eq!(out[2], out[0]);
+    }
+
+    #[test]
+    fn every_noise_mode_is_bounded_and_distinct() {
+        let mut levels = vec![];
+        for mode in [NoiseMode::White, NoiseMode::StaticCrackle, NoiseMode::HarshHiss] {
+            let p = SynthParams {
+                osc_level: 0.0,
+                noise_level: 1.0,
+                noise_mode: mode,
+                attack_ms: 0.5,
+                sustain: 1.0,
+                ..SynthParams::default()
+            };
+            let mut s = source(256, &p);
+            s.note_on(60, 1.0);
+            let out = render(&mut s, &p, SR as usize, 256);
+            assert!(out[1].iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+            levels.push(rms(&out[1][4_800..]));
+        }
+        // Crackle is sparse: far less energy than continuous white noise.
+        assert!(levels[1] < 0.5 * levels[0], "{levels:?}");
+        assert!(levels.iter().all(|l| *l > 0.001), "{levels:?}");
+    }
+
+    #[test]
+    fn extreme_and_garbage_params_stay_finite() {
+        let p = SynthParams {
+            osc1: OscParams {
+                waveform: Waveform::Square,
+                octave: 99,
+            },
+            osc2: OscParams {
+                waveform: Waveform::Saw,
+                octave: -99,
+            },
+            osc_mix: f32::NAN,
+            osc_level: f32::INFINITY,
+            unison_voices: 1_000,
+            unison_detune_cents: f32::NAN,
+            cross_mod: 1.0,
+            noise_level: 1.0,
+            noise_mode: NoiseMode::HarshHiss,
+            attack_ms: f32::NAN,
+            decay_ms: -5.0,
+            sustain: f32::INFINITY,
+            release_ms: f32::NEG_INFINITY,
+        };
+        let mut s = source(64, &p);
+        for n in 0..=127u8 {
+            s.note_on(n, 1.0);
+        }
+        let out = render(&mut s, &p, SR as usize, 64);
+        assert!(out.iter().flatten().all(|v| v.is_finite() && v.abs() < 16.0));
+        s.note_on(127, f32::NAN);
+        s.render(10, 5);
+        s.render(0, 10_000);
+    }
+
+    #[test]
+    fn cross_mod_changes_the_spectrum_but_stays_bounded() {
+        let base = SynthParams {
+            unison_voices: 1,
+            osc_mix: 1.0,
+            ..sine_pad()
+        };
+        let mut outs = vec![];
+        for xmod in [0.0, 1.0] {
+            let p = SynthParams {
+                cross_mod: xmod,
+                ..base
+            };
+            let mut s = source(256, &p);
+            s.note_on(57, 1.0);
+            outs.push(render(&mut s, &p, 9_600, 256)[0].clone());
+        }
+        let diff: Vec<f32> = outs[0].iter().zip(&outs[1]).map(|(a, b)| a - b).collect();
+        assert!(rms(&diff[4_800..]) > 0.05);
+        assert!(peak(&outs[1]) < 1.0);
+    }
+
+    #[test]
+    fn reset_matches_a_fresh_source() {
+        let p = SynthParams::default();
+        let run = |s: &mut SynthSource| {
+            s.note_on(50, 0.7);
+            s.note_on(57, 0.9);
+            render(s, &p, 6_000, 200)[2].clone()
+        };
+        let mut used = source(256, &p);
+        run(&mut used);
+        used.note_on(70, 1.0);
+        used.reset();
+        assert_eq!(used.active_voices(), 0);
+        let mut fresh = source(256, &p);
+        assert_eq!(run(&mut used), run(&mut fresh));
+    }
+
+    /// Synth drop-tap routing through the Wall Engine: on an all-Drop
+    /// pattern the output is exactly the selected bus, delayed by the
+    /// limiter lookahead.
+    #[test]
+    fn drop_source_routes_the_selected_bus_through_the_engine() {
+        let p = SynthParams {
+            noise_level: 0.0,
+            ..SynthParams::default()
+        };
+        let mut ep = EngineParams::default();
+        ep.chop.patterns[0] = [StepMode::Drop; STEPS];
+        ep.pocket = PocketParams::NEUTRAL;
+        let n = 9_600;
+        let block = 256;
+
+        for source_sel in [DropSource::DrySynth, DropSource::RawNoise] {
+            let mut s = source(block, &p);
+            let mut e = WallEngine::new();
+            e.initialize(SR, block);
+            let lat = e.latency_samples() as usize;
+            s.note_on(48, 1.0);
+            s.note_on(55, 1.0);
+            let (mut osc, mut out) = (vec![], vec![]);
+            let mut pos = 0;
+            while pos < n {
+                let len = block.min(n - pos);
+                s.set_params(&p);
+                s.render(0, len);
+                let (mut l, mut r) = (vec![0.0; len], vec![0.0; len]);
+                s.mix_into(&mut l, &mut r);
+                let beats = pos as f64 * 2.0 / SR as f64;
+                e.process_block(
+                    &mut l,
+                    &mut r,
+                    Some(s.drop_tap(source_sel, len)),
+                    &ep,
+                    &Transport::playing_at(120.0, beats),
+                );
+                osc.extend_from_slice(s.osc_bus(len).0);
+                out.extend_from_slice(&l);
+                pos += len;
+            }
+            match source_sel {
+                DropSource::DrySynth => {
+                    assert!(rms(&osc) > 0.01);
+                    assert_eq!(&out[lat..], &osc[..n - lat]);
+                }
+                DropSource::RawNoise => assert_eq!(peak(&out), 0.0),
+            }
+        }
+    }
+
+    #[test]
+    fn fast_sine_is_close() {
+        for i in 0..1_000 {
+            let p = i as f32 / 1_000.0;
+            let exact = (p * std::f32::consts::TAU).sin();
+            assert!((fast_sin(p) - exact).abs() < 2.0e-3, "{p}");
+        }
+    }
+}
