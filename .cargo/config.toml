@@ -9,11 +9,15 @@ xtask-debug = "run --package xtask --"
 # NOTE: the library paths below are absolute and specific to this machine.
 # No dependency builds C code for this target (`cargo tree -i cc` is empty), so
 # no CC/AR overrides are needed.
+# Build with CARGO_TARGET_DIR=target/windows so the Windows bundles don't
+# overwrite the Linux ones in target/bundled (a .clap is a single file).
 [target.x86_64-pc-windows-msvc]
 linker = "lld-link"
 rustflags = [
     # Static CRT: no VC++ redistributable needed on the Windows machine.
     "-Ctarget-feature=+crt-static",
+    # The MSVC static CRT references PDBs that aren't redistributed; silence LNK4099.
+    "-Clink-arg=/ignore:4099",
     "-Lnative=/home/able/.xwin/crt/lib/x86_64",
     "-Lnative=/home/able/.xwin/sdk/lib/um/x86_64",
     "-Lnative=/home/able/.xwin/sdk/lib/ucrt/x86_64",

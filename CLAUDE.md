@@ -11,7 +11,7 @@ Read `@SPEC.md` for the full DSP architecture, parameter list, and Frailty-inspi
 ## Build & Verification Commands
 - Run DSP unit tests: `cargo test --workspace`
 - Build native Linux VST3/CLAP for REAPER: `cargo xtask bundle -p fraility_synth -p fraility_fx --release`
-- Cross-compile Windows 64-bit VST3 for Ableton: `cargo xtask bundle -p fraility_synth -p fraility_fx --release --target x86_64-pc-windows-msvc`
+- Cross-compile Windows 64-bit VST3 for Ableton: `CARGO_TARGET_DIR=target/windows cargo xtask bundle -p fraility_synth -p fraility_fx --release --target x86_64-pc-windows-msvc` (output: `target/windows/bundled/`)
 - Always run `cargo check --workspace` and `cargo test --workspace` after modifying DSP or parameter code before finishing a task.
 
 ## Real-Time Audio Safety (Strict)
