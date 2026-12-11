@@ -133,8 +133,7 @@ impl Smoother {
     pub fn next(&mut self) -> f32 {
         if self.current != self.target {
             let next = self.target + (self.current - self.target) * self.coeff;
-            self.current = if (next - self.target).abs() <= Self::SNAP * (1.0 + self.target.abs())
-            {
+            self.current = if (next - self.target).abs() <= Self::SNAP * (1.0 + self.target.abs()) {
                 self.target
             } else {
                 next

@@ -6,6 +6,7 @@
 //! must stay allocation-free and panic-free.
 
 pub mod biquad;
+pub mod dirt;
 pub mod params;
 pub mod util;
 

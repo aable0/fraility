@@ -44,7 +44,11 @@ impl Coeffs {
     }
 
     fn omega(freq: f32, sample_rate: f32) -> (f32, f32) {
-        let sr = if sample_rate > 0.0 { sample_rate } else { 44_100.0 };
+        let sr = if sample_rate > 0.0 {
+            sample_rate
+        } else {
+            44_100.0
+        };
         let f = if freq.is_finite() { freq } else { 1_000.0 };
         let w = TAU * f.clamp(1.0, sr * 0.49) / sr;
         (w.cos(), w.sin())
