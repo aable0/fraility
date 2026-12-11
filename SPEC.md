@@ -4,9 +4,9 @@
 Build a pair of custom audio plugins—an **Instrument (Synth)** and an **Audio Effect Twin (FX)**—designed specifically as a background "canvas" generator for an album. The sonic aesthetic blends massive, washed-out shoegaze chord walls (Jane Remover) with harsh, grid-locked rhythmic stutters, dead-silence cuts, and sudden single-element dropouts (underscores).
 
 - **Role in Mix:** Designed to sit behind clean pianos, guitars, vocals, or rhythms without overwhelming the center channel, while remaining capable of extreme sonic destruction.
-- **Architecture:** A single Rust Cargo workspace containing one shared DSP core crate (`wall_dsp`) and two plugin targets compiled from the same engine:
-  1. `wall_synth` (Instrument: MIDI input -> Synth Source -> 6-Stage Wall Engine)
-  2. `wall_fx` (Audio Effect Twin: Stereo Audio Input -> Input/Dry-Wet Stage -> 6-Stage Wall Engine)
+- **Architecture:** A single Rust Cargo workspace containing one shared DSP core crate (`fraility_dsp`) and two plugin targets compiled from the same engine:
+  1. `fraility_synth`, DAW name "Fraility Synth" (Instrument: MIDI input -> Synth Source -> 6-Stage Wall Engine)
+  2. `fraility_fx`, DAW name "Fraility FX" (Audio Effect Twin: Stereo Audio Input -> Input/Dry-Wet Stage -> 6-Stage Wall Engine)
 
 ---
 
@@ -23,7 +23,7 @@ Build a pair of custom audio plugins—an **Instrument (Synth)** and an **Audio 
 The plugins share a fixed, left-to-right 7-stage signal path with no modular re-routing:
 `[Stage 1: Source / Input] -> [Stage 2: Dirt 1] -> [Stage 3: Lush Reverb] -> [Stage 4: Sculpt EQ] -> [Stage 5: Dirt 2] -> [Stage 6: Chop Sequencer] -> [Stage 7: Mix Pocket]`
 
-### Stage 1A: Synth Source (`wall_synth` only)
+### Stage 1A: Synth Source (`fraility_synth` only)
 Polyphonic chord-focused synthesizer + noise generator:
 - **Oscillators 1 & 2:** Classic waveforms (`Saw`, `Square`, `Triangle`, `Sine`), Octave switch (`-2` to `+2`), and Mix balance.
 - **Unison Detune:** Thickens chords into a wide stereo wash before hitting Dirt 1.
@@ -32,7 +32,7 @@ Polyphonic chord-focused synthesizer + noise generator:
 - **Amp Envelope:** Standard `Attack`, `Decay`, `Sustain`, `Release` (supporting instant hits and slow swells).
 - *Internal Tap:* Outputs both the combined pre-dirt signal and isolated `Dry Synth` and `Raw Noise` taps to Stage 6 for Drop steps.
 
-### Stage 1B: Audio Input (`wall_fx` only)
+### Stage 1B: Audio Input (`fraility_fx` only)
 - **Input Gain:** `-24 dB` to `+24 dB` drive into Dirt 1.
 - **Dry/Wet Blend:** Master wet/dry mix control.
 - *Internal Tap:* Passes the clean `Dry Input` signal directly to Stage 6 for Drop steps.
@@ -75,8 +75,8 @@ BPM-synced rhythmic gate and glitch engine sitting at the end of the wet chain:
   3. `Stutter` (rapidly re-triggers/loops a micro-slice of the current audio buffer)
   4. `Drop` (momentarily bypasses Dirt 1, Reverb, Sculpt EQ, and Dirt 2, exposing only a single raw element)
 - **Drop Source Switch:**
-  - On `wall_synth`: toggles whether `Drop` steps expose `Dry Synth` or `Raw Noise`.
-  - On `wall_fx`: automatically exposes `Dry Input`.
+  - On `fraility_synth`: toggles whether `Drop` steps expose `Dry Synth` or `Raw Noise`.
+  - On `fraility_fx`: automatically exposes `Dry Input`.
 - **Click / Smooth:** `0%` to `100%` envelope edge control (`0%` = hard mid-waveform digital clicks; `100%` = tight micro-fade to prevent pops).
 
 ### Stage 7: Mix Pocket (Bypassable)
@@ -110,8 +110,8 @@ Single-screen, fixed horizontal layout in `egui` inspired by the cover art of Ja
 ---
 
 ## 6. Suggested Implementation Order for Claude Code
-1. Initialize Cargo workspace with `wall_dsp`, `wall_synth`, and `wall_fx` crates + `xtask` bundler and `.cargo/config.toml` for Linux-to-Windows (`x86_64-pc-windows-msvc`) builds.
-2. Implement and unit-test the shared DSP modules in `wall_dsp` (Dirt analog/digital engines, Schroeder/FDN Lush Reverb with Sway & Freeze, Sculpt EQ, BPM-synced Chop Sequencer with ring-buffer stutter & drop routing, and Mid-Side Mix Pocket + Limiter).
-3. Wire up `wall_synth` (polyphonic voice allocator, oscillators, cross-mod, noise, ADSR) and `wall_fx` parameter structs with `nih-plug` state serialization (supporting A/B slots and 4 sequencer patterns).
+1. Initialize Cargo workspace with `fraility_dsp`, `fraility_synth`, and `fraility_fx` crates + `xtask` bundler and `.cargo/config.toml` for Linux-to-Windows (`x86_64-pc-windows-msvc`) builds.
+2. Implement and unit-test the shared DSP modules in `fraility_dsp` (Dirt analog/digital engines, Schroeder/FDN Lush Reverb with Sway & Freeze, Sculpt EQ, BPM-synced Chop Sequencer with ring-buffer stutter & drop routing, and Mid-Side Mix Pocket + Limiter).
+3. Wire up `fraility_synth` (polyphonic voice allocator, oscillators, cross-mod, noise, ADSR) and `fraility_fx` parameter structs with `nih-plug` state serialization (supporting A/B slots and 4 sequencer patterns).
 4. Build the *Frailty*-themed `egui` interface with custom rotary knobs, 16-step Chop Sequencer editor, Mutate logic, and reactive RGB-dither waveform visualizer.
 5. Verify native `.vst3` build in Linux REAPER, then cross-compile Windows `.vst3` binaries for Ableton Live.

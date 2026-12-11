@@ -1,0 +1,20 @@
+[alias]
+# xtask runs in release mode so serde etc. are shared with release plugin builds.
+xtask = "run --package xtask --release --"
+xtask-debug = "run --package xtask --"
+
+# Linux -> Windows 64-bit cross-compilation (Ableton Live).
+# Requires: `rustup target add x86_64-pc-windows-msvc` and the MSVC CRT + Windows
+# SDK splatted by `xwin --accept-license splat --output ~/.xwin`.
+# NOTE: the library paths below are absolute and specific to this machine.
+# No dependency builds C code for this target (`cargo tree -i cc` is empty), so
+# no CC/AR overrides are needed.
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link"
+rustflags = [
+    # Static CRT: no VC++ redistributable needed on the Windows machine.
+    "-Ctarget-feature=+crt-static",
+    "-Lnative=/home/able/.xwin/crt/lib/x86_64",
+    "-Lnative=/home/able/.xwin/sdk/lib/um/x86_64",
+    "-Lnative=/home/able/.xwin/sdk/lib/ucrt/x86_64",
+]

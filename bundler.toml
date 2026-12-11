@@ -1,0 +1,6 @@
+# Metadata for nih-plug's `cargo xtask bundle <package>` bundler.
+[fraility_synth]
+name = "Fraility Synth"
+
+[fraility_fx]
+name = "Fraility FX"
