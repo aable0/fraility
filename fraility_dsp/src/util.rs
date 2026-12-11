@@ -205,12 +205,9 @@ impl Ramp {
     #[inline]
     pub fn next(&mut self) -> f32 {
         if self.remaining > 0 {
+            // Computed from the target (not accumulated) so there is no drift.
             self.remaining -= 1;
-            if self.remaining == 0 {
-                self.current = self.target;
-            } else {
-                self.current += self.step;
-            }
+            self.current = self.target - self.step * self.remaining as f32;
         }
         self.current
     }
