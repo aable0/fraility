@@ -56,3 +56,5 @@ Note: bundling several packages needs `-p` before each one.
   - render the Dry Synth / Raw Noise taps for `drop_tap`, with a Drop Source switch
 - `fraility_fx`: Input Gain (−24..+24 dB) and Dry/Wet mapped to `master_mix`.
 - nih-plug params for every `EngineParams` field, with state serialization: A/B slots and the 4 sequencer patterns as persisted state.
+- Check the host-facing `ProcessStatus`. Both plugins return `Normal`, so a host may suspend FX on silent input and cut the reverb tail or frozen wall. Look at `Tail`/`KeepAlive` in the pinned nih-plug.
+- Audition in REAPER and tune the first-pass voicings: drive ranges, reverb wet level and tank headroom at max size, stutter slice (1/4 step) and the 1 kHz scoop.

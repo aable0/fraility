@@ -95,7 +95,13 @@ impl ChopSequencer {
         self.write_count = 0;
         self.counter = 0;
         self.started = false;
+        self.cur_step = 0;
+        self.cur_mode = StepMode::FullWall;
+        self.gains = [Ramp::new(1.0), Ramp::new(0.0), Ramp::new(0.0)];
+        self.slice_start = 0;
+        self.slice_len = MIN_SLICE;
         self.slice_pos = 0;
+        self.seam_len = 0;
     }
 
     pub fn set_params(&mut self, p: &ChopParams) {

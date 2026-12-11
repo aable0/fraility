@@ -474,6 +474,35 @@ mod tests {
     }
 
     #[test]
+    fn reset_engine_matches_a_fresh_one() {
+        let mut p = extreme();
+        p.chop.smooth = 0.7;
+        let mut noise = Noise::new(77);
+        let src_l = noise.block(SR as usize / 2, 0.6);
+        let src_r = noise.block(SR as usize / 2, 0.6);
+
+        // Run both engines from beat 0.25, i.e. starting inside step 1 (Stutter).
+        let from_step_one = |e: &mut WallEngine| {
+            let (mut l, mut r) = (src_l.clone(), src_r.clone());
+            for (i, (cl, cr)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
+                let beats = 0.25 + (i * 512) as f64 * 2.0 / SR as f64;
+                e.process_block(cl, cr, None, &p, &Transport::playing_at(120.0, beats));
+            }
+            (l, r)
+        };
+
+        // Stop mid-way through the Stutter on step 1, then reset: the next
+        // run starts on that same step and must re-capture its slice.
+        let mut used = engine(512);
+        let (mut l, mut r) = (src_l[..9_000].to_vec(), src_r[..9_000].to_vec());
+        run(&mut used, &mut l, &mut r, None, &p, 300);
+        used.reset();
+        let used_out = from_step_one(&mut used);
+        let fresh_out = from_step_one(&mut engine(512));
+        assert!(used_out == fresh_out, "reset left stale state behind");
+    }
+
+    #[test]
     fn odd_shapes_and_rates_do_not_panic() {
         for sr in [22_050.0, 44_100.0, 96_000.0, 192_000.0] {
             let mut e = WallEngine::new();
