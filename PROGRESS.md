@@ -73,7 +73,7 @@
     - N-way segmented switch for enum and int params
     - toggle, flat button, GR meter
     - every change is a begin/set/end host gesture
-  - `texture`: 3 baked 128² chroma-grain textures, tiled once per panel. Alpha is 0.05–0.30 from the average Dirt 1/2 drive, and the frames cycle every 90 ms.
+  - `texture`: 128² chroma-grain textures baked at 3 dot densities (4/8/14%) × 3 shimmer frames, tiled once per panel. The average Dirt 1/2 drive picks the density and sets alpha 0.08–0.33; the frames cycle every 90 ms.
   - `scope`: 2 px dither, L cyan / R magenta. Fractures:
     - clipping: RGB split above 15% intensity, plus scatter that grows with intensity squared, and column jitter
     - Stutter: ghost smear
@@ -82,7 +82,7 @@
     - The title also splits chromatically with GR.
   - `chop`: 16 colour-coded steps with W/S/T/D glyphs.
     - A press advances a step and latches that mode; dragging paints every step crossed. Right-drag erases to Full Wall.
-    - The playhead shows while audio published a block in the last 250 ms.
+    - The playhead shows while audio published a block in the last 250 ms of this window's clock (egui's time restarts on reopen, so a stale beat never counts).
   - `editor`: a fixed pixel budget (`EditorLayout`).
     - Top bar: title, `A|B`, `COPY A → B` (copies active → other; the label follows the active slot), `MUTATE`, scope, peak LEDs.
     - Stage row: `01` source · `02` Dirt 1 · `03` Lush Reverb (FREEZE) · `04` Sculpt EQ · `05` Dirt 2 · `07` Mix Pocket (ACTIVE/BYPASS, GR meter).
@@ -93,7 +93,7 @@
   - FX: IN GAIN and DRY/WET; Drop shows a fixed `DRY INPUT`.
 - **Window sizes:** synth 1158×452, FX 902×452 (`gui::window_size`).
   - The `editor-state` key is unchanged, so a state saved before Phase 4 would reopen at 960×540, clipped. None exists, since nothing has been saved from a host yet.
-- **Tests:** 119 in total, plus `no_alloc`. Added:
+- **Tests:** 121 in total, plus `no_alloc`. Added:
   - feed ring, tags, peaks and sanitizing
   - widget maths, paint latch, grain, scope merge, layout bounds
   - headless editor runs that check:
@@ -104,7 +104,8 @@
     - the B cell switches A/B
     - Mutate flips steps and sends gestures
 - **Visual check:** done with the dev-only standalone build (dummy backend) and a temporary test tone, which was not committed.
-  - Seen working: layout, playhead, pattern switching (via real X clicks), knob drag, and scope fracture across stutter, Drop and limiter GR from 1.4 to 3.5 dB.
+  - Seen working: layout, playhead, pattern switching (via real X clicks), knob drag, grain density at Dirt drives 0% vs 100%, and scope fracture across stutter, Drop and limiter GR from 1.4 to 3.5 dB.
+  - Step painting, Shift-fine drag, double-click reset, A/B, Copy and Mutate are covered only by the headless tests, not by real-window clicks.
 
 ### Known limitations
 - Pattern step edits and A/B slot changes are not parameters, so they don't mark the host project dirty (nih-plug TODO in `persist.rs`). Touch any knob before saving if only steps changed.

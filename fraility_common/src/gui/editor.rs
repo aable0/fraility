@@ -178,6 +178,8 @@ pub struct EditorSpec<'a> {
 pub fn build(ctx: &Context, state: &mut EditorState) {
     theme::install(ctx);
     state.grain = bake(ctx);
+    // The new window's clock starts at 0; forget the old beat time.
+    state.last_beat_at = f64::NEG_INFINITY;
 }
 
 /// Per-frame paint context shared by the panels.
@@ -290,8 +292,14 @@ fn update_meters(state: &mut EditorState, feed: &UiFeed, time: f64) {
 
 /// The step to highlight, if audio published a block in the last 250 ms.
 fn playhead(state: &EditorState, feed: &UiFeed, time: f64) -> Option<usize> {
-    let alive = state.last_heartbeat != 0 && time - state.last_beat_at < 0.25;
-    alive.then(|| feed.step().0)
+    playhead_alive(state.last_heartbeat, state.last_beat_at, time).then(|| feed.step().0)
+}
+
+/// Whether audio published a block in the last 250 ms. egui's clock
+/// restarts with every editor window, so a beat time from a previous
+/// opening (in the "future") does not count.
+fn playhead_alive(last_heartbeat: u32, last_beat_at: f64, time: f64) -> bool {
+    last_heartbeat != 0 && (0.0..0.25).contains(&(time - last_beat_at))
 }
 
 /// Runs `add` in a child UI confined to `rect`. Returns whether the
@@ -657,6 +665,16 @@ fn legend(painter: &Painter, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playhead_needs_a_recent_beat_from_this_window() {
+        assert!(playhead_alive(7, 10.0, 10.1));
+        assert!(!playhead_alive(7, 10.0, 10.3));
+        assert!(!playhead_alive(0, 10.0, 10.1), "no audio yet");
+        // Reopened editor: clock restarted below the stored beat time.
+        assert!(!playhead_alive(7, 120.0, 0.02));
+        assert!(!playhead_alive(7, f64::NEG_INFINITY, 0.02));
+    }
 
     #[test]
     fn layout_fits_the_window() {

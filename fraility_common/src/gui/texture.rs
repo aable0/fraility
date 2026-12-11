@@ -1,8 +1,9 @@
 //! Procedural RGB chroma-noise grain over the panels (SPEC §5).
 //!
-//! A few small noise textures are baked once per editor open, then tiled
-//! over each panel as a single textured quad. The tint alpha grows with the
-//! Dirt 1/2 drive, and the textures cycle slowly so the grain shimmers.
+//! Small noise textures are baked once per editor open (three dot densities
+//! × three shimmer frames), then tiled over each panel as one textured quad.
+//! Both the dot density and the tint alpha grow with the Dirt 1/2 drive,
+//! and the frames cycle slowly so the grain shimmers.
 
 use super::theme::ACCENTS;
 use nih_plug_egui::egui::{
@@ -11,14 +12,14 @@ use nih_plug_egui::egui::{
 
 /// Texture edge in texels.
 pub const GRAIN_SIZE: usize = 128;
-/// Number of baked frames.
+/// Number of baked shimmer frames per density level.
 pub const GRAIN_FRAMES: usize = 3;
+/// Dot densities (fraction of lit texels), from low to high drive.
+pub const GRAIN_DENSITIES: [f32; 3] = [0.04, 0.08, 0.14];
 /// Screen pixels per texel (low-res "pixel" look).
 pub const GRAIN_PIXEL: f32 = 2.0;
 /// Seconds per grain frame.
 pub const GRAIN_FRAME_SECS: f64 = 0.09;
-/// Fraction of texels that carry a dot.
-const DENSITY: f32 = 0.07;
 
 /// xorshift32 hash/RNG: deterministic, no dependency.
 #[derive(Debug, Clone, Copy)]
@@ -59,12 +60,13 @@ pub fn hash(mut x: u32) -> u32 {
     x
 }
 
-/// Builds one grain frame: sparse accent-coloured dots on transparent.
-pub fn grain_image(seed: u32) -> ColorImage {
+/// Builds one grain frame: sparse accent-coloured dots on transparent,
+/// `density` being the fraction of lit texels.
+pub fn grain_image(seed: u32, density: f32) -> ColorImage {
     let mut img = ColorImage::new([GRAIN_SIZE, GRAIN_SIZE], Color32::TRANSPARENT);
     let mut rng = Rng::new(seed);
     for px in img.pixels.iter_mut() {
-        if rng.unit() < DENSITY {
+        if rng.unit() < density {
             let base = ACCENTS[rng.below(ACCENTS.len() as u32) as usize];
             // Vary the brightness a little; textures are premultiplied
             // with alpha 255, so plain RGB is fine.
@@ -79,22 +81,34 @@ pub fn grain_image(seed: u32) -> ColorImage {
     img
 }
 
-/// Bakes the grain frames into GPU textures (editor `build` callback).
+/// Bakes the grain textures (level-major: `level * GRAIN_FRAMES + frame`)
+/// in the editor `build` callback.
 pub fn bake(ctx: &Context) -> Vec<TextureHandle> {
-    (0..GRAIN_FRAMES)
-        .map(|i| {
-            ctx.load_texture(
-                format!("fraility-grain-{i}"),
-                grain_image(0xF4A1_1700 + i as u32),
-                TextureOptions::NEAREST_REPEAT,
-            )
+    GRAIN_DENSITIES
+        .iter()
+        .enumerate()
+        .flat_map(|(level, &density)| {
+            (0..GRAIN_FRAMES).map(move |f| {
+                let i = level * GRAIN_FRAMES + f;
+                ctx.load_texture(
+                    format!("fraility-grain-{i}"),
+                    grain_image(0xF4A1_1700 + i as u32, density),
+                    TextureOptions::NEAREST_REPEAT,
+                )
+            })
         })
         .collect()
 }
 
+/// Density level (index into [`GRAIN_DENSITIES`]) for an average drive.
+pub fn grain_level(drive: f32) -> usize {
+    let n = GRAIN_DENSITIES.len();
+    ((drive.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1)
+}
+
 /// Grain tint alpha (0..1) for an average Dirt drive (0..1).
 pub fn grain_alpha(drive: f32) -> f32 {
-    0.05 + 0.25 * drive.clamp(0.0, 1.0)
+    0.08 + 0.25 * drive.clamp(0.0, 1.0)
 }
 
 /// Which baked frame to show at `time` seconds.
@@ -112,7 +126,8 @@ pub fn paint_grain(
     time: f64,
     salt: u32,
 ) {
-    let Some(tex) = textures.get(grain_frame(time)) else {
+    let index = grain_level(drive) * GRAIN_FRAMES + grain_frame(time);
+    let Some(tex) = textures.get(index) else {
         return;
     };
     let span = GRAIN_SIZE as f32 * GRAIN_PIXEL;
@@ -137,13 +152,27 @@ mod tests {
 
     #[test]
     fn grain_is_sparse_deterministic_and_accented() {
-        let a = grain_image(7);
-        let b = grain_image(7);
+        let a = grain_image(7, 0.08);
+        let b = grain_image(7, 0.08);
         assert_eq!(a.pixels, b.pixels);
-        assert_ne!(a.pixels, grain_image(8).pixels);
-        let lit = a.pixels.iter().filter(|p| p.a() > 0).count();
-        let frac = lit as f32 / a.pixels.len() as f32;
-        assert!((0.04..0.10).contains(&frac), "density {frac}");
+        assert_ne!(a.pixels, grain_image(8, 0.08).pixels);
+        let lit = |img: &ColorImage| {
+            img.pixels.iter().filter(|p| p.a() > 0).count() as f32 / img.pixels.len() as f32
+        };
+        for d in GRAIN_DENSITIES {
+            let frac = lit(&grain_image(3, d));
+            assert!((frac - d).abs() < 0.015, "density {frac} vs {d}");
+        }
+    }
+
+    #[test]
+    fn density_level_rises_with_drive() {
+        assert_eq!(grain_level(0.0), 0);
+        assert_eq!(grain_level(0.2), 0);
+        assert_eq!(grain_level(0.5), 1);
+        assert_eq!(grain_level(0.9), 2);
+        assert_eq!(grain_level(1.0), 2);
+        assert_eq!(grain_level(f32::NAN), 0);
     }
 
     #[test]
@@ -151,7 +180,7 @@ mod tests {
         assert!(grain_alpha(0.0) < grain_alpha(0.5));
         assert!(grain_alpha(0.5) < grain_alpha(1.0));
         assert_eq!(grain_alpha(3.0), grain_alpha(1.0));
-        assert!(grain_alpha(1.0) <= 0.31);
+        assert!(grain_alpha(1.0) <= 0.34);
     }
 
     #[test]
