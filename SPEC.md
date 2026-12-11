@@ -1,0 +1,117 @@
+# Project Specification: Dual Wall-of-Sound VST3/CLAP Plugins
+
+## 1. Overview & Artistic Vision
+Build a pair of custom audio plugins—an **Instrument (Synth)** and an **Audio Effect Twin (FX)**—designed specifically as a background "canvas" generator for an album. The sonic aesthetic blends massive, washed-out shoegaze chord walls (Jane Remover) with harsh, grid-locked rhythmic stutters, dead-silence cuts, and sudden single-element dropouts (underscores).
+
+- **Role in Mix:** Designed to sit behind clean pianos, guitars, vocals, or rhythms without overwhelming the center channel, while remaining capable of extreme sonic destruction.
+- **Architecture:** A single Rust Cargo workspace containing one shared DSP core crate (`wall_dsp`) and two plugin targets compiled from the same engine:
+  1. `wall_synth` (Instrument: MIDI input -> Synth Source -> 6-Stage Wall Engine)
+  2. `wall_fx` (Audio Effect Twin: Stereo Audio Input -> Input/Dry-Wet Stage -> 6-Stage Wall Engine)
+
+---
+
+## 2. Tech Stack & Cross-Platform Build Pipeline
+- **Language & Framework:** Rust using `nih-plug` (supporting both VST3 and CLAP formats) and `nih_plug_egui` for procedural GPU-accelerated UI rendering.
+- **Development Environment:** Linux (primary coding & native REAPER testing).
+- **Target Production Environment:** Windows 64-bit (`x86_64-pc-windows-msvc`) for Ableton Live (also testable on Linux via Wine).
+- **Cross-Compilation Setup:** Configure `.cargo/config.toml` to support cross-compiling Windows `.vst3` bundles directly from Linux via `xwin` (Microsoft CRT/SDK headers) and `lld` linker so `cargo xtask bundle --release --target x86_64-pc-windows-msvc` builds Windows binaries seamlessly alongside native Linux builds.
+
+---
+
+## 3. Signal Flow & DSP Specification
+
+The plugins share a fixed, left-to-right 7-stage signal path with no modular re-routing:
+`[Stage 1: Source / Input] -> [Stage 2: Dirt 1] -> [Stage 3: Lush Reverb] -> [Stage 4: Sculpt EQ] -> [Stage 5: Dirt 2] -> [Stage 6: Chop Sequencer] -> [Stage 7: Mix Pocket]`
+
+### Stage 1A: Synth Source (`wall_synth` only)
+Polyphonic chord-focused synthesizer + noise generator:
+- **Oscillators 1 & 2:** Classic waveforms (`Saw`, `Square`, `Triangle`, `Sine`), Octave switch (`-2` to `+2`), and Mix balance.
+- **Unison Detune:** Thickens chords into a wide stereo wash before hitting Dirt 1.
+- **Cross-Mod (FM):** Frequency/phase modulation between Osc 1 and Osc 2 to push clean chords into metallic, broken chaos.
+- **Noise Generator:** Independent level control + mode selector (`White Noise`, `Static Crackle`, `Harsh Hiss`) so pure noise textures can be generated with oscillators turned down.
+- **Amp Envelope:** Standard `Attack`, `Decay`, `Sustain`, `Release` (supporting instant hits and slow swells).
+- *Internal Tap:* Outputs both the combined pre-dirt signal and isolated `Dry Synth` and `Raw Noise` taps to Stage 6 for Drop steps.
+
+### Stage 1B: Audio Input (`wall_fx` only)
+- **Input Gain:** `-24 dB` to `+24 dB` drive into Dirt 1.
+- **Dry/Wet Blend:** Master wet/dry mix control.
+- *Internal Tap:* Passes the clean `Dry Input` signal directly to Stage 6 for Drop steps.
+
+### Stage 2 & Stage 5: Dirt 1 & Dirt 2 (Identical Controls)
+Both distortion slots share the exact same control set, allowing analog-into-digital or digital-into-analog chains:
+- **Analog Drive:** `0%` to `100%` drive knob + 3-way circuit switch:
+  1. `Overdrive` (warm, mid-focused tube/tape saturation)
+  2. `Shoegaze Fuzz` (thick, dense, high-gain wall fuzz)
+  3. `Amp Sag` (starved, spongy, blown-out speaker collapse)
+- **Digital Crush:** `0%` to `100%` intensity knob + 3-way algorithm switch:
+  1. `Hard Clip` (razor-sharp digital ceiling clipping)
+  2. `Bitcrush` (bit-depth reduction from 16-bit down to 2-bit)
+  3. `Sample-Rate Reduction` (aliased downsampling)
+- *(Note: Analog and Digital engines can be used independently by turning the other to 0%, or blended simultaneously within the same slot.)*
+- **Dry/Wet Mix:** `0%` to `100%` stage blend.
+- **Stereo Offset:** Toggle switch introducing subtle asymmetrical L/R drive curves and micro-timing offset for wide stereo bloom.
+
+### Stage 3: Lush Reverb
+Massive, dense algorithmic hall designed to smear chords and noise into a continuous sky:
+- **Size / Decay:** Very short room up to near-infinite decay.
+- **Dry/Wet Mix:** `0%` to `100%`.
+- **Tone / Damping:** Dark, velvety low-pass damping vs. bright, metallic shimmer.
+- **Sway / Drift:** `0%` to `100%` internal tank pitch modulation (chorus-like tape/shoegaze warble).
+- **Freeze:** Automatable toggle button that locks the current reverb buffer infinitely and mutes new input into the tank, allowing downstream stages (Sculpt EQ, Dirt 2, Chop Sequencer) to sculpt the frozen wall.
+
+### Stage 4: Sculpt EQ
+Pre-Dirt-2 frequency shaper to decide which frequencies bully the second distortion stage:
+- **Low-Cut (HPF):** `20 Hz` to `500 Hz` (prevents low-end reverb mud from choking Dirt 2).
+- **Sweepable Mid Boost:** Frequency (`250 Hz` to `5 kHz`) + Boost Gain (`0 dB` to `+18 dB`) to make Dirt 2 scream or resonate.
+- **High-Cut (LPF):** `1.5 kHz` to `20 kHz` (tames harsh digital fizz).
+
+### Stage 6: Chop Sequencer
+BPM-synced rhythmic gate and glitch engine sitting at the end of the wet chain:
+- **Grid & Rate:** 16-step sequencer synced to DAW host transport, with rate switch (`1/8`, `1/16`, `1/32`).
+- **Pattern Slots:** 4 slots (`A`, `B`, `C`, `D`) switchable via UI or DAW host automation for instant glitch fills and transitions.
+- **Step Modes (4 states per step):**
+  1. `Full Wall` (passes full processed signal)
+  2. `Dead Silence` (hard mute)
+  3. `Stutter` (rapidly re-triggers/loops a micro-slice of the current audio buffer)
+  4. `Drop` (momentarily bypasses Dirt 1, Reverb, Sculpt EQ, and Dirt 2, exposing only a single raw element)
+- **Drop Source Switch:**
+  - On `wall_synth`: toggles whether `Drop` steps expose `Dry Synth` or `Raw Noise`.
+  - On `wall_fx`: automatically exposes `Dry Input`.
+- **Click / Smooth:** `0%` to `100%` envelope edge control (`0%` = hard mid-waveform digital clicks; `100%` = tight micro-fade to prevent pops).
+
+### Stage 7: Mix Pocket (Bypassable)
+Master output spatializer and safety stage with an explicit **Active / Bypass** toggle:
+- **Center Scoop:** `0%` to `100%` mid-channel EQ dip (carves a clean pocket in the stereo center for pianos, guitars, or vocals).
+- **Stereo Width:** `0%` (mono) to `200%` (extra-wide side boost).
+- **Safety Limiter:** Transparent brickwall lookahead/peak limiter fixed at `-0.3 dBFS` so stacked distortions and frozen reverb never clip the DAW master bus.
+
+---
+
+## 4. Workflow & Global Controls
+- **A/B State Compare:** Top-bar toggle switching between State A and State B, plus a `Copy A -> B` / `B -> A` button so users can test destructive edits without losing a mix-ready sweet spot.
+- **Mutate Button:** Applies constrained, musical randomization within safe guardrails—nudging Dirt 1/2 modes and drive levels, shifting the Sculpt EQ mid-boost frequency, and flipping 2–4 steps in the active Chop Sequencer pattern into `Stutter`, `Drop`, or `Dead Silence`.
+
+---
+
+## 5. UI & Visual Aesthetic (*Frailty*-Inspired)
+Single-screen, fixed horizontal layout in `egui` inspired by the cover art of Jane Remover's *Frailty*—combining sun-bleached, nostalgic suburban tones with heavy low-res RGB chroma noise and compression decay:
+- **Color Palette:**
+  - Primary Canvas (faded siding / concrete gray-blue): `#7C848E`
+  - Secondary Panels (sun-washed sage / moss green): `#768068`
+  - Deep Shadows / Control Wells (porch shadow charcoal): `#1E1F22`
+  - Structural Borders & Labels (painted porch railing off-white): `#EAECEB`
+  - Chromatic Static Accents (RGB dither highlights for active steps, modulation, and clipping): Magenta `#D84B8A`, Cyan `#48B8C8`, Acid Green `#78C850`, Warm Amber `#D89848`.
+- **Procedural Textures & Layout:**
+  - **Chroma-Noise Grain:** Subtle procedural RGB pixel-noise overlay rendered across background panels, increasing slightly in visual density as Dirt 1 and Dirt 2 drive values rise.
+  - **Framing:** Crisp `1px` stark off-white (`#EAECEB`) grid lines separating the 7 stages from left to right, paired with crisp monospace typography.
+  - **Reactive Visualizer:** Top-bar stereo waveform / dither scope that displays the output signal and visibly fractures into colorful RGB pixel scatter during heavy clipping, stutters, and dropouts.
+  - **Chop Sequencer Strip:** Prominent 16-block horizontal bar along the lower section with distinct color-coded states (`Full Wall`, `Dead Silence`, `Stutter`, `Drop`) and real-time playhead tracking.
+
+---
+
+## 6. Suggested Implementation Order for Claude Code
+1. Initialize Cargo workspace with `wall_dsp`, `wall_synth`, and `wall_fx` crates + `xtask` bundler and `.cargo/config.toml` for Linux-to-Windows (`x86_64-pc-windows-msvc`) builds.
+2. Implement and unit-test the shared DSP modules in `wall_dsp` (Dirt analog/digital engines, Schroeder/FDN Lush Reverb with Sway & Freeze, Sculpt EQ, BPM-synced Chop Sequencer with ring-buffer stutter & drop routing, and Mid-Side Mix Pocket + Limiter).
+3. Wire up `wall_synth` (polyphonic voice allocator, oscillators, cross-mod, noise, ADSR) and `wall_fx` parameter structs with `nih-plug` state serialization (supporting A/B slots and 4 sequencer patterns).
+4. Build the *Frailty*-themed `egui` interface with custom rotary knobs, 16-step Chop Sequencer editor, Mutate logic, and reactive RGB-dither waveform visualizer.
+5. Verify native `.vst3` build in Linux REAPER, then cross-compile Windows `.vst3` binaries for Ableton Live.
