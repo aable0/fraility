@@ -112,6 +112,24 @@
 - Nothing has run inside REAPER or Ableton yet. The editor was seen only in the standalone build (Linux, X11 through XWayland). Hosts may apply DPI scaling differently; nih-plug's egui reports a 1.0 scale on Windows and Linux unless the host sets one.
 - The scope's fracture thresholds were tuned against a test saw, not real material.
 
+## Done — Phase 5 part 1: faults (design: `docs/superpowers/specs/2026-12-17-texture-motion-design.md`)
+No new host params, no GUI changes. Each fault has a regression test that fails on 878d70f. Old → new:
+1. **Freeze + host reset:** a reset while fully frozen keeps the tank (was silence). Freeze on an empty tank (project load, or pressed over silence) is *armed*: the reverb runs normally until it has heard 1.5 s of signal, then it locks. `EngineReport` has `freeze_armed` and `frozen`.
+2. **Fuzz static bias** is subtracted: the load thump was -17 dBFS at 50% drive; now under -90 dBFS.
+3. **Bitcrush:** block-floating-point. The full scale is the power of two above a 50 ms peak envelope, so a 0.4 peak sine at 2 bits was silent (-240 dB) and is now within 6 dB of the input, with at most 5 levels. Zero in gives exact zero out. A decaying tail stays a 3-level staircase that follows the tail down.
+4. **Reverb level:** the injection gain is set from the modelled tank energy (`energy^-0.375`, +3 dB makeup). Steady-state wet over input for a fuzzed chord went from +4 dB at Size 0.6 and +16 dB at Size 1 / Tone 1 to between -2.8 and +1.3 dB, and +4.6 dB at Size 1 / Tone 1, where the shimmer and undamped highs remain. The ±8 hard clamp is now identity up to 6, then a tanh curve to 16. A -6 dBFS square-ish chord at Size 1 / Tone 1 peaks at 2.1 in the tank. Freeze is lossless: within 0.1 dB over 10 s.
+5. **Fuzz curve:** the pre-gain goes from 0 to 40 dB, linear in dB (was 12 to 54). 0 → 5% was +12 dB and is now under 1 dB. THD (240 Hz, -18 dBFS) at 5/25/50/75/100% is -36/-23/-13/-9/-8 dB, where the old curve was within 4 dB of maximum by 25%.
+6. **Unison count change** on a held note: each sub-oscillator's gain and pan ramps over 20 ms. The second-difference click metric went from 0.011 to 0.0002.
+7. **Stereo Offset at partial Mix:** the dry right channel takes the same micro-delay as the wet. The comb (-6 dB at 1 kHz, deeper at 1.43 kHz) is gone: the response is flat within 0.5 dB.
+8. **Chop locate:** sample n belongs to step `floor((n + 0.5) / sps)`. 33 of 63 located fractional boundaries used to start on the previous step; none do now.
+9. **FX Dry/Wet** mixes after Mix Pocket's scoop/width and before the limiter. At 0% the output is the input delayed by the latency, bit-exact, with any pocket setting. `MixPocket::process_block` is now `process_stereo` + `process_limiter`.
+10. **Loudness:** fixed curves `comp(g) = sqrt(1/(k g)^2 + 1/G^2)` per circuit. Overdrive, Fuzz and Amp Sag at drive 10..100% stay within -1.5..+1.4 dB of the input for a -18 dBFS chord (old spread 15.6 dB). Overdrive max gain went from 36 to 30 dB.
+11. **4x oversampling** of the analog circuits only (`oversample.rs`): two linear-phase half-band FIRs, 31 + 15 taps, latency 19 samples per Dirt slot. It is flat to 16 kHz, -0.24 dB at 18 kHz, -1.4 dB at 20 kHz (48 kHz). Inharmonic power for a 1245 Hz -12 dBFS sine at 100% drive: Fuzz -25 → -62 dB, Overdrive -28 → -55 dB, Sag -70 → -71 dB. The oversampler always runs, so the slot is a bit-exact 19-sample delay at drive and crush 0. The engine delays its dry copy and Drop tap by 38 samples and runs the Chop clock 38 samples late, so boundaries stay on the song grid. `latency_samples()` = 38 + limiter (110 at 48 kHz, was 72).
+- **CPU** (release, stereo 48 kHz, 512 blocks): neutral 1.3%, default 3.2% (was 1.7%), everything on 4.1% (was 2.1%).
+- **Tests changed:**
+  - `zero_drive_and_crush_is_bit_transparent_for_any_mix` became `..._is_a_bit_exact_delay_...` (constant oversampler latency)
+  - the freeze test tightened to 0.1 dB in a new test
+
 ## Commands
 ```sh
 cargo check --workspace
@@ -129,7 +147,7 @@ Note: bundling several packages needs `-p` before each one.
 - The download cache at `~/.xwin-cache` (~1.1 GB) is safe to delete.
 - To reinstall the toolchain: `sudo pacman -S --needed rustup && rustup default stable && rustup target add x86_64-pc-windows-msvc && cargo install --locked xwin && xwin --accept-license splat --output ~/.xwin`
 
-## Next — Phase 5: host audition and voicing
+## Next — Phase 5 parts 2–5 (motion sequencer, Texture stage, playing/mixing, interface), then host audition and voicing
 - Load the native bundles in REAPER and the Windows VST3 in Ableton (or Wine). Check:
   - editor DPI and scaling
   - the playhead with transport running
