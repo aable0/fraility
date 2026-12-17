@@ -1,7 +1,7 @@
 //! nih-plug glue shared by Fraility Synth and Fraility FX.
 //!
 //! - [`wall::WallParams`]: host parameters for the shared Wall Engine
-//!   (Stages 2–7), the persisted pattern bank and the A/B slots
+//!   (Stages 2–8), the persisted pattern bank and the A/B slots
 //! - [`patterns::PatternBank`]: the four Chop patterns, lock-free
 //! - [`ab`]: A/B State Compare
 //! - [`mutate`]: constrained randomization

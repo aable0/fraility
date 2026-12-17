@@ -212,11 +212,93 @@ No new host params, no GUI changes. Each fault has a regression test. "Old" numb
   - bump `SNAPSHOT_VERSION`
   - use `segmented_mapped` in the GUI
 
+## Done — Phase 5 part 3a: Texture stage (same design doc)
+New Stage 4 between Lush Reverb and Sculpt EQ (`fraility_dsp::texture`: `grain.rs`, `tape.rs` (Tape + Blur), `beds.rs`, `mod.rs` (Drift, orchestration)). Order: Drift colour -> Grain -> Blur -> Wow -> Age -> + Noise bed.
+- **Zero latency**, so `wall_latency` and `set_input_lead` are unchanged (the Wow delay is an effect delay that grows with the amount, not reported).
+- **Off:** every amount at 0 is a bit-exact bypass that only records the grain ring.
+- **Determinism:** all control work runs on an internal 32-sample grid, and every random source is seeded on reset, so renders repeat at any block size.
+- **Engine input:** `WallEngine::process_block_with(.., &BlockInputs { drop_tap, notes }, ..)`. `process_block` is a wrapper with no notes. `HeldNotes` is a fixed `[f32; 16]` of Hz (0 = empty). The synth fills it from `sounding_notes()` and Osc 1's octave; the FX passes none. Add the sidechain and sub bus to `BlockInputs`.
+
+**Measured** (stage alone, 6 s frozen A-minor chord unless noted; "flux" = mean frame-to-frame spectral change):
+- **Grain 0 / 0.5 / 1:** flux 0.031 / 0.158 / 0.247, level within ±0.3 dB.
+  - Sparse (density 0, 33 ms): 8.8 onsets/s, 33 dB level swing, -10.7 dB RMS (fragments at wall level).
+  - Fog (density 1, 800 ms): flux 0.11, 0.6 onsets/s.
+  - Pitch 0 / 0.5 / 1: new-pitch energy share 0.07 / 0.28 / 0.81.
+  - Spread 0 / 1: L/R correlation 1.00 / 0.64.
+  - Reverse 0 / 1 on hits: level-step skew +4.4 / -3.9 (swells that stop).
+- **Wow 0.1 / 0.3 / 0.6 / 1:** 15 / 30 / 47 / 65 cents peak-to-peak on a 440 Hz sine, level unchanged.
+- **Age 0.25 / 0.5 / 1:** energy above 2 kHz on noise -2 / -5 / -11 dB; dropouts lift the chord's level swing from 0.9 to 4–5 dB; level within ±0.5 dB on the chord.
+- **Blur 0.5 / 1:** L/R correlation 0.57 / 0.04, level ±0.5 dB, the level swing of 4 hits/s drops 11.3 -> 5.7 dB, and 99.4 % of an impulse's energy is within 400 ms (a haze, not a tail).
+- **Drift 0 / 0.3 / 1 / 1 fast** (30 s): spread over time of the share of energy above 1.5 kHz 0.5 / 1.4 / 2.2 / 4.1 dB, level within ±2.5 dB.
+- **Noise beds** (bed alone at 100 %, relative to the chord):
+
+| Bed | Level | Centroid | Flatness | Onsets/s | L/R corr |
+| --- | --- | --- | --- | --- | --- |
+| Vinyl | -9.3 dB | 1.9 kHz | 0.52 | 2.6 | 0.0 |
+| Rain | -9.3 dB | 7.0 kHz | 0.71 | 2.6 | 0.0 |
+| Radio | -7.6 dB | 1.8 kHz | 0.07 | 0.2 | 1.0 |
+| Air | -7.3 dB | 4.3 kHz | 0.66 | 0 | 0.0 |
+| Tuned, FX (follows input) | -7.0 dB | 1.6 kHz | 0.26 | 0 | 0.0 |
+| Tuned, held notes | -7.3 dB | 0.47 kHz | 0.01 | 0 | 0.0 |
+
+- **Bed behaviour:**
+  - Chord plus bed is at most +0.8 dB.
+  - Beds scale with the stage input's envelope, which is forced to exact zero below -80 dBFS: no output in silence, tested for every bed.
+  - Tuned with notes puts 74 % of its energy within half a semitone of the notes and their octaves.
+  - Tuned on the FX: the centroid for bright input is more than 3x the centroid for dark input.
+- **All textures together** at 50 % / 100 %: +1.1 / +2.6 dB at most.
+
+**Params** (new instance = legacy for old projects unless noted):
+
+| ID | Range | Default | Legacy |
+| --- | --- | --- | --- |
+| `tx_grain` | 0..100 % | 0 | 0 |
+| `tx_gsize` | 20..800 ms (log) | 126 ms | 126 ms |
+| `tx_gdens` | 0..100 % (overlap 0.12..14) | 60 % | 60 % |
+| `tx_gpitch` | 0..100 % | 30 % | 30 % |
+| `tx_grev` | 0..100 % | 25 % | 25 % |
+| `tx_gspread` | 0..100 % | 70 % | 70 % |
+| `tx_wow` | 0..100 % | 0 | 0 |
+| `tx_age` | 0..100 % | 0 | 0 |
+| `tx_blur` | 0..100 % | 0 | 0 |
+| `tx_noise` | 0..100 % | 0 | 0 |
+| `tx_bed` | `vinyl` `rain` `radio` `air` `tuned` | Vinyl | Vinyl |
+| `drift_amt` | 0..100 % | 0 | 0 |
+| `drift_rate` | 0..100 % (about 50 s .. 2 s per move) | 50 % (10 s) | 50 % |
+
+All rows are in `LEGACY_PARAMS`. `ab::SNAPSHOT_VERSION` is now 2, so A/B snapshots saved before the Texture stage get the legacy values.
+
+**CPU** (release, stereo 48 kHz, 512 blocks, whole Wall Engine, scratch probe without LTO):
+
+| Setting | CPU |
+| --- | --- |
+| Neutral | 1.3 % |
+| Default | 3.3 % |
+| All other stages on, textures off | 3.7 % |
+| Plus every texture at 50 % | 4.6 % |
+| Worst case (grain 100 % at full density with 20 ms grains, Tuned spectrum follower) | 5.5 % |
+
+**Demos:** `cargo run --release -p fraility_dsp --example render_demos` writes 12 clips (12–15 s) to `target/demos/`. Each clip is checked for silence, clipping and isolated clicks (beds off for the click check, because crackle is meant to click).
+
+**Tests changed:**
+- `old_ab_snapshots_are_converted` checks every legacy row generically.
+- The plugins' `old_state_migrates_through_filter_state` expects snapshot version 2.
+- `param_ids_are_stable` lists the 13 new IDs.
+- The engine's `extreme()` turns every texture on, so the NaN/garbage, block-size and reset tests cover the stage.
+- `no_alloc` covers every bed, drift, grains and synth notes through `process_block_with`.
+
+**Known limitations (3a):**
+- Sparse grain settings are about 10 dB quieter on average (each fragment plays at about the wall's level).
+- Vinyl and Rain are about 2 dB lower in RMS than the steady beds, so their peaks stay moderate.
+- Drift colours the wall after the reverb (a tilt and a wandering peak) rather than moving the reverb's own Tone. Moving Tone would need per-block reverb params, which breaks block-size independence.
+- No GUI controls yet (host-only params).
+
 ## Commands
 ```sh
 cargo check --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets
+cargo run --release -p fraility_dsp --example render_demos   # -> target/demos/*.wav
 cargo xtask bundle -p fraility_synth -p fraility_fx --release                                    # -> target/bundled/
 cargo run -p fraility_synth --features standalone -- --backend dummy   # dev-only editor preview (also fraility_fx)
 CARGO_TARGET_DIR=target/windows cargo xtask bundle -p fraility_synth -p fraility_fx --release --target x86_64-pc-windows-msvc  # -> target/windows/bundled/
@@ -229,7 +311,7 @@ Note: bundling several packages needs `-p` before each one.
 - The download cache at `~/.xwin-cache` (~1.1 GB) is safe to delete.
 - To reinstall the toolchain: `sudo pacman -S --needed rustup && rustup default stable && rustup target add x86_64-pc-windows-msvc && cargo install --locked xwin && xwin --accept-license splat --output ~/.xwin`
 
-## Next — Phase 5 parts 3–5 (Texture stage, playing/mixing, interface), then host audition and voicing
+## Next — Phase 5 part 3b (dirt circuits, reverb Shimmer / rooms / Play Over), parts 4–5, then host audition and voicing
 - Load the native bundles in REAPER and the Windows VST3 in Ableton (or Wine). Check:
   - editor DPI and scaling
   - the playhead with transport running

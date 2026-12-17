@@ -1,4 +1,4 @@
-//! Texture stage (Stage 3, between Lush Reverb and Sculpt EQ):
+//! Texture stage (Stage 4, between Lush Reverb and Sculpt EQ):
 //! `Drift colour -> Grain cloud -> Blur -> Tape (wow, Age) -> + Noise bed`.
 //!
 //! Zero latency. Every amount at 0 is a bit-exact bypass (the grain ring

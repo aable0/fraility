@@ -1,4 +1,4 @@
-//! Host parameters for the shared Wall Engine (Stages 2–7), plus the
+//! Host parameters for the shared Wall Engine (Stages 2–8), plus the
 //! persisted pattern bank and A/B slots. Both plugins nest [`WallParams`].
 //!
 //! Parameter IDs are permanent: renaming one breaks saved projects and

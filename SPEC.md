@@ -5,8 +5,8 @@ Build a pair of custom audio plugins—an **Instrument (Synth)** and an **Audio 
 
 - **Role in Mix:** Designed to sit behind clean pianos, guitars, vocals, or rhythms without overwhelming the center channel, while remaining capable of extreme sonic destruction.
 - **Architecture:** A single Rust Cargo workspace containing one shared DSP core crate (`fraility_dsp`) and two plugin targets compiled from the same engine:
-  1. `fraility_synth`, DAW name "Fraility Synth" (Instrument: MIDI input -> Synth Source -> 6-Stage Wall Engine)
-  2. `fraility_fx`, DAW name "Fraility FX" (Audio Effect Twin: Stereo Audio Input -> Input/Dry-Wet Stage -> 6-Stage Wall Engine)
+  1. `fraility_synth`, DAW name "Fraility Synth" (Instrument: MIDI input -> Synth Source -> 7-Stage Wall Engine)
+  2. `fraility_fx`, DAW name "Fraility FX" (Audio Effect Twin: Stereo Audio Input -> Input/Dry-Wet Stage -> 7-Stage Wall Engine)
 
 ---
 
@@ -20,8 +20,8 @@ Build a pair of custom audio plugins—an **Instrument (Synth)** and an **Audio 
 
 ## 3. Signal Flow & DSP Specification
 
-The plugins share a fixed, left-to-right 7-stage signal path with no modular re-routing:
-`[Stage 1: Source / Input] -> [Stage 2: Dirt 1] -> [Stage 3: Lush Reverb] -> [Stage 4: Sculpt EQ] -> [Stage 5: Dirt 2] -> [Stage 6: Chop Sequencer] -> [Stage 7: Mix Pocket]`
+The plugins share a fixed, left-to-right 8-stage signal path with no modular re-routing:
+`[Stage 1: Source / Input] -> [Stage 2: Dirt 1] -> [Stage 3: Lush Reverb] -> [Stage 4: Texture] -> [Stage 5: Sculpt EQ] -> [Stage 6: Dirt 2] -> [Stage 7: Chop Sequencer] -> [Stage 8: Mix Pocket]`
 
 ### Stage 1A: Synth Source (`fraility_synth` only)
 Polyphonic chord-focused synthesizer + noise generator:
@@ -30,14 +30,14 @@ Polyphonic chord-focused synthesizer + noise generator:
 - **Cross-Mod (FM):** Frequency/phase modulation between Osc 1 and Osc 2 to push clean chords into metallic, broken chaos.
 - **Noise Generator:** Independent level control + mode selector (`White Noise`, `Static Crackle`, `Harsh Hiss`) so pure noise textures can be generated with oscillators turned down.
 - **Amp Envelope:** Standard `Attack`, `Decay`, `Sustain`, `Release` (supporting instant hits and slow swells).
-- *Internal Tap:* Outputs both the combined pre-dirt signal and isolated `Dry Synth` and `Raw Noise` taps to Stage 6 for Drop steps.
+- *Internal Tap:* Outputs both the combined pre-dirt signal and isolated `Dry Synth` and `Raw Noise` taps to Stage 7 for Drop steps. It also tells the engine which notes are sounding (for the Tuned noise bed).
 
 ### Stage 1B: Audio Input (`fraility_fx` only)
 - **Input Gain:** `-24 dB` to `+24 dB` drive into Dirt 1.
 - **Dry/Wet Blend:** Master wet/dry mix control.
-- *Internal Tap:* Passes the clean `Dry Input` signal directly to Stage 6 for Drop steps.
+- *Internal Tap:* Passes the clean `Dry Input` signal directly to Stage 7 for Drop steps.
 
-### Stage 2 & Stage 5: Dirt 1 & Dirt 2 (Identical Controls)
+### Stage 2 & Stage 6: Dirt 1 & Dirt 2 (Identical Controls)
 Both distortion slots share the exact same control set, allowing analog-into-digital or digital-into-analog chains:
 - **Analog Drive:** `0%` to `100%` drive knob + 3-way circuit switch:
   1. `Overdrive` (warm, mid-focused tube/tape saturation)
@@ -57,15 +57,24 @@ Massive, dense algorithmic hall designed to smear chords and noise into a contin
 - **Dry/Wet Mix:** `0%` to `100%`.
 - **Tone / Damping:** Dark, velvety low-pass damping vs. bright, metallic shimmer.
 - **Sway / Drift:** `0%` to `100%` internal tank pitch modulation (chorus-like tape/shoegaze warble).
-- **Freeze:** Automatable toggle button that locks the current reverb buffer infinitely and mutes new input into the tank, allowing downstream stages (Sculpt EQ, Dirt 2, Chop Sequencer) to sculpt the frozen wall.
+- **Freeze:** Automatable toggle button that locks the current reverb buffer infinitely and mutes new input into the tank, allowing downstream stages (Texture, Sculpt EQ, Dirt 2, Chop Sequencer) to sculpt the frozen wall.
 
-### Stage 4: Sculpt EQ
+### Stage 4: Texture
+Turns the wall (often a frozen chord) into many kinds of texture. Zero latency; every amount at `0%` is an exact bypass. The level stays within about 3 dB as amounts rise, so a texture changes character and not loudness.
+- **Grain:** `0%`–`100%` cloud mix. Grains read a ring of the reverb output. **Size** `20 ms`–`800 ms`, **Density** (sparse fragments to dense fog), **Pitch Scatter** (octaves and fifths up to `50%`, then free up to ±12 semitones), **Reverse** probability (reversed grains swell up and stop), **Spread** (stereo).
+- **Wow / Flutter:** tape pitch wobble, up to about ±35 cents of wow plus flutter.
+- **Tape Age:** saturation, bandwidth loss (down to about 2.4 kHz) and dropouts.
+- **Blur:** modulated diffusion into a short, wide haze (no long tail, unlike more reverb).
+- **Noise Bed:** level and type: `Vinyl`, `Rain`, `Radio`, `Air`, `Tuned` (rings at the held notes on the synth, follows the input's spectrum on the FX). Beds follow the playing level and are silent in silence.
+- **Drift:** amount and speed (about 50 s to 2 s per movement): slow seeded motion of the wall's colour (tilt and a wandering peak) and of the textures.
+
+### Stage 5: Sculpt EQ
 Pre-Dirt-2 frequency shaper to decide which frequencies bully the second distortion stage:
 - **Low-Cut (HPF):** `20 Hz` to `500 Hz` (prevents low-end reverb mud from choking Dirt 2).
 - **Sweepable Mid Boost:** Frequency (`250 Hz` to `5 kHz`) + Boost Gain (`0 dB` to `+18 dB`) to make Dirt 2 scream or resonate.
 - **High-Cut (LPF):** `1.5 kHz` to `20 kHz` (tames harsh digital fizz).
 
-### Stage 6: Chop Sequencer
+### Stage 7: Chop Sequencer
 BPM-synced motion and glitch engine sitting at the end of the wet chain:
 - **Grid & Rate:** 16-step sequencer synced to DAW host transport. Rates `2 bars`, `1 bar`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32` per step. **Swing** `0%`–`75%` delays every odd step by that fraction of a step.
 - **Pattern Slots:** 4 slots (`A`, `B`, `C`, `D`) switchable via UI or DAW host automation. Pattern presets: Full Wall, Breathing, Tide, Pulse, Smear Drift, Broken Tape, Glitch Fill, Gate, Stutter Fill, Drop Swap.
@@ -87,7 +96,7 @@ BPM-synced motion and glitch engine sitting at the end of the wet chain:
 - **Depth:** `0%` (untouched wall) to `100%` (the full pattern).
 - **Tail:** `Cut` (the gate acts on the output) or `Ring` (gating steps close the reverb input, so the tail rings through; falls back to Cut while Freeze holds the tank).
 
-### Stage 7: Mix Pocket (Bypassable)
+### Stage 8: Mix Pocket (Bypassable)
 Master output spatializer and safety stage with an explicit **Active / Bypass** toggle:
 - **Center Scoop:** `0%` to `100%` mid-channel EQ dip (carves a clean pocket in the stereo center for pianos, guitars, or vocals).
 - **Stereo Width:** `0%` (mono) to `200%` (extra-wide side boost).
@@ -111,7 +120,7 @@ Single-screen, fixed horizontal layout in `egui` inspired by the cover art of Ja
   - Chromatic Static Accents (RGB dither highlights for active steps, modulation, and clipping): Magenta `#D84B8A`, Cyan `#48B8C8`, Acid Green `#78C850`, Warm Amber `#D89848`.
 - **Procedural Textures & Layout:**
   - **Chroma-Noise Grain:** Subtle procedural RGB pixel-noise overlay rendered across background panels, increasing slightly in visual density as Dirt 1 and Dirt 2 drive values rise.
-  - **Framing:** Crisp `1px` stark off-white (`#EAECEB`) grid lines separating the 7 stages from left to right, paired with crisp monospace typography.
+  - **Framing:** Crisp `1px` stark off-white (`#EAECEB`) grid lines separating the 8 stages from left to right, paired with crisp monospace typography.
   - **Reactive Visualizer:** Top-bar stereo waveform / dither scope that displays the output signal and visibly fractures into colorful RGB pixel scatter during heavy clipping, stutters, and dropouts.
   - **Chop Sequencer Strip:** Prominent 16-block horizontal bar along the lower section with distinct color-coded states (`Full Wall`, `Dead Silence`, `Stutter`, `Drop`) and real-time playhead tracking.
 
