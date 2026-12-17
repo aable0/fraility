@@ -2,7 +2,8 @@
 //!
 //! The clock runs in the sample domain: the host song position is turned into
 //! an integer sample index once per block, and each sample's step is
-//! `floor(sample / samples_per_step) mod 16`. Step boundaries land on exact
+//! `floor((sample + 0.5) / samples_per_step) mod 16`, so step k starts on
+//! sample `round(k * samples_per_step)`. Step boundaries land on exact
 //! samples and the output does not depend on how the host splits blocks.
 //! With the transport stopped the same counter free-runs at the host tempo.
 //!
@@ -200,7 +201,10 @@ impl ChopSequencer {
         let sps = self.samples_per_step();
         let cap = self.ring[0].len();
         for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
-            let abs_step = (self.counter as f64 / sps).floor() as i64;
+            // Sample n belongs to the step whose start is nearest at or
+            // before n + 0.5: the boundary sample is `round(k * sps)`, the
+            // same sample a locate onto beat position k rounds to.
+            let abs_step = ((self.counter as f64 + 0.5) / sps).floor() as i64;
             let mode = self
                 .params
                 .mode_at(abs_step.rem_euclid(STEPS as i64) as usize);
@@ -276,6 +280,37 @@ mod tests {
         }
         assert_eq!(out, out_r);
         out
+    }
+
+    /// Fault 8: a locate onto a step boundary with fractional samples per
+    /// step must start on that step, matching the free-running clock.
+    #[test]
+    fn locate_onto_fractional_boundary_plays_the_new_step() {
+        let bpm = 127.0;
+        let pattern = alternating(StepMode::FullWall, StepMode::DeadSilence);
+        let mut late = Vec::new();
+        for k in 1..64_i64 {
+            let mut c = chop(pattern, 0.0);
+            let beats = k as f64 / 4.0;
+            c.sync(&Transport::playing_at(bpm, beats));
+            let (mut l, mut r) = ([1.0_f32; 4], [1.0_f32; 4]);
+            c.process_block(&mut l, &mut r, &[0.0; 4], &[0.0; 4]);
+            let want = if k % 2 == 0 { 1.0 } else { 0.0 };
+            if l[0] != want || c.current().0 != (k % 16) as u8 {
+                late.push(k);
+            }
+        }
+        assert!(late.is_empty(), "steps that started late: {late:?}");
+
+        // The located boundary sample is the same one the free-running clock uses.
+        let mut c = chop(pattern, 0.0);
+        let n = 60_000;
+        let out = run(&mut c, &vec![1.0; n], &vec![0.0; n], bpm);
+        let sps = c.samples_per_step();
+        for k in 1..10_i64 {
+            let b = (k as f64 * sps).round() as usize;
+            assert_ne!(out[b - 1], out[b], "boundary {k} not at sample {b}");
+        }
     }
 
     #[test]

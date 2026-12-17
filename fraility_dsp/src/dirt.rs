@@ -21,6 +21,10 @@ const OFFSET_DELAY_MS: f32 = 0.35;
 const INPUT_LIMIT: f32 = 64.0;
 /// Below this fraction of the knob range the engines fade in from identity.
 const FADE_IN_SCALE: f32 = 20.0;
+/// Release of the Bitcrush level follower.
+const CRUSH_RELEASE_MS: f32 = 50.0;
+/// Below this envelope the Bitcrush full scale stops shrinking (about -240 dB).
+const CRUSH_FLOOR: f32 = 1.0e-12;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct DcBlocker {
@@ -64,6 +68,8 @@ struct ChannelState {
     sag: SagState,
     srr_phase: f32,
     srr_hold: f32,
+    /// Bitcrush peak envelope: the quantizer works relative to it.
+    crush_env: f32,
 }
 
 impl ChannelState {
@@ -80,6 +86,9 @@ impl ChannelState {
             self.srr_phase = 0.0;
             self.srr_hold = 0.0;
         }
+        if mode == DigitalMode::Bitcrush {
+            self.crush_env = 0.0;
+        }
     }
 }
 
@@ -92,6 +101,7 @@ struct Coeffs {
     sag_release: f32,
     /// `400 Hz / sample_rate`, the lowest Sample-Rate Reduction ratio.
     srr_min_ratio: f32,
+    crush_release: f32,
 }
 
 impl Coeffs {
@@ -103,6 +113,7 @@ impl Coeffs {
             sag_attack: crate::util::time_coeff(4.0, sr),
             sag_release: crate::util::time_coeff(160.0, sr),
             srr_min_ratio: (400.0 / sr).min(1.0),
+            crush_release: crate::util::time_coeff(CRUSH_RELEASE_MS, sr),
         }
     }
 }
@@ -349,9 +360,9 @@ impl Dirt {
         };
 
         if ctl.crush > 0.0 {
-            let new = digital(self.digital, a, ctl, st);
+            let new = digital(self.digital, a, ctl, st, &c);
             let crushed = if digital_fade < 1.0 {
-                let old = digital(self.digital_prev, a, ctl, st);
+                let old = digital(self.digital_prev, a, ctl, st, &c);
                 old + digital_fade * (new - old)
             } else {
                 new
@@ -386,7 +397,8 @@ fn analog(
         AnalogMode::ShoegazeFuzz => {
             let s = &mut st.fuzz;
             let b = 0.1 + 2.0 * bias;
-            let s1 = FRAC_2_PI * (ctl.fuzz_gain * x + b).atan();
+            // The static bias offset is subtracted, like the other circuits.
+            let s1 = FRAC_2_PI * ((ctl.fuzz_gain * x + b).atan() - b.atan());
             let s2 = (2.5 * s1).tanh();
             s.lp1 = flush_denormal(s2 + c.fuzz_lp * (s.lp1 - s2));
             s.lp2 = flush_denormal(s.lp1 + c.fuzz_lp * (s.lp2 - s.lp1));
@@ -417,12 +429,25 @@ fn analog(
 }
 
 #[inline]
-fn digital(mode: DigitalMode, x: f32, ctl: &Controls, st: &mut ChannelState) -> f32 {
+fn digital(mode: DigitalMode, x: f32, ctl: &Controls, st: &mut ChannelState, c: &Coeffs) -> f32 {
     match mode {
         DigitalMode::HardClip => x.clamp(-ctl.clip_ceiling, ctl.clip_ceiling) * ctl.clip_makeup,
         DigitalMode::Bitcrush => {
+            // Block-floating-point crush: the full scale is the power of two
+            // just above the signal's peak envelope, so a quiet note keeps
+            // its 2-bit staircase instead of rounding to zero. Power-of-two
+            // scaling is exact, so the levels stay exact multiples.
+            let x = x.clamp(-1.0, 1.0);
+            let rect = x.abs();
+            let env = if rect > st.crush_env {
+                rect
+            } else {
+                flush_denormal(rect + c.crush_release * (st.crush_env - rect))
+            };
+            st.crush_env = env;
+            let scale = pow2_ceil(env.max(CRUSH_FLOOR));
             let q = ctl.crush_levels;
-            (x.clamp(-1.0, 1.0) * q).round() / q
+            (x / scale * q).round() / q * scale
         }
         DigitalMode::SampleRateReduction => {
             st.srr_phase += ctl.srr_ratio;
@@ -433,6 +458,15 @@ fn digital(mode: DigitalMode, x: f32, ctl: &Controls, st: &mut ChannelState) -> 
             st.srr_hold
         }
     }
+}
+
+/// Smallest power of two `>= v`, for positive normal `v` (at most 2^127).
+#[inline]
+fn pow2_ceil(v: f32) -> f32 {
+    let bits = v.to_bits();
+    let exp = (bits >> 23) & 0xff;
+    let exp = exp + u32::from(bits & 0x7f_ffff != 0);
+    f32::from_bits(exp.clamp(1, 254) << 23)
 }
 
 #[cfg(test)]
@@ -602,5 +636,89 @@ mod tests {
             d.process_block(&mut l, &mut r);
             assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
         }
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    use crate::test_util::{peak, rms, sine, SR};
+
+    fn dirt(p: DirtParams) -> Dirt {
+        let mut d = Dirt::new();
+        d.initialize(SR);
+        d.set_params(&p);
+        d
+    }
+
+    fn db(x: f32) -> f32 {
+        20.0 * x.max(1e-12).log10()
+    }
+
+    /// Fault 2: a static bias must not reach the output as a thump.
+    #[test]
+    fn fuzz_has_no_static_offset_on_silence_or_switch() {
+        let fuzz = DirtParams {
+            analog_mode: AnalogMode::ShoegazeFuzz,
+            drive: 0.5,
+            ..DirtParams::NEUTRAL
+        };
+        for offset in [false, true] {
+            let mut d = dirt(DirtParams {
+                stereo_offset: offset,
+                ..fuzz
+            });
+            let (mut l, mut r) = (vec![0.0; 9_600], vec![0.0; 9_600]);
+            d.process_block(&mut l, &mut r);
+            let p = db(peak(&l).max(peak(&r)));
+            assert!(p < -90.0, "load thump {p:.1} dBFS");
+
+            let mut d = dirt(DirtParams {
+                analog_mode: AnalogMode::Overdrive,
+                stereo_offset: offset,
+                ..fuzz
+            });
+            let (mut l, mut r) = (vec![0.0; 960], vec![0.0; 960]);
+            d.process_block(&mut l, &mut r);
+            d.set_params(&DirtParams {
+                stereo_offset: offset,
+                ..fuzz
+            });
+            let (mut l, mut r) = (vec![0.0; 9_600], vec![0.0; 9_600]);
+            d.process_block(&mut l, &mut r);
+            let p = db(peak(&l).max(peak(&r)));
+            assert!(p < -90.0, "switch thump {p:.1} dBFS");
+        }
+    }
+
+    /// Fault 3: 2-bit crush of a quiet note stays audible and stays crushed.
+    #[test]
+    fn full_bitcrush_keeps_quiet_signals_audible() {
+        for amp in [0.4, 0.05, 0.005] {
+            let mut d = dirt(DirtParams {
+                digital_mode: DigitalMode::Bitcrush,
+                crush: 1.0,
+                ..DirtParams::NEUTRAL
+            });
+            let src = sine(220.0, amp, 9_600);
+            let (mut l, mut r) = (src.clone(), src.clone());
+            d.process_block(&mut l, &mut r);
+            let ratio = db(rms(&l[4_800..]) / rms(&src[4_800..]));
+            assert!(ratio.abs() < 6.0, "amp {amp}: {ratio:.1} dB");
+            // Brutal: the output takes very few distinct values.
+            let mut levels: Vec<u32> = l[4_800..].iter().map(|v| v.to_bits()).collect();
+            levels.sort_unstable();
+            levels.dedup();
+            assert!(levels.len() <= 5, "amp {amp}: {} levels", levels.len());
+        }
+        // Exact silence in, exact silence out.
+        let mut d = dirt(DirtParams {
+            digital_mode: DigitalMode::Bitcrush,
+            crush: 1.0,
+            ..DirtParams::NEUTRAL
+        });
+        let (mut l, mut r) = (vec![0.0; 4_800], vec![0.0; 4_800]);
+        d.process_block(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|v| *v == 0.0));
     }
 }

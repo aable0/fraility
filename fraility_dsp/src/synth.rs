@@ -38,6 +38,8 @@ const ENV_FLOOR: f32 = 1.0e-4;
 /// ln(0.001): decay/release segments fall 60 dB over their set time.
 const LN_MINUS_60DB: f32 = -6.907_755;
 const UNISON_PAN_WIDTH: f32 = 0.9;
+/// A unison count change fades each sub-oscillator's gain and pan over this.
+const UNISON_FADE_MS: f32 = 20.0;
 const CRACKLE_RATE_HZ: f32 = 120.0;
 const CRACKLE_DECAY_MS: f32 = 0.4;
 const HISS_HP_HZ: f32 = 3_000.0;
@@ -282,9 +284,14 @@ impl NoiseGen {
 #[derive(Debug, Clone, Copy)]
 struct Frame {
     len: usize,
+    /// Sub-oscillators to render (the active ones plus any fading out).
     unison: usize,
     ratios: [f32; MAX_UNISON],
-    pan: [(f32, f32); MAX_UNISON],
+    /// Per sub-oscillator (L, R) gain (unison norm times pan) at the frame
+    /// start, and its per-sample increment while a count change fades.
+    coef: [(f32, f32); MAX_UNISON],
+    dcoef: [(f32, f32); MAX_UNISON],
+    fading: bool,
     g1: [f32; FRAME],
     g2: [f32; FRAME],
     xmod: [f32; FRAME],
@@ -437,7 +444,6 @@ impl Voice {
             dt1[u] = (f1 * f.ratios[u] * inv_sr).min(0.45);
             dt2[u] = (f2 * f.ratios[u] * inv_sr).min(0.45);
         }
-        let norm = (2.0 / n as f32).sqrt() * VOICE_GAIN;
         let xmod_scale = CROSS_MOD_MAX_RAD / std::f32::consts::TAU;
 
         for j in 0..f.len {
@@ -473,11 +479,17 @@ impl Voice {
                 let o2 = wave(p.osc2.waveform, wrap(p2 + xm * o1), dt2[u]);
                 self.phase2[u] = wrap(p2 + dt2[u]);
                 let s = o1 * f.g1[j] + o2 * f.g2[j];
-                let (pl, pr) = f.pan[u];
-                l += s * pl;
-                r += s * pr;
+                let (mut cl, mut cr) = f.coef[u];
+                if f.fading {
+                    let (dl, dr) = f.dcoef[u];
+                    let t = (j + 1) as f32;
+                    cl += dl * t;
+                    cr += dr * t;
+                }
+                l += s * cl;
+                r += s * cr;
             }
-            let osc_amp = amp * norm * f.osc_level[j];
+            let osc_amp = amp * f.osc_level[j];
             if let (Some(ol), Some(or)) = (osc_l.get_mut(j), osc_r.get_mut(j)) {
                 *ol += l * osc_amp;
                 *or += r * osc_amp;
@@ -554,6 +566,72 @@ fn spread(u: usize, n: usize) -> f32 {
     }
 }
 
+/// Per sub-oscillator gain/pan state shared by all voices, so a unison count
+/// change fades slots in and out instead of stepping the level.
+#[derive(Debug, Clone, Copy)]
+struct UnisonFade {
+    /// Stereo position (-1..1) of each slot; a fading-out slot keeps its own.
+    spread: [f32; MAX_UNISON],
+    coef: [(f32, f32); MAX_UNISON],
+    /// Largest coefficient change per sample.
+    step: f32,
+    snap: bool,
+}
+
+impl Default for UnisonFade {
+    fn default() -> Self {
+        Self {
+            spread: [0.0; MAX_UNISON],
+            coef: [(0.0, 0.0); MAX_UNISON],
+            step: 1.0,
+            snap: true,
+        }
+    }
+}
+
+impl UnisonFade {
+    /// Fills the frame's ratios and gains for `n` active slots and advances
+    /// the fades by `len` samples.
+    fn frame(&mut self, n: usize, detune: f32, len: usize, f: &mut Frame) {
+        let norm = (2.0 / n.max(1) as f32).sqrt() * VOICE_GAIN;
+        let max_move = self.step * len as f32;
+        let inv_len = 1.0 / len.max(1) as f32;
+        let mut count = 0;
+        for u in 0..MAX_UNISON {
+            let target = if u < n {
+                self.spread[u] = spread(u, n);
+                let angle = (self.spread[u] * UNISON_PAN_WIDTH + 1.0) * FRAC_PI_4;
+                (norm * angle.cos(), norm * angle.sin())
+            } else {
+                (0.0, 0.0)
+            };
+            let cur = self.coef[u];
+            let end = if self.snap {
+                target
+            } else {
+                (
+                    cur.0 + (target.0 - cur.0).clamp(-max_move, max_move),
+                    cur.1 + (target.1 - cur.1).clamp(-max_move, max_move),
+                )
+            };
+            f.ratios[u] = (self.spread[u] * detune / 1_200.0).exp2();
+            if self.snap {
+                f.coef[u] = end;
+            } else {
+                f.coef[u] = cur;
+                f.dcoef[u] = ((end.0 - cur.0) * inv_len, (end.1 - cur.1) * inv_len);
+                f.fading |= end != cur;
+            }
+            self.coef[u] = end;
+            if cur != (0.0, 0.0) || end != (0.0, 0.0) {
+                count = u + 1;
+            }
+        }
+        self.snap = false;
+        f.unison = count.max(1);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SynthSource {
     sample_rate: f32,
@@ -570,6 +648,7 @@ pub struct SynthSource {
     cross_mod: Smoother,
     noise_level: Smoother,
     needs_snap: bool,
+    unison: UnisonFade,
     /// `[osc L, osc R, noise L, noise R]`, each `max_block` long.
     buses: [Vec<f32>; 4],
 }
@@ -605,6 +684,7 @@ impl SynthSource {
             cross_mod: Smoother::new(0.0),
             noise_level: Smoother::new(0.0),
             needs_snap: true,
+            unison: UnisonFade::default(),
             buses: Default::default(),
         };
         s.initialize(Self::DEFAULT_SAMPLE_RATE, Self::DEFAULT_MAX_BLOCK);
@@ -638,6 +718,7 @@ impl SynthSource {
             hiss_lp: lowpass_coeff(HISS_HP_HZ, sr),
         };
         self.steal_step = 1.0 / (STEAL_FADE_MS * 0.001 * sr).max(1.0);
+        self.unison.step = VOICE_GAIN / (UNISON_FADE_MS * 0.001 * sr).max(1.0);
         self.env = EnvCoefs::new(&self.params, sr);
         self.reset();
     }
@@ -646,6 +727,7 @@ impl SynthSource {
     pub fn reset(&mut self) {
         self.voices = std::array::from_fn(Voice::new);
         self.next_age = 0;
+        self.unison.snap = true;
         for bus in self.buses.iter_mut() {
             bus.fill(0.0);
         }
@@ -812,19 +894,16 @@ impl SynthSource {
                 len,
                 unison,
                 ratios: [1.0; MAX_UNISON],
-                pan: [(0.0, 0.0); MAX_UNISON],
+                coef: [(0.0, 0.0); MAX_UNISON],
+                dcoef: [(0.0, 0.0); MAX_UNISON],
+                fading: false,
                 g1: [0.0; FRAME],
                 g2: [0.0; FRAME],
                 xmod: [0.0; FRAME],
                 osc_level: [0.0; FRAME],
                 noise_level: [0.0; FRAME],
             };
-            for u in 0..unison {
-                let s = spread(u, unison);
-                frame.ratios[u] = (s * detune / 1_200.0).exp2();
-                let angle = (s * UNISON_PAN_WIDTH + 1.0) * FRAC_PI_4;
-                frame.pan[u] = (angle.cos(), angle.sin());
-            }
+            self.unison.frame(unison, detune, len, &mut frame);
             for j in 0..len {
                 let m = self.osc_mix.tick() * FRAC_PI_2;
                 frame.g1[j] = m.cos();
@@ -935,6 +1014,38 @@ mod tests {
             sustain: 1.0,
             ..SynthParams::default()
         }
+    }
+
+    /// Fault 6: changing the unison count on a held note crossfades.
+    #[test]
+    fn unison_count_change_on_a_held_note_does_not_click() {
+        // Second difference: a level step shows up, a 55 Hz sine barely does.
+        let max_jump = |x: &[f32]| {
+            x.windows(3)
+                .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+                .fold(0.0_f32, f32::max)
+        };
+        let mut p = SynthParams {
+            unison_voices: 5,
+            unison_detune_cents: 18.0,
+            ..sine_pad()
+        };
+        let mut s = source(256, &p);
+        s.note_on(33, 0.9);
+        let settle = render(&mut s, &p, 9_600, 256);
+        let baseline = max_jump(&settle[0][4_800..]);
+        let mut worst = 0.0_f32;
+        for n in [2, 7, 1, 3, 6, 1, 7] {
+            p.unison_voices = n;
+            let out = render(&mut s, &p, 4_800, 256);
+            worst = worst.max(max_jump(&out[0]));
+        }
+        // A hard step (the old behaviour) measures 0.011 here; the 20 ms
+        // ramps leave only their corners (about 0.0002).
+        assert!(
+            worst < 0.001,
+            "jump {worst:.6} against baseline {baseline:.6}"
+        );
     }
 
     #[test]

@@ -278,6 +278,7 @@ mod tests {
             step_mode: mode,
             gain_reduction_db: gr,
             peak: [peak, peak * 0.5],
+            ..Default::default()
         }
     }
 

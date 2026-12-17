@@ -102,6 +102,7 @@ fn feed_everything(feed: &Arc<UiFeed>) {
             step_mode: *mode,
             gain_reduction_db: (k % 3) as f32 * 4.0,
             peak: [1.0, 0.7],
+            ..Default::default()
         };
         w.push(&sig, &sig, &report);
     }

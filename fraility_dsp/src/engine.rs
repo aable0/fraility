@@ -31,6 +31,11 @@ pub struct EngineReport {
     pub gain_reduction_db: f32,
     /// Absolute output peak per channel over the block.
     pub peak: [f32; 2],
+    /// Freeze is on but the reverb tank was empty (e.g. project load): it
+    /// fills from the input and then locks.
+    pub freeze_armed: bool,
+    /// The reverb tank is locked by Freeze (or fading into the lock).
+    pub frozen: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +110,8 @@ impl WallEngine {
         self.reset();
     }
 
-    /// Clears all internal state (tails, ring buffers, envelopes).
+    /// Clears all internal state (tails, ring buffers, envelopes), except a
+    /// fully frozen reverb tank, which survives a host transport reset.
     pub fn reset(&mut self) {
         self.dirt1.reset();
         self.reverb.reset();
@@ -179,11 +185,14 @@ impl WallEngine {
         }
 
         let (step, step_mode) = self.chop.current();
+        let (freeze_armed, frozen) = self.reverb.freeze_state();
         EngineReport {
             step,
             step_mode,
             gain_reduction_db: self.pocket.limiter().gain_reduction_db(),
             peak,
+            freeze_armed,
+            frozen,
         }
     }
 
@@ -526,6 +535,40 @@ mod tests {
             reference.0 == l && reference.1 == r,
             "block size changed the output"
         );
+    }
+
+    /// Fault 1: a host reset (transport restart) keeps a frozen wall, and a
+    /// fresh engine with Freeze on reports it as armed.
+    #[test]
+    fn host_reset_keeps_a_frozen_wall() {
+        let mut p = EngineParams::neutral();
+        p.reverb.mix = 1.0;
+        p.reverb.size = 0.5;
+        let mut e = engine(512);
+        let mut noise = Noise::new(5);
+        let (mut l, mut r) = (noise.block(SR as usize, 0.3), noise.block(SR as usize, 0.3));
+        run(&mut e, &mut l, &mut r, None, &p, 512);
+        p.reverb.freeze = true;
+        let block = |e: &mut WallEngine, n: usize| {
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            let mut report = EngineReport::default();
+            for (cl, cr) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+                report = e.process_block(cl, cr, None, &p, &Transport::default());
+            }
+            (rms(&l), report)
+        };
+        block(&mut e, 9_600);
+        let (before, report) = block(&mut e, 24_000);
+        assert!(report.frozen && !report.freeze_armed);
+        e.reset();
+        let (after, report) = block(&mut e, 24_000);
+        assert!(report.frozen && !report.freeze_armed);
+        let change = 20.0 * (after / before).log10();
+        assert!(before > 1e-2 && change.abs() < 0.5, "{before} -> {after}");
+
+        let mut fresh = engine(512);
+        let (out, report) = block(&mut fresh, 512);
+        assert!(report.freeze_armed && !report.frozen && out == 0.0);
     }
 
     #[test]
