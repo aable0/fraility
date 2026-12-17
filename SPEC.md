@@ -66,18 +66,26 @@ Pre-Dirt-2 frequency shaper to decide which frequencies bully the second distort
 - **High-Cut (LPF):** `1.5 kHz` to `20 kHz` (tames harsh digital fizz).
 
 ### Stage 6: Chop Sequencer
-BPM-synced rhythmic gate and glitch engine sitting at the end of the wet chain:
-- **Grid & Rate:** 16-step sequencer synced to DAW host transport, with rate switch (`1/8`, `1/16`, `1/32`).
-- **Pattern Slots:** 4 slots (`A`, `B`, `C`, `D`) switchable via UI or DAW host automation for instant glitch fills and transitions.
-- **Step Modes (4 states per step):**
-  1. `Full Wall` (passes full processed signal)
-  2. `Dead Silence` (hard mute)
-  3. `Stutter` (rapidly re-triggers/loops a micro-slice of the current audio buffer)
-  4. `Drop` (momentarily bypasses Dirt 1, Reverb, Sculpt EQ, and Dirt 2, exposing only a single raw element)
+BPM-synced motion and glitch engine sitting at the end of the wet chain:
+- **Grid & Rate:** 16-step sequencer synced to DAW host transport. Rates `2 bars`, `1 bar`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32` per step. **Swing** `0%`–`75%` delays every odd step by that fraction of a step.
+- **Pattern Slots:** 4 slots (`A`, `B`, `C`, `D`) switchable via UI or DAW host automation. Pattern presets: Full Wall, Breathing, Tide, Pulse, Smear Drift, Broken Tape, Glitch Fill, Gate, Stutter Fill, Drop Swap.
+- **Steps:** each step has a mode, a level (`0%`–`100%`), a stutter division, a ratchet (1–4 hits) and a chance (`0%`–`100%`, deterministic per song step; a missed step plays Full Wall).
+- **Step Modes:**
+  1. `Full Wall` (passes the processed signal at the step's level)
+  2. `Dead Silence` (mute)
+  3. `Stutter` (the start of the step plays live, then loops, so a hit on the step is what repeats)
+  4. `Drop` (momentarily bypasses Dirt 1, Reverb, Sculpt EQ and Dirt 2, exposing only a single raw element)
+  5. `Swell` (the wall rises across the step)
+  6. `Reverse` (the wall played backwards from the step start)
+  7. `Tape Stop` (the wall slows to a halt)
+  8. `Smear` (a short grab of the wall held as overlapping grains)
 - **Drop Source Switch:**
   - On `fraility_synth`: toggles whether `Drop` steps expose `Dry Synth` or `Raw Noise`.
   - On `fraility_fx`: automatically exposes `Dry Input`.
 - **Click / Smooth:** `0%` to `100%` envelope edge control (`0%` = hard mid-waveform digital clicks; `100%` = tight micro-fade to prevent pops).
+- **Glide:** `0%` = only Click / Smooth acts; up = levels and sources crossfade over a growing part of the step, up to about 4 steps, on a smooth curve.
+- **Depth:** `0%` (untouched wall) to `100%` (the full pattern).
+- **Tail:** `Cut` (the gate acts on the output) or `Ring` (gating steps close the reverb input, so the tail rings through; falls back to Cut while Freeze holds the tank).
 
 ### Stage 7: Mix Pocket (Bypassable)
 Master output spatializer and safety stage with an explicit **Active / Bypass** toggle:

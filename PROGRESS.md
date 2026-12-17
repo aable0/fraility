@@ -130,6 +130,67 @@ No new host params, no GUI changes. Each fault has a regression test. "Old" numb
   - `zero_drive_and_crush_is_bit_transparent_for_any_mix` became `..._is_a_bit_exact_delay_...` (constant oversampler latency)
   - the freeze test tightened to 0.1 dB in a new test
 
+## Done — Phase 5 part 2: motion sequencer (same design doc)
+**Part 1 leftovers** (own commit):
+- An armed Freeze locks only when the *tank* has stayed above -65 dB (mean square) for 1.5 s; any dip starts the count over. A -50 dBFS chord locks at Size 0 and 1, -80 dBFS hum never does. Freeze pressed over a tail below -65 dB arms instead of locking.
+- `LushReverb::initialize` at an unchanged sample rate is a `reset()`, so a locked tank survives host re-activation (VST3 setActive / CLAP activate).
+- FX Dry/Wet with Stereo Offset: the dry right channel takes the wall's offset delay, faded in over 0..5 % mix (0 % stays bit-exact). The comb (-25 dB at 1428 Hz) is gone; R now sits between dry and the wall's own level (the offset's linear interpolation is -3.3 dB at 12 kHz on the wall itself).
+
+**Steps.** One packed `u32` per step, 4 x 16, persisted under the key **`steps`** (`[[u32; 16]; 4]`). Fields: mode (8), level 0..100 %, stutter division (step/4, /2, /3, /6, /8, /12, /16, /1), ratchet 1..4, chance 0..100 %. The all-zero word is a plain Full Wall, so an old 2-bit code is already a valid step with the same meaning.
+
+**Modes** (old codes unchanged): Full Wall, Dead Silence, Stutter, Drop, plus Swell (sin² rise across the step), Reverse, Tape Stop and Smear. Ratchet: Full Wall and Drop pulse (half on), and the other modes re-trigger per hit. A step that fails its chance plays as Full Wall. Chance hashes the absolute song step.
+- **Stutter** captures forward. The first slice plays live, then loops. The end of each pass crossfades (Click/Smooth x 3 ms) into the few ms before the slice, so the hit itself repeats unfaded.
+- **Long steps** (up to 8 beats, 24 s at 20 BPM; ring fixed at 4 s, two heads with 2 s buffers):
+  - Stutter slices cap at 2 s.
+  - Reverse reverses chunks of at most 1.3 s, re-anchored on fresh audio and crossfaded.
+  - Tape Stop stops within at most 3.9 s, then is silent until the step ends.
+  - Smear copies 250 ms into its head (four 80 ms Hann grains, random positions, equal power), so step length does not matter.
+
+**Gains.** Glide 0 is the old linear Click/Smooth slew. Glide > 0 uses a critically damped two-pole that settles (95 %) in `4 * glide²` steps (at least the Click/Smooth time). Ring-mode heads also crossfade over the glide time.
+- Measured at 1/4, 120 BPM, levels 100/40/80/20...: at 35 % glide the max slope is under 1.8 x jump / 11760 samples, and every step ends within 1 % of its level. At 100 % glide there is no corner (bounded second difference). At glide 0 and smooth 0 the cut is still one sample.
+
+**Tail.**
+- **Ring** moves the *gating* (Full Wall level, Silence, Swell, ratchet pulses) to the reverb input. The engine renders it with `ChopSequencer::render_input_gate` on the same clock, Dirt 2's latency ahead. Lag search on a neutral chain: 0 samples (6 with the lead removed).
+- Drop and the ring modes still swap at the output.
+- A silent step keeps the tail within 12 dB of the wall. Cut is exact silence. While frozen, Ring crossfades (30 ms) to Cut.
+
+**Depth** blends with the untouched wall (0 % = bit-exact wall).
+
+**Presets** (`fraility_dsp::presets`, plain data): Full Wall, Breathing, Tide, Pulse, Smear Drift, Broken Tape, Glitch Fill, and the old factory Gate, Stutter Fill and Drop Swap. New-instance bank: A Full Wall, B Breathing, C Pulse, D Glitch Fill.
+
+**New params** (new instance / legacy for old projects):
+
+| ID | New instance | Legacy (old projects) |
+| --- | --- | --- |
+| `ch_glide` | 35 % | 0 |
+| `ch_depth` | 100 % | 100 % |
+| `ch_swing` (0..75 %, odd steps start that much of a step late) | 0 | 0 |
+| `ch_tail` (`cut` / `ring`) | Ring | Cut |
+
+`ch_rate` gains the appended variants `4th`, `half`, `bar`, `2bars`.
+
+**Migration** (`fraility_common::migrate`, called from both plugins' `filter_state`; workspace version 0.2.0):
+- Each `LEGACY_PARAMS` row (id -> legacy value) is inserted when the state lacks that param.
+- `patterns` is converted to `steps`. A state with neither gets the 0.1.0 factory bank.
+- A/B snapshots now carry `version` (1) and `steps`. Older ones get the legacy values (normalized through the real params), re-normalized appended enums (`APPENDED_ENUMS`: `ch_rate` had 3 variants), and converted steps.
+- New state passes through unchanged.
+- **To extend:** add a row to `LEGACY_PARAMS`. If you append enum variants, add an `APPENDED_ENUMS` row and bump `ab::SNAPSHOT_VERSION`. Tested with a 0.1.0 state captured from the 0.1.0 build (A/B included).
+
+**GUI** (minimal; the real UI is Part 5):
+- The step strip shows 8 colours and glyphs (W S T D U R P M), and a block's height shows its level. Click cycles through all 8 modes, painting changes only the mode, and Mutate keeps level, division, ratchet and chance.
+- RATE is a 7-cell row (2B 1B 2 4 8 16 32).
+- A GLIDE knob sits next to SMOOTH. Depth, Swing and Tail are host-only for now.
+- The scope tag now has 3 mode bits, so clip intensity is 5 bits.
+
+**CPU** (release, stereo 48 kHz, 512 blocks, scratch probe without LTO): neutral 1.6 %, default 3.9 %, everything on with all modes, glide and Ring 4.9 %, all Smear 5.0 %.
+
+**Tests changed:**
+- `stutter_loops_the_captured_slice` now expects forward capture.
+- `dead_silence_steps_mute_the_wall` pins glide 0 / Cut, because the new defaults ring.
+- The pattern and step tests use the `Step` type.
+- The `patterns` key tests now check `steps`.
+- `freeze_on_an_empty_tank_arms_then_locks` is unchanged and passes.
+
 ## Commands
 ```sh
 cargo check --workspace
@@ -147,7 +208,7 @@ Note: bundling several packages needs `-p` before each one.
 - The download cache at `~/.xwin-cache` (~1.1 GB) is safe to delete.
 - To reinstall the toolchain: `sudo pacman -S --needed rustup && rustup default stable && rustup target add x86_64-pc-windows-msvc && cargo install --locked xwin && xwin --accept-license splat --output ~/.xwin`
 
-## Next — Phase 5 parts 2–5 (motion sequencer, Texture stage, playing/mixing, interface), then host audition and voicing
+## Next — Phase 5 parts 3–5 (Texture stage, playing/mixing, interface), then host audition and voicing
 - Load the native bundles in REAPER and the Windows VST3 in Ableton (or Wine). Check:
   - editor DPI and scaling
   - the playhead with transport running
