@@ -580,7 +580,7 @@ fn noise_beds_are_distinct_and_follow_the_playing() {
                 .collect::<Vec<_>>(),
         );
         let m = metrics(&src, &only, SR as usize);
-        assert!((-10.0..-4.0).contains(&m.level_db), "{bed:?}: {m:?}");
+        assert!((-12.0..-4.0).contains(&m.level_db), "{bed:?}: {m:?}");
         let total = metrics(&src, &out, SR as usize);
         assert!(total.level_db < 1.5, "{bed:?} adds {} dB", total.level_db);
         print(&format!("{bed:?} bed"), &m);

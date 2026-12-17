@@ -16,7 +16,7 @@ const BAND_Q: f32 = 2.9;
 const SWITCH_MS: f32 = 15.0;
 /// Per-bed gains that bring each generator to about unit RMS (Tuned: the
 /// held-note resonators; the FX spectrum follower uses `VOCODE_GAIN`).
-const GAIN: [f32; 5] = [1.58, 0.93, 0.86, 1.58, 0.31];
+const GAIN: [f32; 5] = [2.85, 1.9, 0.86, 1.58, 0.31];
 const VOCODE_GAIN: f32 = 0.43;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -266,15 +266,15 @@ impl Beds {
         let sr = self.sr;
         // Crackle: many faint ticks, a few pops.
         let u = self.rng.unit();
-        if u < 45.0 / sr {
+        if u < 160.0 / sr {
             let ch = (self.rng.unit() * 2.0) as usize;
             let a = self.rng.unit();
             let sign = if self.rng.unit() < 0.5 { -1.0 } else { 1.0 };
             if let Some(c) = self.click.get_mut(ch.min(1)) {
-                *c += sign * 6.0 * a * a * a;
+                *c += sign * a * a * a;
             }
         } else if u > 1.0 - 1.2 / sr {
-            let a = 8.0 + 8.0 * self.rng.unit();
+            let a = 0.6 + 0.6 * self.rng.unit();
             self.click[0] += a;
             self.click[1] += a * 0.8;
         }
@@ -302,9 +302,9 @@ impl Beds {
         let mut out = [0.0; 2];
         for (ch, o) in out.iter_mut().enumerate() {
             let mut imp = 0.0;
-            if self.rng.unit() < 420.0 / sr {
+            if self.rng.unit() < 900.0 / sr {
                 let a = self.rng.unit();
-                imp = 9.0 * a * a * a * a * if self.rng.unit() < 0.5 { -1.0 } else { 1.0 };
+                imp = 2.0 * a * a * a * a * if self.rng.unit() < 0.5 { -1.0 } else { 1.0 };
             }
             let n = self.noise();
             let Some(pair) = self.drops.get_mut(ch) else {
