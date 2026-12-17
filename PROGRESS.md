@@ -195,6 +195,8 @@ No new host params, no GUI changes. Each fault has a regression test. "Old" numb
 **Known limitations (part 2):**
 - **Old projects:** Stutter steps now capture forward, as the design mandates, so they sound different.
 - **After a transport reset** the ring is empty: a first Reverse or Smear step plays silence until there is audio before it.
+- **`1 Bar` / `2 Bars` rates** mean 4 and 8 quarter notes whatever the host time signature (a 6/8 or 7/4 bar is not followed).
+- **Fixed after review:** a ring step (Stutter, Reverse, Tape Stop, Smear) entered partway through a hit (slot switch, step edit, rate or swing change, loop jump, transport restart) sized its crossfade by the whole hit, and the next hit cut the still-fading head off in one sample (jumps 0.28–0.66 on a 0.5 sine). The crossfade now ends within the samples left in the hit, and a head reused mid-crossfade gets a 4 ms decaying offset. Worst step in `ring_steps_entered_mid_hit_do_not_click`: 0.011 (normal steps about 0.01).
 - **Stereo Offset dry-R alignment** reads the offset delay once per chunk, so it steps during the 10 ms offset fade.
 - **GUI reach:**
   - No controls for Depth, Swing or Tail (host only).

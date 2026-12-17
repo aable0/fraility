@@ -47,6 +47,8 @@ use crate::params::{ChopParams, ChopTail, Step, StepMode, Transport, STEPS};
 use crate::util::{flush_denormal, param01, Ramp, Smoother};
 use std::f32::consts::PI;
 
+/// Time constant of the offset that hides a head reused mid-crossfade.
+const DECLICK_MS: f32 = 4.0;
 const FALLBACK_BPM: f64 = 120.0;
 const MIN_BPM: f64 = 20.0;
 const MAX_BPM: f64 = 999.0;
@@ -93,6 +95,16 @@ fn hash(x: u64) -> u64 {
 #[inline]
 pub fn chance_plays(abs_step: i64, chance: u8) -> bool {
     chance >= 100 || (hash(abs_step as u64 ^ CHANCE_SALT) % 100) < u64::from(chance)
+}
+
+/// Declick offset: zero once inaudible, so the normal path stays exact.
+#[inline]
+fn settle(x: f32) -> f32 {
+    if x.abs() < 1e-6 {
+        0.0
+    } else {
+        x
+    }
 }
 
 /// Where a sample sits in the pattern.
@@ -225,6 +237,13 @@ pub struct ChopSequencer {
     heads: [Head; 2],
     cur_head: usize,
     head_fade: Ramp,
+    /// Head mix of the previous sample, and the decaying offset that hides
+    /// the jump when a head is entered while the last crossfade still runs
+    /// (the head fading out is the one reused).
+    head_prev: (f32, f32),
+    declick: (f32, f32),
+    declick_pending: bool,
+    declick_coef: f32,
     cur: Option<(i64, u8, StepMode)>,
     cur_report: (u8, StepMode),
     gains: [Follower; 3],
@@ -265,6 +284,10 @@ impl ChopSequencer {
             heads: Default::default(),
             cur_head: 0,
             head_fade: Ramp::new(1.0),
+            head_prev: (0.0, 0.0),
+            declick: (0.0, 0.0),
+            declick_pending: false,
+            declick_coef: 0.0,
             cur: None,
             cur_report: (0, StepMode::FullWall),
             gains: [Follower::new(1.0), Follower::new(0.0), Follower::new(0.0)],
@@ -300,6 +323,7 @@ impl ChopSequencer {
         self.grab_len = ms(SMEAR_GRAB_MS).min(self.head_cap);
         self.grain_len = ms(GRAIN_MS).clamp(4, self.grab_len);
         self.reverse_fade = ms(REVERSE_FADE_MS);
+        self.declick_coef = (-1.0 / (DECLICK_MS * 0.001 * sample_rate).max(1.0)).exp();
         self.depth.set_time(DEPTH_SMOOTH_MS, sample_rate);
         self.reset();
         let p = self.params;
@@ -318,6 +342,9 @@ impl ChopSequencer {
         }
         self.cur_head = 0;
         self.head_fade.snap(1.0);
+        self.head_prev = (0.0, 0.0);
+        self.declick = (0.0, 0.0);
+        self.declick_pending = false;
         self.cur = None;
         self.cur_report = (0, StepMode::FullWall);
         self.needs_snap = true;
@@ -554,6 +581,12 @@ impl ChopSequencer {
             .heads
             .get(self.cur_head)
             .is_some_and(|h| h.kind != HeadKind::Idle);
+        // The head about to be reused is still audible: hide the cut.
+        self.declick_pending = self.head_fade.value() < 1.0
+            && self
+                .heads
+                .get(self.cur_head ^ 1)
+                .is_some_and(|h| h.kind != HeadKind::Idle);
         self.cur_head ^= 1;
         let sub_len = pl.sub_len;
         let cap = self.ring.first().map_or(0, Vec::len);
@@ -628,16 +661,17 @@ impl ChopSequencer {
             _ => head.kind = HeadKind::Idle,
         }
         // Crossfade from the previous head over the glide (at least the
-        // Click / Smooth edge), finished within the hit.
+        // Click / Smooth edge), finished within what is left of the hit: a
+        // step entered partway (slot switch, edit, rate change, locate) must
+        // not leave the old head fading when the next hit reuses it.
+        let left = (sub_len - pl.t as f64).max(0.0) as u32;
         let len = if had_old {
             let glide = if self.motion.a < 1.0 {
                 (GLIDE_TAUS / -f64::from(1.0 - self.motion.a).ln()) as u32
             } else {
                 0
             };
-            glide
-                .max(self.edge_len)
-                .min((sub_len as u32).saturating_sub(1))
+            glide.max(self.edge_len).min(left.saturating_sub(1))
         } else {
             0
         };
@@ -815,6 +849,9 @@ impl ChopSequencer {
                 for h in &mut self.heads {
                     h.kind = HeadKind::Idle;
                 }
+                self.head_prev = (0.0, 0.0);
+                self.declick = (0.0, 0.0);
+                self.declick_pending = false;
             } else {
                 let fade = self.head_fade.tick();
                 let cur = self.cur_head;
@@ -829,6 +866,17 @@ impl ChopSequencer {
                 };
                 sl = b.0 + fade * (a.0 - b.0);
                 sr = b.1 + fade * (a.1 - b.1);
+                if self.declick_pending {
+                    self.declick_pending = false;
+                    self.declick = (self.head_prev.0 - sl, self.head_prev.1 - sr);
+                }
+                if self.declick != (0.0, 0.0) {
+                    sl += self.declick.0;
+                    sr += self.declick.1;
+                    let k = self.declick_coef;
+                    self.declick = (settle(self.declick.0 * k), settle(self.declick.1 * k));
+                }
+                self.head_prev = (sl, sr);
             }
             self.write_count += 1;
 
@@ -1322,5 +1370,65 @@ mod tests {
             let out = run(&mut c, &wall, &noise.block(n, 1.0), 120.0);
             assert_eq!(out, wall, "{mode:?}");
         }
+    }
+
+    /// A ring step entered partway through a hit (slot switch, edit, rate
+    /// change) must finish its head crossfade within the samples left in the
+    /// hit, so the next hit never cuts off a head that is still fading out.
+    #[test]
+    fn ring_steps_entered_mid_hit_do_not_click() {
+        use std::f32::consts::TAU;
+        let n = 6_000 * 6;
+        let wall: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (TAU * 60.0 * i as f32 / SR).sin())
+            .collect();
+        let modes = [
+            StepMode::Reverse,
+            StepMode::Stutter,
+            StepMode::TapeStop,
+            StepMode::Smear,
+        ];
+        let mut worst = 0.0_f32;
+        for (ai, &a) in modes.iter().enumerate() {
+            let b = alternating(modes[(ai + 1) % 4], modes[(ai + 2) % 4]).map(Step::of);
+            for glide in [0.0, 0.35, 1.0] {
+                for k in [300, 1_500, 3_000, 4_500, 5_900] {
+                    let mut c = motion([Step::of(a); STEPS], |p| {
+                        p.glide = glide;
+                        p.patterns[1] = b;
+                    });
+                    let switch = 2 * 6_000 + k;
+                    let (mut l, mut r) = (wall.clone(), wall.clone());
+                    let z = vec![0.0; n];
+                    let mut pos = 0;
+                    while pos < n {
+                        let end = if pos < switch {
+                            switch.min(pos + 512)
+                        } else {
+                            n.min(pos + 512)
+                        };
+                        if pos == switch {
+                            let mut p = c.params;
+                            p.slot = PatternSlot::B;
+                            c.set_params(&p);
+                        }
+                        let beats = pos as f64 * 120.0 / 60.0 / f64::from(SR);
+                        c.sync(&Transport::playing_at(120.0, beats));
+                        c.process_block(
+                            &mut l[pos..end],
+                            &mut r[pos..end],
+                            &z[pos..end],
+                            &z[pos..end],
+                        );
+                        pos = end;
+                    }
+                    // Skip the start-up (empty ring for Reverse / Smear).
+                    let d = max_diff(&l[6_000..]);
+                    worst = worst.max(d);
+                    assert!(d < 0.05, "{a:?} glide {glide} offset {k}: jump {d}");
+                }
+            }
+        }
+        eprintln!("worst step {worst}");
     }
 }
