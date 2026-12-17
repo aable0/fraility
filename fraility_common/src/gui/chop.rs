@@ -40,6 +40,17 @@ pub fn step_color(mode: StepMode) -> Color32 {
     }
 }
 
+/// Level bar fill of a step mode; Dead Silence has no bar. Full Wall is a
+/// muted grey-sage, lighter than the sage panel so a full bar never reads
+/// as an empty cell, and without the chroma of the event colours.
+pub fn level_fill(mode: StepMode) -> Option<Color32> {
+    match mode {
+        StepMode::DeadSilence => None,
+        StepMode::FullWall => Some(theme::SAGE_PALE),
+        m => Some(step_color(m)),
+    }
+}
+
 /// One-letter glyph of a step mode.
 pub fn step_glyph(mode: StepMode) -> &'static str {
     match mode {
@@ -555,6 +566,10 @@ fn dither(painter: &Painter, rect: Rect, seed: u32, color: Color32) {
     painter.extend(shapes);
 }
 
+/// The dark well behind every level bar, and its 25 % guide lines.
+const LEVEL_TRACK: Color32 = Color32::from_rgb(0x26, 0x28, 0x2B);
+const LEVEL_GUIDE: Color32 = Color32::from_rgb(0x3A, 0x3D, 0x40);
+
 fn paint_steps(
     ui: &Ui,
     l: &SeqLayout,
@@ -569,15 +584,9 @@ fn paint_steps(
     let hover = to_layer(ui, ui.input(|i| i.pointer.hover_pos()));
     let hovered_mode = step_under(l.modes, hover);
     let hovered_level = step_under(l.levels, hover);
-    // Level area background and 25 % guides.
+    // Level area background; each step's own track and the 25 % guides
+    // are painted per step so a bar always reads against its full height.
     painter.rect_filled(l.levels, 0.0, WELL);
-    for q in [0.25, 0.5, 0.75] {
-        let y = l.levels.bottom() - l.levels.height() * q;
-        painter.line_segment(
-            [pos2(l.levels.left(), y), pos2(l.levels.right(), y)],
-            Stroke::new(1.0_f32, Color32::from_gray(0x33)),
-        );
-    }
     for (i, step) in pattern.iter().enumerate() {
         let x = l.modes.left() + w * i as f32;
         let cell = |row: Rect| {
@@ -629,10 +638,18 @@ fn paint_steps(
             );
         }
 
-        // Level bar.
-        if step.mode != StepMode::DeadSilence {
-            let bar = level_bar(level_cell, step.level);
-            let fill = if event { step_color(step.mode) } else { SAGE };
+        // Level track (the well behind the bar), its guides, then the bar.
+        painter.rect_filled(level_cell, 0.0, LEVEL_TRACK);
+        for q in [0.25, 0.5, 0.75] {
+            let y = level_cell.bottom() - level_cell.height() * q;
+            painter.line_segment(
+                [pos2(level_cell.left(), y), pos2(level_cell.right(), y)],
+                Stroke::new(1.0_f32, LEVEL_GUIDE),
+            );
+        }
+        if let Some(fill) = level_fill(step.mode) {
+            // Inset so the well frames the bar even at 100 %.
+            let bar = level_bar(level_cell.shrink2(vec2(2.0, 0.0)), step.level);
             painter.rect_filled(bar, 0.0, fill);
             if !event {
                 dither(painter, bar, i as u32 * 17 + 3, SAGE_DEEP);
@@ -781,7 +798,10 @@ mod tests {
     #[test]
     fn a_full_level_bar_fills_its_cell_below_a_clear_gap() {
         let l = SeqLayout::new(Rect::from_min_size(pos2(10.0, 20.0), vec2(900.0, 160.0)));
-        assert!(l.levels.top() - l.modes.bottom() >= 6.0, "mode row clear of the bars");
+        assert!(
+            l.levels.top() - l.modes.bottom() >= 6.0,
+            "mode row clear of the bars"
+        );
         assert!(l.levels.height() >= 32.0);
         let cell = l.levels;
         for level in [0, 1, 37, 50, 99, 100] {
@@ -811,6 +831,36 @@ mod tests {
         for (label, d) in SLICES {
             assert_eq!(label, STUTTER_DIVISORS[usize::from(d)].to_string());
         }
+    }
+
+    /// Fault: a Full Wall bar was filled with the panel's sage, so a step at
+    /// 100 % looked like an empty cell. Every bar must stand clear of the
+    /// well behind it (and Full Wall also of the sage panel), while Full Wall
+    /// stays the least chromatic.
+    #[test]
+    fn level_bars_stand_clear_of_their_well() {
+        let chroma = |c: Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
+        let wall = level_fill(StepMode::FullWall).unwrap();
+        for m in StepMode::ALL {
+            let Some(fill) = level_fill(m) else {
+                assert_eq!(m, StepMode::DeadSilence);
+                continue;
+            };
+            let c = theme::contrast(fill, LEVEL_TRACK);
+            assert!(c >= 4.0, "{m:?} bar on its well: {c:.2}");
+            assert!(theme::contrast(fill, WELL) >= 4.5, "{m:?}");
+            if m != StepMode::FullWall {
+                assert!(chroma(fill) > chroma(wall), "{m:?} louder than Full Wall");
+            }
+        }
+        assert!(
+            theme::luminance(wall) > theme::luminance(SAGE) * 1.2,
+            "wall bar vs panel"
+        );
+        assert!(
+            theme::contrast(LEVEL_GUIDE, LEVEL_TRACK) < 1.5,
+            "guides stay faint"
+        );
     }
 
     #[test]

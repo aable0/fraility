@@ -30,6 +30,9 @@ pub const RAILING_DIM: Color32 = Color32::from_rgb(0x9A, 0x9E, 0x9C);
 pub const MAGENTA_LIT: Color32 = Color32::from_rgb(0xE2, 0x7A, 0xA6);
 /// Sage pressed into shadow: Full Wall steps and quiet fields.
 pub const SAGE_DEEP: Color32 = Color32::from_rgb(0x4A, 0x52, 0x44);
+/// Sun-bleached grey-sage: the Full Wall level bar, lighter than the sage
+/// panel and clear of the well, but without the event accents' chroma.
+pub const SAGE_PALE: Color32 = Color32::from_rgb(0x86, 0x8D, 0x7E);
 /// A faint lighter wash of the canvas (sun-bleached top of a panel).
 pub const BLEACH: Color32 = Color32::from_rgba_premultiplied(0x1C, 0x1C, 0x1A, 0x1C);
 
