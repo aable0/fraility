@@ -11,11 +11,14 @@
 //! The DSP itself lives in the dependency-free `fraility_dsp` crate.
 
 pub mod ab;
+pub mod audible;
 pub mod formatters;
 pub mod gui;
+pub mod history;
 pub mod migrate;
 pub mod mutate;
 pub mod patterns;
+pub mod presets;
 pub mod wall;
 
 pub use fraility_dsp::feed::{FeedWriter, UiFeed};

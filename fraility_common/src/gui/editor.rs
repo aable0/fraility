@@ -465,7 +465,7 @@ fn top_bar(
                 let r = flat_button(ui, vec2(64.0, SWITCH_H), "MUTATE", MAGENTA, false)
                     .on_hover_text("Nudge Dirt modes and drives, the mid boost and 2–4 steps");
                 if r.clicked() {
-                    apply_mutation(wall, &store(), seed_from_clock());
+                    apply_mutation(wall, &store(), &Default::default(), seed_from_clock());
                 }
             });
         });

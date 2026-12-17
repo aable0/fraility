@@ -26,3 +26,8 @@ strip = "symbols"
 inherits = "release"
 debug = true
 strip = "none"
+
+# The DSP runs optimized in dev and test builds too (debug assertions stay
+# on): the preset renders and DSP tests would otherwise take minutes.
+[profile.dev.package.fraility_dsp]
+opt-level = 3

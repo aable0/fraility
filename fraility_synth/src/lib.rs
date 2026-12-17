@@ -249,6 +249,35 @@ impl FrailitySynthParams {
             sub_level: self.sub_level.value(),
         }
     }
+    /// The normalized value of every synth param (not the wall) for a
+    /// preset's synth source and Drop Source.
+    pub fn synth_targets(&self, s: &SynthParams, drop: DropSource) -> Vec<(&'static str, f32)> {
+        vec![
+            ("osc1_wave", self.osc1_wave.preview_normalized(s.osc1.waveform.into())),
+            ("osc1_oct", self.osc1_octave.preview_normalized(s.osc1.octave)),
+            ("osc2_wave", self.osc2_wave.preview_normalized(s.osc2.waveform.into())),
+            ("osc2_oct", self.osc2_octave.preview_normalized(s.osc2.octave)),
+            ("osc_mix", self.osc_mix.preview_normalized(s.osc_mix)),
+            ("osc_lvl", self.osc_level.preview_normalized(s.osc_level)),
+            (
+                "uni_voices",
+                self.unison_voices.preview_normalized(s.unison_voices as i32),
+            ),
+            (
+                "uni_detune",
+                self.unison_detune.preview_normalized(s.unison_detune_cents),
+            ),
+            ("xmod", self.cross_mod.preview_normalized(s.cross_mod)),
+            ("noise_lvl", self.noise_level.preview_normalized(s.noise_level)),
+            ("noise_mode", self.noise_mode.preview_normalized(s.noise_mode.into())),
+            ("env_a", self.attack.preview_normalized(s.attack_ms)),
+            ("env_d", self.decay.preview_normalized(s.decay_ms)),
+            ("env_s", self.sustain.preview_normalized(s.sustain)),
+            ("env_r", self.release.preview_normalized(s.release_ms)),
+            ("drop_src", self.drop_source.preview_normalized(drop.into())),
+            ("sub_lvl", self.sub_level.preview_normalized(s.sub_level)),
+        ]
+    }
 }
 
 impl Default for FrailitySynth {
@@ -510,6 +539,22 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), ids.len(), "duplicate param ids");
+    }
+
+    /// Every synth param has a preset target, and the default synth maps to
+    /// each param's default; with the wall's targets that covers every param.
+    #[test]
+    fn synth_and_wall_targets_cover_every_param() {
+        let p = FrailitySynthParams::default();
+        let mut targets = p.synth_targets(&SynthParams::default(), DropSource::DrySynth);
+        targets.extend(p.wall.targets(&p.wall.engine_params()));
+        let map: std::collections::BTreeMap<String, ParamPtr> =
+            p.param_map().into_iter().map(|(id, ptr, _)| (id, ptr)).collect();
+        assert_eq!(targets.len(), map.len());
+        for (id, v) in targets {
+            let default = unsafe { map[id].default_normalized_value() };
+            assert!((v - default).abs() < 1e-5, "{id}: {v} vs {default}");
+        }
     }
 
     #[test]
