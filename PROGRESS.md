@@ -36,13 +36,13 @@ Two plugins, **Fraility Synth** (instrument) and **Fraility FX** (effect), share
 - **Size:** base synth 1428×646, FX 1272×646 points. The scale is 75/100/125/150/200 %, persisted as `ui-scale`, and applies when the editor is reopened (the top bar says so).
   - `ScaledEditor` reports the scaled size to the host and gives egui the matching scale factor.
   - Every open resets `editor-state` to the base size, so an old 1158×452 state cannot reopen clipped.
-  - If the egui window gets another size, `scale::fit` shrinks or centres the content.
+  - If the egui window gets another size, `scale::fit` shrinks or centres the content; pointer input follows the transform (tested at 900×500).
 - **Knobs:** drag (Shift fine), wheel (Shift fine), double-click or Ctrl-click reset, right-click to type a value (Enter / Esc).
 - **Dimming:** controls that do nothing in the current state are dimmed but still work (`audible`).
 - **Legibility:**
   - Every text colour pair is tested at 4.5:1 or better; captions are 10 px or more.
   - The grain is visible at default drive (alpha 0.22 + 0.3 × drive).
-- **Screenshots:** `target/scratch/fraility_synth.png` and `target/scratch/fraility_fx.png` (75 %, standalone).
+- **Screenshots:** `target/scratch/fraility_synth.png` and `target/scratch/fraility_fx.png` (100 %, standalone).
 
 ### Factory presets (render: `target/demos/presets/`)
 - **Drones:** Porch Light, Low Tide, Glitter Under Glass, Tape Memory, Fog Choir, Shimmer Rise.
@@ -105,5 +105,6 @@ CARGO_TARGET_DIR=target/windows cargo xtask bundle -p fraility_synth -p fraility
   - A/B, Mutate and presets with host undo
   - automation of `ch_slot`
   - the FX sidechain
+  - keyboard focus for typed knob entry (some hosts take the keys)
 - Voice the presets and defaults on real material: drive ranges, reverb headroom at max size, scope fracture thresholds, and synth gain staging.
 - Optional: a host-dirty nudge for pattern edits.

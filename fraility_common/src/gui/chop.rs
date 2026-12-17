@@ -15,7 +15,9 @@ use super::texture::hash;
 use super::theme::{
     self, lit_fill, mono, ACID, AMBER, CYAN, MAGENTA, RAILING, RAILING_DIM, SAGE, SAGE_DEEP, WELL,
 };
-use super::widgets::{cell_at, drag_number, mark, paint_cells, paint_plate, CAPTION_H, SWITCH_H};
+use super::widgets::{
+    cell_at, drag_number, mark, paint_cells, paint_plate, to_layer, CAPTION_H, SWITCH_H,
+};
 use crate::patterns::PatternBank;
 use fraility_dsp::{PatternSlot, Step, StepMode, MAX_RATCHET, STEPS};
 use nih_plug_egui::egui::{
@@ -309,6 +311,7 @@ fn mode_row(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot, b
             i.pointer.interact_pos(),
         )
     });
+    let pos = to_layer(ui, pos);
     if p_pressed || s_pressed {
         if let Some(step) = step_under(rect, pos) {
             let latch = PaintLatch::begin(step, bank.step(slot, step).mode, brush, p_pressed);
@@ -353,6 +356,7 @@ fn level_bars(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot)
             i.pointer.interact_pos(),
         )
     });
+    let pos = to_layer(ui, pos);
     let set = |s: usize, y: f32| {
         let mut st = bank.step(slot, s);
         st.level = level_at(y, rect.top(), rect.bottom());
@@ -551,7 +555,7 @@ fn paint_steps(
     let painter = ui.painter();
     let w = l.step_w();
     let pattern = bank.pattern(slot);
-    let hover = ui.input(|i| i.pointer.hover_pos());
+    let hover = to_layer(ui, ui.input(|i| i.pointer.hover_pos()));
     let hovered_mode = step_under(l.modes, hover);
     let hovered_level = step_under(l.levels, hover);
     // Level area background and 25 % guides.

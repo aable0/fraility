@@ -540,3 +540,72 @@ fn window_size_buttons_wait_for_a_reopen() {
     assert_eq!(rig.scale.percent(), 150);
     assert!(rig.scale.pending(), "applies on reopen");
 }
+
+#[test]
+fn a_forced_smaller_window_still_takes_input_where_it_is_drawn() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let design = rig.design();
+    let state = &mut rig.state;
+    let mut h = Harness::new((900, 500), |ctx| gui::build(ctx, state));
+    record_reach(&h.ctx);
+    let t = fit(h.screen(), vec2(design.0 as f32, design.1 as f32));
+    assert!(t.scaling < 0.75, "shrunk: {}", t.scaling);
+    let seq = EditorLayout::new(rig.source_w).seq();
+    let at = |p: Pos2| t * p;
+
+    // Paint steps 2..=4 and draw a level, through the transform.
+    let mut ui = rig.ui();
+    h.frame(&mut ui);
+    let path: Vec<Pos2> = [2, 3, 4]
+        .iter()
+        .map(|i| at(seq.cell_center(seq.modes, *i)))
+        .collect();
+    h.drag(PointerButton::Primary, &path, &mut ui);
+    let x = seq.cell_center(seq.levels, 9).x;
+    let y = seq.levels.top() + seq.levels.height() * 0.5;
+    h.drag(
+        PointerButton::Primary,
+        &[at(pos2(x, seq.levels.top() + 1.0)), at(pos2(x, y))],
+        &mut ui,
+    );
+    drop(ui);
+    let p = rig.pattern();
+    let modes: Vec<StepMode> = p[1..6].iter().map(|s| s.mode).collect();
+    assert_eq!(
+        modes,
+        [
+            StepMode::FullWall,
+            StepMode::Stutter,
+            StepMode::Stutter,
+            StepMode::Stutter,
+            StepMode::FullWall
+        ]
+    );
+    assert!((45..=55).contains(&p[9].level), "level {}", p[9].level);
+
+    // A knob drag, Mutate and a preset from the menu.
+    let reach = reached(&h.ctx);
+    let drive = at(reach.param("Dirt 1 Drive").expect("drive").center());
+    let mutate = at(reach.button("MUTATE").expect("mutate").center());
+    let menu = at(reach.button("FACTORY PRESETS ▾").expect("menu").center());
+    let mut ui = rig.ui();
+    h.drag(
+        PointerButton::Primary,
+        &vertical_path(drive, -6.0, 5),
+        &mut ui,
+    );
+    drop(ui);
+    assert!(!sets_of(&rig.recorder.take(), "Dirt 1 Drive").is_empty());
+    let mut ui = rig.ui();
+    h.click(mutate, &mut ui);
+    h.click(menu, &mut ui);
+    drop(ui);
+    assert_eq!(rig.state.history.len(), 1);
+    let reach = rig.reach(&mut h);
+    let item = at(reach.button("Porch Light").expect("item").center());
+    let mut ui = rig.ui();
+    h.click(item, &mut ui);
+    drop(ui);
+    assert_eq!(rig.state.preset, Some("Porch Light"));
+    assert_eq!(rig.state.menu, None);
+}

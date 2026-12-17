@@ -24,7 +24,7 @@ use super::theme::{
 };
 use super::widgets::{
     choice_cells, drag_number, flat_button, gr_meter, group, knob, knobs_w, labeled, mark, plate,
-    row, segmented, segmented_mapped, toggle, Ctl, CAPTION_H, KNOB_CELL, SWITCH_H,
+    row, segmented, segmented_mapped, to_layer, toggle, Ctl, CAPTION_H, KNOB_CELL, SWITCH_H,
 };
 use crate::ab::{AbSlot, ParamStore};
 use crate::audible::audible;
@@ -883,6 +883,7 @@ fn menus(
     }
     // A press outside the menu and its button closes it.
     let (pressed, pos) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
+    let pos = to_layer(ui, pos);
     let anchor_hit = pos.is_some_and(|p| anchor.contains(p));
     if pressed && !anchor_hit && pos.is_some_and(|p| !rect.contains(p)) {
         state.menu = None;
@@ -1333,9 +1334,15 @@ fn eq_curve(ui: &mut Ui, size: Vec2, ep: &EngineParams) {
         .collect();
     painter.add(Shape::line(pts, Stroke::new(1.5_f32, AMBER)));
     for (f, t) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
+        // Right of the line, except 10k (left of it, inside the plot).
+        let (dx, align) = if f > 5_000.0 {
+            (-2.0, Align2::RIGHT_BOTTOM)
+        } else {
+            (2.0, Align2::LEFT_BOTTOM)
+        };
         painter.text(
-            pos2(x_of(f) + 2.0, rect.bottom() - 1.0),
-            Align2::LEFT_BOTTOM,
+            pos2(x_of(f) + dx, rect.bottom() - 1.0),
+            align,
             t,
             mono(theme::TEXT_CAPTION),
             RAILING_DIM,

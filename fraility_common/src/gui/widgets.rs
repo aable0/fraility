@@ -164,6 +164,13 @@ fn register<P: Param>(ui: &Ui, param: &P, help: &str, rect: Rect) {
     });
 }
 
+/// A raw pointer position (`i.pointer.*_pos()`, global) mapped into the
+/// coordinates of `ui`'s layer, which the editor transforms to fit the window.
+pub fn to_layer(ui: &Ui, pos: Option<Pos2>) -> Option<Pos2> {
+    let t = ui.ctx().layer_transform_from_global(ui.layer_id());
+    pos.map(|p| t.map_or(p, |t| t * p))
+}
+
 /// Records a plain button for tests (no-op unless recording).
 pub fn mark(ui: &Ui, label: &str, rect: Rect) {
     ui.ctx().data_mut(|d| {
@@ -881,6 +888,18 @@ pub fn group<R>(ui: &mut Ui, label: &str, n: usize, add: impl FnOnce(&mut Ui) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dimmed_controls_stay_legible() {
+        // The dim branches of paint_button, paint_cells and the knob: text
+        // in RAILING_DIM on WELL when unlit, WELL on a RAILING_DIM fill when
+        // lit. Dimmed controls still work, so they need 4.5:1 as well.
+        let ctl = Ctl::new("X", theme::AMBER, "help").dim(true);
+        for (text, fill) in [(ctl.text(), WELL), (WELL, RAILING_DIM)] {
+            assert!(theme::contrast(text, fill) >= 4.5, "{text:?} on {fill:?}");
+            assert!(theme::TEXT_PAIRS.contains(&(text, fill)));
+        }
+    }
 
     #[test]
     fn drag_covers_the_range_in_200px_and_fine_is_10x_slower() {
