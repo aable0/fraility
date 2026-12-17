@@ -58,7 +58,7 @@ impl AbSlot {
 }
 
 /// Version written into new snapshots. 0 (missing) is a 0.1.0 snapshot.
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Snapshot {

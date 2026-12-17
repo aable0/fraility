@@ -14,7 +14,7 @@ use fraility_dsp::synth::{
     DropSource, NoiseMode, OscParams, SynthParams, SynthSource, Waveform, ATTACK_RANGE_MS,
     DECAY_RANGE_MS, DETUNE_RANGE_CENTS, MAX_UNISON, OCTAVE_RANGE, RELEASE_RANGE_MS,
 };
-use fraility_dsp::WallEngine;
+use fraility_dsp::{BlockInputs, HeldNotes, WallEngine};
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
 use std::sync::Arc;
@@ -334,7 +334,8 @@ impl Plugin for FrailitySynth {
         let transport = host_transport(context.transport());
         let engine_params = self.params.wall.engine_params();
         let drop_source: DropSource = self.params.drop_source.value().into();
-        self.source.set_params(&self.params.synth_params());
+        let synth_params = self.params.synth_params();
+        self.source.set_params(&synth_params);
         let editor_open = self.params.editor_state.is_open();
 
         let num_samples = buffer.samples();
@@ -369,10 +370,18 @@ impl Plugin for FrailitySynth {
                 break;
             };
             self.source.mix_into(l, r);
-            let report = self.engine.process_block(
+            let inputs = BlockInputs {
+                drop_tap: Some(self.source.drop_tap(drop_source, end - start)),
+                // The Tuned noise bed rings at the sounding notes.
+                notes: HeldNotes::from_notes(
+                    self.source.sounding_notes(),
+                    synth_params.osc1.octave,
+                ),
+            };
+            let report = self.engine.process_block_with(
                 l,
                 r,
-                Some(self.source.drop_tap(drop_source, end - start)),
+                &inputs,
                 &engine_params,
                 &transport.advanced_by(start, self.sample_rate),
             );
@@ -554,6 +563,8 @@ mod tests {
         assert_eq!(p("ch_depth"), "F32(1.0)");
         assert_eq!(p("ch_tail"), r#"String("cut")"#);
         assert!(state.fields.contains_key("steps") && !state.fields.contains_key("patterns"));
-        assert!(state.fields["ab"].contains("\"version\":1"));
+        assert_eq!(p("tx_grain"), "F32(0.0)");
+        assert_eq!(p("tx_bed"), r#"String("vinyl")"#);
+        assert!(state.fields["ab"].contains("\"version\":2"));
     }
 }

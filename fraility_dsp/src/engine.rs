@@ -1,5 +1,6 @@
 //! The Wall Engine: the fixed shared chain
-//! `Dirt 1 -> Lush Reverb -> Sculpt EQ -> Dirt 2 -> Chop Sequencer -> Mix Pocket`.
+//! `Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop Sequencer
+//! -> Mix Pocket`.
 //!
 //! Input is sanitized (NaN/inf become silence, then a hard clamp to ±64) before
 //! anything else touches it. The Drop tap enters at the Chop Sequencer:
@@ -8,10 +9,11 @@
 
 use crate::chop::ChopSequencer;
 use crate::dirt::Dirt;
-use crate::params::{EngineParams, StepMode, Transport};
+use crate::params::{EngineParams, HeldNotes, StepMode, Transport};
 use crate::pocket::MixPocket;
 use crate::reverb::LushReverb;
 use crate::sculpt::SculptEq;
+use crate::texture::TextureStage;
 use crate::util::DelayLine;
 use crate::util::{db_to_gain, param01, param_range, sanitize, Smoother};
 
@@ -42,12 +44,25 @@ pub struct EngineReport {
     pub frozen: bool,
 }
 
+/// Per-block inputs besides the main stereo signal (a sidechain and a sub
+/// bus will join them).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlockInputs<'a> {
+    /// Drop tap (synth: Dry Synth / Raw Noise); `None` uses a copy of the
+    /// engine input (FX: Dry Input). Shorter than the block reads as silence.
+    pub drop_tap: Option<(&'a [f32], &'a [f32])>,
+    /// Notes the synth is sounding (Tuned noise bed). The FX passes none, and
+    /// Tuned follows the input's spectrum instead.
+    pub notes: HeldNotes,
+}
+
 #[derive(Debug, Clone)]
 pub struct WallEngine {
     sample_rate: f32,
     max_block: usize,
     dirt1: Dirt,
     reverb: LushReverb,
+    texture: TextureStage,
     sculpt: SculptEq,
     dirt2: Dirt,
     chop: ChopSequencer,
@@ -84,6 +99,7 @@ impl WallEngine {
             max_block: Self::DEFAULT_MAX_BLOCK,
             dirt1: Dirt::new(),
             reverb: LushReverb::new(),
+            texture: TextureStage::new(),
             sculpt: SculptEq::new(),
             dirt2: Dirt::new(),
             chop: ChopSequencer::new(),
@@ -114,6 +130,7 @@ impl WallEngine {
         let sr = self.sample_rate;
         self.dirt1.initialize(sr);
         self.reverb.initialize(sr);
+        self.texture.initialize(sr);
         self.sculpt.initialize(sr);
         self.dirt2.initialize(sr);
         self.chop.initialize(sr);
@@ -144,6 +161,7 @@ impl WallEngine {
     pub fn reset(&mut self) {
         self.dirt1.reset();
         self.reverb.reset();
+        self.texture.reset();
         self.sculpt.reset();
         self.dirt2.reset();
         self.chop.reset();
@@ -184,8 +202,27 @@ impl WallEngine {
         params: &EngineParams,
         transport: &Transport,
     ) -> EngineReport {
+        let inputs = BlockInputs {
+            drop_tap,
+            notes: HeldNotes::NONE,
+        };
+        self.process_block_with(left, right, &inputs, params, transport)
+    }
+
+    /// [`Self::process_block`] with every per-block input.
+    pub fn process_block_with(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        inputs: &BlockInputs,
+        params: &EngineParams,
+        transport: &Transport,
+    ) -> EngineReport {
+        let drop_tap = inputs.drop_tap;
         self.dirt1.set_params(&params.dirt1);
         self.reverb.set_params(&params.reverb);
+        self.texture.set_params(&params.texture);
+        self.texture.set_notes(&inputs.notes);
         self.sculpt.set_params(&params.sculpt);
         self.dirt2.set_params(&params.dirt2);
         self.chop.set_reverb_frozen(self.reverb.freeze_state().1);
@@ -293,6 +330,7 @@ impl WallEngine {
             }
         }
         self.reverb.process_block(left, right);
+        self.texture.process_block(left, right);
         self.sculpt.process_block(left, right);
         self.dirt2.process_block(left, right);
 
@@ -415,6 +453,19 @@ mod tests {
                 tone: 1.0,
                 sway: 1.0,
                 freeze: false,
+            },
+            texture: TextureParams {
+                grain: 1.0,
+                grain_density: 1.0,
+                grain_pitch: 1.0,
+                wow: 1.0,
+                age: 1.0,
+                blur: 1.0,
+                noise: 1.0,
+                noise_bed: NoiseBed::Tuned,
+                drift: 1.0,
+                drift_speed: 1.0,
+                ..TextureParams::OFF
             },
             sculpt: SculptParams {
                 low_cut_hz: 500.0,
@@ -825,6 +876,44 @@ mod tests {
                 assert!((w[1] - w[0]).abs() < 4.0, "{tail:?}: {w:?}");
             }
         }
+    }
+
+    /// The Texture stage adds no latency, and with every amount at 0 the
+    /// engine renders exactly as without it (any secondary values, notes).
+    #[test]
+    fn texture_off_changes_nothing_and_adds_no_latency() {
+        let e = engine(512);
+        assert_eq!(e.latency_samples(), 110);
+        let n = SR as usize;
+        let mut noise = Noise::new(21);
+        let (src_l, src_r) = (noise.block(n, 0.5), noise.block(n, 0.5));
+        let render = |p: &EngineParams, notes: HeldNotes| {
+            let mut e = engine(512);
+            let (mut l, mut r) = (src_l.clone(), src_r.clone());
+            for (i, (cl, cr)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
+                let beats = (i * 512) as f64 * 2.0 / SR as f64;
+                let inputs = BlockInputs {
+                    drop_tap: None,
+                    notes,
+                };
+                e.process_block_with(cl, cr, &inputs, p, &Transport::playing_at(120.0, beats));
+            }
+            (l, r)
+        };
+        let base = render(&EngineParams::default(), HeldNotes::NONE);
+        let mut p = EngineParams {
+            texture: TextureParams {
+                grain_size: 1.0,
+                grain_pitch: 1.0,
+                noise_bed: NoiseBed::Tuned,
+                drift_speed: 1.0,
+                ..TextureParams::OFF
+            },
+            ..EngineParams::default()
+        };
+        assert!(render(&p, HeldNotes::from_notes([60, 67], 0)) == base);
+        p.texture.grain = 0.5;
+        assert!(render(&p, HeldNotes::NONE) != base);
     }
 
     /// Glide, swing, chance, ratchets, every mode and the Ring tail render

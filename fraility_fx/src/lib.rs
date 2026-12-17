@@ -278,6 +278,8 @@ mod tests {
         assert_eq!(p("ch_depth"), "F32(1.0)");
         assert_eq!(p("ch_tail"), r#"String("cut")"#);
         assert!(state.fields.contains_key("steps") && !state.fields.contains_key("patterns"));
-        assert!(state.fields["ab"].contains("\"version\":1"));
+        assert_eq!(p("tx_grain"), "F32(0.0)");
+        assert_eq!(p("tx_bed"), r#"String("vinyl")"#);
+        assert!(state.fields["ab"].contains("\"version\":2"));
     }
 }

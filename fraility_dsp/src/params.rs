@@ -165,6 +165,130 @@ impl ChopRate {
 }
 
 /// Where a gating step acts.
+/// Noise bed character (Texture stage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoiseBed {
+    /// Crackle, pops and a little rumble.
+    #[default]
+    Vinyl,
+    /// Dense small droplets over a soft wash.
+    Rain,
+    /// Band-limited static that fades in and out, with a drifting whistle.
+    Radio,
+    /// Wide, soft, slowly swelling breath.
+    Air,
+    /// Noise ringing at the held notes (synth) or shaped like the input's
+    /// spectrum (FX).
+    Tuned,
+}
+
+impl NoiseBed {
+    pub const ALL: [Self; 5] = [Self::Vinyl, Self::Rain, Self::Radio, Self::Air, Self::Tuned];
+}
+
+/// Texture stage (between Lush Reverb and Sculpt EQ). Every amount at 0 is
+/// bit-exact bypass. All values are `0..=1`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextureParams {
+    /// Grain cloud dry/wet (equal power, level-matched).
+    pub grain: f32,
+    /// Grain length, 20 ms .. 800 ms (exponential).
+    pub grain_size: f32,
+    /// Grain overlap: sparse fragments (0) to dense fog (1).
+    pub grain_density: f32,
+    /// Pitch scatter: octaves and fifths up to 50 %, then free up to ±12 st.
+    pub grain_pitch: f32,
+    /// Probability that a grain plays backwards.
+    pub grain_reverse: f32,
+    /// Stereo spread of the grains.
+    pub grain_spread: f32,
+    /// Tape wow and flutter depth.
+    pub wow: f32,
+    /// Tape age: bandwidth loss, saturation, dropouts.
+    pub age: f32,
+    /// Blur: diffusion into a soft, short haze.
+    pub blur: f32,
+    /// Noise bed level (follows the playing level).
+    pub noise: f32,
+    pub noise_bed: NoiseBed,
+    /// Drift: slow seeded motion of texture and wall colour.
+    pub drift: f32,
+    /// Drift speed, about 50 s .. 2 s per movement (exponential).
+    pub drift_speed: f32,
+}
+
+impl TextureParams {
+    /// Everything off (also the legacy values for old projects). The
+    /// secondary values are the new-instance defaults.
+    pub const OFF: Self = Self {
+        grain: 0.0,
+        grain_size: 0.5,
+        grain_density: 0.6,
+        grain_pitch: 0.3,
+        grain_reverse: 0.25,
+        grain_spread: 0.7,
+        wow: 0.0,
+        age: 0.0,
+        blur: 0.0,
+        noise: 0.0,
+        noise_bed: NoiseBed::Vinyl,
+        drift: 0.0,
+        drift_speed: 0.5,
+    };
+
+    /// Whether every amount is zero.
+    pub fn is_off(&self) -> bool {
+        [
+            self.grain, self.wow, self.age, self.blur, self.noise, self.drift,
+        ]
+        .iter()
+        .all(|v| v.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater))
+    }
+}
+
+impl Default for TextureParams {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+/// Most notes [`HeldNotes`] carries.
+pub const MAX_HELD_NOTES: usize = 16;
+
+/// Frequencies (Hz) of the notes the synth is sounding, for the Tuned noise
+/// bed. Fixed size; `0` = empty slot. The FX passes [`HeldNotes::NONE`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeldNotes {
+    pub hz: [f32; MAX_HELD_NOTES],
+}
+
+impl HeldNotes {
+    pub const NONE: Self = Self {
+        hz: [0.0; MAX_HELD_NOTES],
+    };
+
+    /// From MIDI note numbers (extra notes are ignored).
+    pub fn from_notes(notes: impl IntoIterator<Item = u8>, octave: i32) -> Self {
+        let mut h = Self::NONE;
+        for (slot, n) in h.hz.iter_mut().zip(notes) {
+            *slot = 440.0 * ((f32::from(n) - 69.0) / 12.0 + octave as f32).exp2();
+        }
+        h
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hz
+            .iter()
+            .all(|f| f.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater))
+    }
+}
+
+impl Default for HeldNotes {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChopTail {
     /// The gate hits the output (0.1.0 behaviour).
@@ -490,6 +614,7 @@ impl Default for PocketParams {
 pub struct EngineParams {
     pub dirt1: DirtParams,
     pub reverb: ReverbParams,
+    pub texture: TextureParams,
     pub sculpt: SculptParams,
     pub dirt2: DirtParams,
     pub chop: ChopParams,
@@ -506,6 +631,7 @@ impl Default for EngineParams {
         Self {
             dirt1: DirtParams::default(),
             reverb: ReverbParams::default(),
+            texture: TextureParams::OFF,
             sculpt: SculptParams::default(),
             dirt2: DirtParams {
                 analog_mode: AnalogMode::ShoegazeFuzz,
@@ -527,6 +653,7 @@ impl EngineParams {
         Self {
             dirt1: DirtParams::NEUTRAL,
             reverb: ReverbParams::NEUTRAL,
+            texture: TextureParams::OFF,
             sculpt: SculptParams::NEUTRAL,
             dirt2: DirtParams::NEUTRAL,
             chop: ChopParams::NEUTRAL,

@@ -9,8 +9,8 @@ use crate::ab::AbStore;
 use crate::formatters as fmt;
 use crate::patterns::PatternBank;
 use fraility_dsp::{
-    AnalogMode, ChopParams, ChopRate, ChopTail, DigitalMode, DirtParams, EngineParams, PatternSlot,
-    PocketParams, ReverbParams, SculptParams,
+    AnalogMode, ChopParams, ChopRate, ChopTail, DigitalMode, DirtParams, EngineParams, NoiseBed,
+    PatternSlot, PocketParams, ReverbParams, SculptParams, TextureParams,
 };
 use nih_plug::prelude::*;
 
@@ -77,6 +77,20 @@ pub enum TailChoice {
 }
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BedChoice {
+    #[id = "vinyl"]
+    Vinyl,
+    #[id = "rain"]
+    Rain,
+    #[id = "radio"]
+    Radio,
+    #[id = "air"]
+    Air,
+    #[id = "tuned"]
+    Tuned,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotChoice {
     #[id = "a"]
     A,
@@ -108,6 +122,20 @@ mirror!(DigitalChoice <=> DigitalMode { HardClip, Bitcrush, SampleRateReduction 
 mirror!(RateChoice <=> ChopRate { Eighth, Sixteenth, ThirtySecond, Quarter, Half, Bar, TwoBars });
 mirror!(TailChoice <=> ChopTail { Cut, Ring });
 mirror!(SlotChoice <=> PatternSlot { A, B, C, D });
+mirror!(BedChoice <=> NoiseBed { Vinyl, Rain, Radio, Air, Tuned });
+
+/// Grain Size range in ms; the engine takes it as `0..1` on a log scale.
+pub const GRAIN_SIZE_MS: (f32, f32) = (20.0, 800.0);
+
+fn grain_size_ms(x: f32) -> f32 {
+    let (lo, hi) = GRAIN_SIZE_MS;
+    lo * (hi / lo).powf(x)
+}
+
+fn grain_size_01(ms: f32) -> f32 {
+    let (lo, hi) = GRAIN_SIZE_MS;
+    ((ms / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0)
+}
 
 /// Parameter IDs that code outside the `Params` derive needs (Mutate).
 pub mod ids {
@@ -124,6 +152,19 @@ pub mod ids {
     pub const CH_DEPTH: &str = "ch_depth";
     pub const CH_SWING: &str = "ch_swing";
     pub const CH_TAIL: &str = "ch_tail";
+    pub const TX_GRAIN: &str = "tx_grain";
+    pub const TX_GSIZE: &str = "tx_gsize";
+    pub const TX_GDENS: &str = "tx_gdens";
+    pub const TX_GPITCH: &str = "tx_gpitch";
+    pub const TX_GREV: &str = "tx_grev";
+    pub const TX_GSPREAD: &str = "tx_gspread";
+    pub const TX_WOW: &str = "tx_wow";
+    pub const TX_AGE: &str = "tx_age";
+    pub const TX_BLUR: &str = "tx_blur";
+    pub const TX_NOISE: &str = "tx_noise";
+    pub const TX_BED: &str = "tx_bed";
+    pub const DRIFT_AMT: &str = "drift_amt";
+    pub const DRIFT_RATE: &str = "drift_rate";
 }
 
 fn percent(name: impl Into<String>, default: f32) -> FloatParam {
@@ -204,6 +245,33 @@ pub struct WallParams {
     #[id = "rv_freeze"]
     pub reverb_freeze: BoolParam,
 
+    #[id = "tx_grain"]
+    pub grain: FloatParam,
+    #[id = "tx_gsize"]
+    pub grain_size: FloatParam,
+    #[id = "tx_gdens"]
+    pub grain_density: FloatParam,
+    #[id = "tx_gpitch"]
+    pub grain_pitch: FloatParam,
+    #[id = "tx_grev"]
+    pub grain_reverse: FloatParam,
+    #[id = "tx_gspread"]
+    pub grain_spread: FloatParam,
+    #[id = "tx_wow"]
+    pub wow: FloatParam,
+    #[id = "tx_age"]
+    pub age: FloatParam,
+    #[id = "tx_blur"]
+    pub blur: FloatParam,
+    #[id = "tx_noise"]
+    pub noise: FloatParam,
+    #[id = "tx_bed"]
+    pub noise_bed: EnumParam<BedChoice>,
+    #[id = "drift_amt"]
+    pub drift: FloatParam,
+    #[id = "drift_rate"]
+    pub drift_speed: FloatParam,
+
     #[id = "eq_lo"]
     pub low_cut: FloatParam,
     #[id = "eq_mid"]
@@ -257,6 +325,7 @@ impl Default for WallParams {
             sway,
             freeze,
         } = d.reverb;
+        let tx = d.texture;
         Self {
             dirt1: DirtGroup::new("Dirt 1", d.dirt1),
             reverb_size: FloatParam::new(
@@ -270,6 +339,30 @@ impl Default for WallParams {
             reverb_tone: percent("Reverb Tone", tone),
             reverb_sway: percent("Reverb Sway", sway),
             reverb_freeze: BoolParam::new("Reverb Freeze", freeze),
+
+            grain: percent("Grain", tx.grain),
+            grain_size: FloatParam::new(
+                "Grain Size",
+                grain_size_ms(tx.grain_size),
+                FloatRange::Skewed {
+                    min: GRAIN_SIZE_MS.0,
+                    max: GRAIN_SIZE_MS.1,
+                    factor: FloatRange::skew_factor(-1.5),
+                },
+            )
+            .with_value_to_string(fmt::v2s_ms_then_s())
+            .with_string_to_value(fmt::s2v_ms_then_s()),
+            grain_density: percent("Grain Density", tx.grain_density),
+            grain_pitch: percent("Grain Pitch Scatter", tx.grain_pitch),
+            grain_reverse: percent("Grain Reverse", tx.grain_reverse),
+            grain_spread: percent("Grain Spread", tx.grain_spread),
+            wow: percent("Wow / Flutter", tx.wow),
+            age: percent("Tape Age", tx.age),
+            blur: percent("Blur", tx.blur),
+            noise: percent("Noise Bed", tx.noise),
+            noise_bed: EnumParam::new("Noise Bed Type", tx.noise_bed.into()),
+            drift: percent("Drift", tx.drift),
+            drift_speed: percent("Drift Speed", tx.drift_speed),
 
             low_cut: hz("Low Cut", d.sculpt.low_cut_hz, SculptParams::LOW_CUT_RANGE),
             mid_freq: hz(
@@ -345,6 +438,21 @@ impl WallParams {
                 sway: self.reverb_sway.value(),
                 freeze: self.reverb_freeze.value(),
             },
+            texture: TextureParams {
+                grain: self.grain.value(),
+                grain_size: grain_size_01(self.grain_size.value()),
+                grain_density: self.grain_density.value(),
+                grain_pitch: self.grain_pitch.value(),
+                grain_reverse: self.grain_reverse.value(),
+                grain_spread: self.grain_spread.value(),
+                wow: self.wow.value(),
+                age: self.age.value(),
+                blur: self.blur.value(),
+                noise: self.noise.value(),
+                noise_bed: self.noise_bed.value().into(),
+                drift: self.drift.value(),
+                drift_speed: self.drift_speed.value(),
+            },
             sculpt: SculptParams {
                 low_cut_hz: self.low_cut.value(),
                 mid_freq_hz: self.mid_freq.value(),
@@ -407,6 +515,19 @@ mod tests {
             "rv_tone",
             "rv_sway",
             "rv_freeze",
+            "tx_grain",
+            "tx_gsize",
+            "tx_gdens",
+            "tx_gpitch",
+            "tx_grev",
+            "tx_gspread",
+            "tx_wow",
+            "tx_age",
+            "tx_blur",
+            "tx_noise",
+            "tx_bed",
+            "drift_amt",
+            "drift_rate",
             "eq_lo",
             "eq_mid",
             "eq_gain",

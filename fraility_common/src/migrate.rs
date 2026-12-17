@@ -41,6 +41,21 @@ pub const LEGACY_PARAMS: &[(&str, Legacy)] = &[
     (ids::CH_DEPTH, Legacy::Float(1.0)),
     (ids::CH_SWING, Legacy::Float(0.0)),
     (ids::CH_TAIL, Legacy::Enum("cut")),
+    // 0.2.0: Texture stage (snapshot version 2). Off; the secondary values
+    // are the new-instance defaults (inaudible while the amounts are 0).
+    (ids::TX_GRAIN, Legacy::Float(0.0)),
+    (ids::TX_GSIZE, Legacy::Float(126.491_1)),
+    (ids::TX_GDENS, Legacy::Float(0.6)),
+    (ids::TX_GPITCH, Legacy::Float(0.3)),
+    (ids::TX_GREV, Legacy::Float(0.25)),
+    (ids::TX_GSPREAD, Legacy::Float(0.7)),
+    (ids::TX_WOW, Legacy::Float(0.0)),
+    (ids::TX_AGE, Legacy::Float(0.0)),
+    (ids::TX_BLUR, Legacy::Float(0.0)),
+    (ids::TX_NOISE, Legacy::Float(0.0)),
+    (ids::TX_BED, Legacy::Enum("vinyl")),
+    (ids::DRIFT_AMT, Legacy::Float(0.0)),
+    (ids::DRIFT_RATE, Legacy::Float(0.5)),
 ];
 
 /// An enum param whose variants were appended in some version.
@@ -198,7 +213,7 @@ pub const STATE_010: &str = r#"{"fields":{"ab":"{\"active\":\"B\",\"stored\":[{\
 mod tests {
     use super::*;
     use crate::ab::{AbSlot, AbSlots};
-    use crate::wall::{RateChoice, TailChoice, WallParams};
+    use crate::wall::{BedChoice, RateChoice, TailChoice, WallParams};
     use fraility_dsp::{PatternSlot, Step, StepMode};
 
     /// Restores the persisted fields (plain params are checked in the state).
@@ -226,6 +241,18 @@ mod tests {
         assert_eq!(plain(&state, ids::CH_SWING), "F32(0.0)");
         assert_eq!(plain(&state, ids::CH_TAIL), r#"String("cut")"#);
         assert_eq!(plain(&state, ids::CH_RATE), r#"String("8th")"#);
+        // Textures off.
+        for id in [
+            ids::TX_GRAIN,
+            ids::TX_WOW,
+            ids::TX_AGE,
+            ids::TX_BLUR,
+            ids::TX_NOISE,
+            ids::DRIFT_AMT,
+        ] {
+            assert_eq!(plain(&state, id), "F32(0.0)", "{id}");
+        }
+        assert_eq!(plain(&state, ids::TX_BED), r#"String("vinyl")"#);
         assert!(!state.fields.contains_key(V1_PATTERNS_KEY));
         let w = load(&state);
         let mut want = LEGACY_PATTERNS;
@@ -258,24 +285,30 @@ mod tests {
             RateChoice::Sixteenth
         );
         // Missing params get the legacy values, normalized like the real params.
+        let map: BTreeMap<String, ParamPtr> = w
+            .param_map()
+            .into_iter()
+            .map(|(id, ptr, _)| (id, ptr))
+            .collect();
         for (id, legacy) in LEGACY_PARAMS {
             let n = a.params[*id];
-            match (*id, legacy) {
-                (ids::CH_GLIDE, Legacy::Float(v)) => {
-                    assert_eq!(n, w.chop_glide.preview_normalized(*v))
-                }
-                (ids::CH_DEPTH, Legacy::Float(v)) => {
-                    assert_eq!(n, w.chop_depth.preview_normalized(*v))
-                }
-                (ids::CH_SWING, Legacy::Float(v)) => {
-                    assert_eq!(n, w.chop_swing.preview_normalized(*v))
-                }
-                (ids::CH_TAIL, _) => {
-                    assert_eq!(n, w.chop_tail.preview_normalized(TailChoice::Cut))
-                }
-                other => panic!("untested legacy row {other:?}"),
-            }
+            let want = normalized(&map[*id], *legacy).unwrap();
+            assert_eq!(n, want, "{id}");
         }
+        assert_eq!(
+            a.params[ids::CH_TAIL],
+            w.chop_tail.preview_normalized(TailChoice::Cut)
+        );
+        assert_eq!(a.params[ids::TX_GRAIN], 0.0);
+        assert_eq!(
+            a.params[ids::TX_BED],
+            w.noise_bed.preview_normalized(BedChoice::Vinyl)
+        );
+        let size = w.grain_size.preview_plain(a.params[ids::TX_GSIZE]);
+        assert!(
+            (size - w.grain_size.default_plain_value()).abs() < 0.01,
+            "{size}"
+        );
         let mut want = LEGACY_PATTERNS.map(|p| pack_pattern(&p));
         want[2][9] = Step::of(StepMode::Stutter).pack();
         assert_eq!(a.steps, want);

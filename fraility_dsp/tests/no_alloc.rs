@@ -105,6 +105,23 @@ fn main() {
                     };
                 }
             }
+            // Texture stage: every bed, on and off, with drift and grains.
+            let a = |k: usize| ((i + k) % 4) as f32 / 3.0;
+            p.texture = TextureParams {
+                grain: a(0),
+                grain_size: a(1),
+                grain_density: a(2),
+                grain_pitch: a(3),
+                grain_reverse: a(1),
+                wow: a(2),
+                age: a(3),
+                blur: a(1),
+                noise: a(2),
+                noise_bed: NoiseBed::ALL[i % 5],
+                drift: a(3),
+                drift_speed: a(0),
+                ..TextureParams::OFF
+            };
             p.pocket.active = i % 5 != 0;
             p.master_mix = if i % 4 == 0 { 0.5 } else { 1.0 };
             p
@@ -208,10 +225,15 @@ fn main() {
             synth.render(n / 2, n);
             synth.mix_into(&mut left[..n], &mut right[..n]);
             let tap = synth.drop_tap(synth::DropSource::RawNoise, n);
-            let report = engine.process_block(
+            // The synth's sounding notes feed the Tuned bed.
+            let inputs = BlockInputs {
+                drop_tap: Some(tap),
+                notes: HeldNotes::from_notes(synth.sounding_notes(), sp.osc1.octave),
+            };
+            let report = engine.process_block_with(
                 &mut left[..n],
                 &mut right[..n],
-                Some(tap),
+                &inputs,
                 &param_sets[i],
                 &Transport::playing_at(128.0, pos),
             );
