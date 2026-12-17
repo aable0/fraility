@@ -665,7 +665,16 @@ pub struct EngineParams {
     /// Input Gain into Dirt 1 (FX Stage 1B), `-24..=24` dB. The dry signal
     /// (master dry/wet and the FX Drop tap) is taken before this gain.
     pub input_gain_db: f32,
+    /// Level of the Drop tap (Drop steps), dB, see [`DROP_TRIM_RANGE_DB`].
+    pub drop_trim_db: f32,
 }
+
+/// Drop Trim range, dB.
+pub const DROP_TRIM_RANGE_DB: (f32, f32) = (-12.0, 24.0);
+/// New-instance Drop Trim: the default patch's Dry Synth (and the FX's dry
+/// input) is about 6 dB louder than the default wall, so a Drop jumped out.
+/// Old projects load with 0 dB.
+pub const DEFAULT_DROP_TRIM_DB: f32 = -6.0;
 
 impl Default for EngineParams {
     fn default() -> Self {
@@ -684,6 +693,7 @@ impl Default for EngineParams {
             pocket: PocketParams::default(),
             master_mix: 1.0,
             input_gain_db: 0.0,
+            drop_trim_db: DEFAULT_DROP_TRIM_DB,
         }
     }
 }
@@ -701,6 +711,7 @@ impl EngineParams {
             pocket: PocketParams::NEUTRAL,
             master_mix: 1.0,
             input_gain_db: 0.0,
+            drop_trim_db: 0.0,
         }
     }
 }

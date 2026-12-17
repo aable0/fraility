@@ -85,6 +85,8 @@ pub struct WallEngine {
     master_mix: Smoother,
     /// Linear input gain into Dirt 1 (applied after the dry capture).
     input_gain: Smoother,
+    /// Linear Drop Trim gain on the drop tap.
+    drop_trim: Smoother,
     needs_snap: bool,
 }
 
@@ -119,6 +121,7 @@ impl WallEngine {
             sub_levels: Vec::new(),
             master_mix: Smoother::new(1.0),
             input_gain: Smoother::new(1.0),
+            drop_trim: Smoother::new(1.0),
             needs_snap: true,
         };
         e.initialize(Self::DEFAULT_SAMPLE_RATE, Self::DEFAULT_MAX_BLOCK);
@@ -162,6 +165,7 @@ impl WallEngine {
             .allocate(self.wall_latency + self.max_block + offset_max.ceil() as usize + 4);
         self.master_mix.set_time(MASTER_SMOOTH_MS, sr);
         self.input_gain.set_time(INPUT_GAIN_SMOOTH_MS, sr);
+        self.drop_trim.set_time(INPUT_GAIN_SMOOTH_MS, sr);
         self.reset();
     }
 
@@ -242,10 +246,14 @@ impl WallEngine {
         let (lo, hi) = INPUT_GAIN_RANGE_DB;
         self.input_gain
             .set_target(db_to_gain(param_range(params.input_gain_db, lo, hi, 0.0)));
+        let (lo, hi) = crate::params::DROP_TRIM_RANGE_DB;
+        self.drop_trim
+            .set_target(db_to_gain(param_range(params.drop_trim_db, lo, hi, 0.0)));
         if self.needs_snap {
             self.needs_snap = false;
             self.master_mix.snap_to_target();
             self.input_gain.snap_to_target();
+            self.drop_trim.snap_to_target();
         }
         self.chop.sync(transport);
 
@@ -327,9 +335,27 @@ impl WallEngine {
                 }
             }
             true
-        } else {
+        } else if self.drop_trim.is_settled() && self.drop_trim.value() == 1.0 {
             false
+        } else {
+            // Trimmed copy of the dry input (the dry side itself stays clean).
+            let [drop_l, drop_r] = &mut self.drop;
+            for (dst, src) in [(drop_l, &*dry_l), (drop_r, &*dry_r)] {
+                for (d, s) in dst.iter_mut().zip(src.iter()) {
+                    *d = *s;
+                }
+            }
+            true
         };
+        // Drop Trim (one gain for both channels, smoothed).
+        if use_tap && !(self.drop_trim.is_settled() && self.drop_trim.value() == 1.0) {
+            let [drop_l, drop_r] = &mut self.drop;
+            for (l, r) in drop_l.iter_mut().zip(drop_r.iter_mut()).take(len) {
+                let g = self.drop_trim.tick();
+                *l *= g;
+                *r *= g;
+            }
+        }
 
         self.dirt1.process_block(left, right);
         // Ring tail: gating steps close the reverb input, on the song grid.
@@ -527,6 +553,7 @@ mod tests {
             },
             master_mix: 1.0,
             input_gain_db: 0.0,
+            drop_trim_db: 24.0,
         }
     }
 
@@ -570,6 +597,7 @@ mod tests {
         p.chop.patterns[0] = [Step::of(StepMode::Drop); STEPS];
         p.reverb.freeze = true;
         p.pocket = PocketParams::NEUTRAL;
+        p.drop_trim_db = 0.0;
         let n = SR as usize;
         let mut noise = Noise::new(23);
 
@@ -1333,5 +1361,29 @@ mod tests {
             let err = seg.iter().zip(src).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(err < 1e-4, "{tail:?}: {err}");
         }
+    }
+
+    /// Drop Trim scales the FX's drop (the dry input) only: a Drop step at
+    /// -6.02 dB is the input at half level, the master dry stays clean.
+    #[test]
+    fn drop_trim_scales_the_fx_drop_only() {
+        let mut p = EngineParams::neutral();
+        p.chop.patterns[0] = [Step::of(StepMode::Drop); STEPS];
+        p.drop_trim_db = 20.0 * 0.5_f32.log10();
+        let mut e = engine(256);
+        let lat = e.latency_samples() as usize;
+        let n = SR as usize / 2;
+        let src = sine(440.0, 0.5, n);
+        let (mut l, mut r) = (src.clone(), src.clone());
+        run(&mut e, &mut l, &mut r, None, &p, 256);
+        for i in lat..n {
+            assert!((l[i] - 0.5 * src[i - lat]).abs() < 1e-6, "at {i}");
+        }
+        // Dry/Wet 0 %: the clean input whatever the trim.
+        p.master_mix = 0.0;
+        let mut e = engine(256);
+        let (mut l, mut r) = (src.clone(), src.clone());
+        run(&mut e, &mut l, &mut r, None, &p, 256);
+        assert_eq!(&l[lat..], &src[..n - lat]);
     }
 }

@@ -61,6 +61,8 @@ pub const LEGACY_PARAMS: &[(&str, Legacy)] = &[
     (ids::RV_PLAY_OVER, Legacy::Bool(false)),
     // 0.2.0: the synth's sub (Fraility Synth only; skipped where absent).
     ("sub_lvl", Legacy::Float(0.0)),
+    // 0.2.0: Drop Trim (both plugins).
+    (ids::DROP_TRIM, Legacy::Float(0.0)),
 ];
 
 /// An enum param whose variants were appended in some version.

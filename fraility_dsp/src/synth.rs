@@ -1441,6 +1441,48 @@ mod tests {
         assert!(y[19_200..].iter().all(|v| *v == 0.0));
     }
 
+    /// Output RMS (last 2 s of 4) of the default patch playing a chord
+    /// through every step in `mode`, Dry Synth as the drop tap.
+    fn default_patch_level(mode: StepMode, trim_db: f32) -> f32 {
+        let p = SynthParams::default();
+        let mut s = source(512, &p);
+        let mut e = WallEngine::new();
+        e.initialize(SR, 512);
+        let mut ep = EngineParams::default();
+        ep.chop.patterns[0] = [crate::params::Step::of(mode); STEPS];
+        ep.drop_trim_db = trim_db;
+        for n in [45, 57, 60, 64, 71] {
+            s.note_on(n, 0.8);
+        }
+        let mut out = Vec::new();
+        for k in 0..(4 * SR as usize / 512) {
+            s.set_params(&p);
+            s.render(0, 512);
+            let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+            s.mix_into(&mut l, &mut r);
+            let tap = s.drop_tap(DropSource::DrySynth, 512);
+            let beats = (k * 512) as f64 * 2.0 / SR as f64;
+            e.process_block(&mut l, &mut r, Some(tap), &ep, &Transport::playing_at(120.0, beats));
+            out.extend_from_slice(&l);
+        }
+        rms(&out[2 * SR as usize..])
+    }
+
+    /// Drop Trim: the new-instance default puts Dry Synth drops near the
+    /// wall (untrimmed they were 5.9 dB louder).
+    #[test]
+    fn default_drop_trim_puts_dry_synth_drops_near_the_wall() {
+        let wall = default_patch_level(StepMode::FullWall, 0.0);
+        let db = |trim| 20.0 * (default_patch_level(StepMode::Drop, trim) / wall).log10();
+        let (old, new) = (db(0.0), db(EngineParams::default().drop_trim_db));
+        eprintln!("drop over wall: untrimmed {old:.1} dB, default trim {new:.1} dB");
+        assert!(old > 4.0, "{old:.1} dB");
+        assert!(new.abs() < 1.0, "{new:.1} dB");
+        let up = db(24.0);
+        // (+24 dB runs into the safety limiter.)
+        assert!(up > old + 3.0, "trim +24 dB: {up:.1} dB");
+    }
+
     /// Fault 6: changing the unison count on a held note crossfades.
     #[test]
     fn unison_count_change_on_a_held_note_does_not_click() {
@@ -1783,9 +1825,12 @@ mod tests {
             noise_level: 0.0,
             ..SynthParams::default()
         };
-        let mut ep = EngineParams::default();
+        let mut ep = EngineParams {
+            drop_trim_db: 0.0,
+            pocket: PocketParams::NEUTRAL,
+            ..EngineParams::default()
+        };
         ep.chop.patterns[0] = [crate::params::Step::of(StepMode::Drop); STEPS];
-        ep.pocket = PocketParams::NEUTRAL;
         let n = 9_600;
         let block = 256;
 

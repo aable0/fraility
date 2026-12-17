@@ -148,6 +148,7 @@ fn grain_size_01(ms: f32) -> f32 {
 pub mod ids {
     pub const D1_ANALOG: &str = "d1_analog";
     pub const RV_SHIMMER: &str = "rv_shimmer";
+    pub const DROP_TRIM: &str = "drop_trim";
     pub const RV_PLAY_OVER: &str = "rv_play_over";
     pub const D1_DRIVE: &str = "d1_drive";
     pub const D1_DIGITAL: &str = "d1_digital";
@@ -321,6 +322,10 @@ pub struct WallParams {
 
     /// The four Chop Sequencer patterns (A–D), one packed word per step.
     /// The 0.1.0 key was `patterns` (see [`crate::migrate`]).
+    /// Level of the Drop tap (Drop steps), dB.
+    #[id = "drop_trim"]
+    pub drop_trim: FloatParam,
+
     #[persist = "steps"]
     pub patterns: PatternBank,
     /// A/B State Compare slots.
@@ -436,6 +441,14 @@ impl Default for WallParams {
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
 
+            drop_trim: {
+                let (min, max) = fraility_dsp::DROP_TRIM_RANGE_DB;
+                FloatParam::new("Drop Trim", d.drop_trim_db, FloatRange::Linear { min, max })
+                    .with_unit(" dB")
+                    .with_step_size(0.1)
+                    .with_value_to_string(formatters::v2s_f32_rounded(1))
+            },
+
             patterns: PatternBank::from_patterns(&d.chop.patterns),
             ab: AbStore::default(),
         }
@@ -496,6 +509,7 @@ impl WallParams {
             },
             master_mix: 1.0,
             input_gain_db: 0.0,
+            drop_trim_db: self.drop_trim.value(),
         }
     }
 
@@ -569,6 +583,7 @@ mod tests {
             "mp_active",
             "mp_scoop",
             "mp_width",
+            "drop_trim",
         ]
         .into_iter()
         .map(String::from)
