@@ -671,7 +671,13 @@ impl ChopSequencer {
             } else {
                 0
             };
-            glide.max(self.edge_len).min(left.saturating_sub(1))
+            let want = glide
+                .max(self.edge_len)
+                .min((sub_len as u32).saturating_sub(1));
+            let len = want.min(left.saturating_sub(1));
+            // Too few samples left for the wanted fade: hide the cut too.
+            self.declick_pending |= len < want;
+            len
         } else {
             0
         };
@@ -1392,7 +1398,7 @@ mod tests {
         for (ai, &a) in modes.iter().enumerate() {
             let b = alternating(modes[(ai + 1) % 4], modes[(ai + 2) % 4]).map(Step::of);
             for glide in [0.0, 0.35, 1.0] {
-                for k in [300, 1_500, 3_000, 4_500, 5_900] {
+                for k in [300, 1_500, 3_000, 4_500, 5_900, 5_990, 5_998] {
                     let mut c = motion([Step::of(a); STEPS], |p| {
                         p.glide = glide;
                         p.patterns[1] = b;
