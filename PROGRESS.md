@@ -42,7 +42,7 @@ Two plugins, **Fraility Synth** (instrument) and **Fraility FX** (effect), share
 - **Legibility:**
   - Every text colour pair is tested at 4.5:1 or better; captions are 10 px or more.
   - The grain is visible at default drive (alpha 0.22 + 0.3 × drive).
-- **Screenshots:** `target/scratch/fraility_synth.png` and `target/scratch/fraility_fx.png` (100 %, standalone).
+- **Screenshots:** `target/scratch/fraility_synth.png` and `target/scratch/fraility_fx.png` (100 %, standalone). They predate the wider gap between the step mode row and the level bars, which has not been seen on screen yet.
 
 ### Factory presets (render: `target/demos/presets/`)
 - **Drones:** Porch Light, Low Tide, Glitter Under Glass, Tape Memory, Fog Choir, Shimmer Rise.
@@ -89,6 +89,7 @@ CARGO_TARGET_DIR=target/windows cargo xtask bundle -p fraility_synth -p fraility
 - **Standalone window size:** in the standalone, the nih-plug wrapper does not resize the embedded editor when a tiling window manager resizes the outer window, so the content is clipped rather than fitted. `fit` only acts when the egui window itself gets a different size. On small screens, pick 75 %.
 - **Scale on macOS:** on macOS the scale stays at 100 %, because the host owns the backing scale.
 - **Host dirty flag:** pattern edits and A/B switches are not params, so they do not mark the host project dirty (a nih-plug TODO). Touch any knob before saving.
+- **Stale reads while not processing (VST3):** nih-plug applies GUI param writes only when the host passes them back in `process`. If a host stops calling `process` but keeps the plugin active (the wrapper's REAPER-bypass FIXME), Mutate, Undo and A/B see stale param values (patterns apply at once). At normal click rates in a processing host this does not arise.
 - **Freeze presets:** loading a Freeze preset over an already-frozen tank (or over a still-ringing tail) keeps the old chord. To capture a new one, turn Freeze off, play the chord, and turn Freeze on. Turning Freeze on while the old tail still rings locks that tail. A fix needs a GUI-to-audio re-arm request and a short fade-out of the tank before it re-arms. A plain clear would click, and the request can arrive before the Freeze param does.
 - **nih-plug VST3 `setBusArrangements`** (pinned de42101, `wrapper.rs` line 744): `aux_input_start_idx` is inverted. This is why the synth has no sidechain.
   - On the FX, the aux channel count is never checked.

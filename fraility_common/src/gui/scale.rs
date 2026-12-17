@@ -326,6 +326,27 @@ mod tests {
         assert_eq!(state.size(), (1428, 646));
     }
 
+    /// The window handle a host drops when it closes the editor ends a
+    /// drag's open gesture, once.
+    #[test]
+    fn dropping_the_window_ends_an_open_drag_gesture() {
+        use crate::gui::testing::{Gesture, RecordingContext};
+        use nih_plug::prelude::{FloatParam, FloatRange, Param};
+        let drive = FloatParam::new("Drive", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 });
+        let scale = UiScale::new();
+        let recorder = Arc::new(RecordingContext::default());
+        scale.gesture_opened(drive.as_ptr());
+        scale.gesture_opened(drive.as_ptr());
+        drop(ScaledWindow {
+            inner: None,
+            scale: scale.clone(),
+            context: recorder.clone(),
+        });
+        let log = recorder.take();
+        assert!(matches!(log.as_slice(), [Gesture::End(n)] if n == "Drive"), "{log:?}");
+        assert!(!scale.gesture_closed(drive.as_ptr()), "already ended");
+    }
+
     #[test]
     fn fit_scales_down_or_centres() {
         let design = vec2(1000.0, 500.0);
