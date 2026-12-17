@@ -79,7 +79,8 @@ Failure: more knobs that all sound alike, or a sequencer that still only gates.
 - Clean sine sub one octave below the lowest held note, `sub_lvl` default off, bypassing dirt and reverb, following the step level.
 - `drop_trim` -12..+24 dB (both plugins); new instances get a trim that puts Drop Synth near the wall.
 - Stereo sidechain aux input on both plugins; `sc_amount` opens the centre pocket (scoop + slight mid duck)
-  with the sidechain's envelope. Unconnected = no effect.
+  with the sidechain's envelope. Unconnected = no effect. (Part 5: the synth dropped its sidechain because of
+  a nih-plug VST3 bus-arrangement bug; FX only.)
 
 ## Part 5: interface
 - Larger layout with the Texture stage, window scale 75–200% persisted, content always fits the window.

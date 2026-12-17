@@ -178,7 +178,7 @@ pub mod ids {
     pub const DRIFT_RATE: &str = "drift_rate";
 }
 
-fn percent(name: impl Into<String>, default: f32) -> FloatParam {
+pub fn percent(name: impl Into<String>, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
         .with_unit("%")
         .with_value_to_string(formatters::v2s_f32_percentage(0))
@@ -320,9 +320,6 @@ pub struct WallParams {
     pub pocket_scoop: FloatParam,
     #[id = "mp_width"]
     pub pocket_width: FloatParam,
-    /// How far the sidechain input opens the centre pocket.
-    #[id = "sc_amount"]
-    pub sidechain_amount: FloatParam,
 
     /// Level of the Drop tap (Drop steps), dB.
     #[id = "drop_trim"]
@@ -445,7 +442,6 @@ impl Default for WallParams {
             .with_unit("%")
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
-            sidechain_amount: percent("Sidechain", d.pocket.sidechain),
 
             drop_trim: {
                 let (min, max) = fraility_dsp::DROP_TRIM_RANGE_DB;
@@ -512,7 +508,8 @@ impl WallParams {
                 active: self.pocket_active.value(),
                 scoop: self.pocket_scoop.value(),
                 width: self.pocket_width.value(),
-                sidechain: self.sidechain_amount.value(),
+                // The FX sets its own `sc_amount`; the synth has no sidechain.
+                sidechain: 0.0,
             },
             master_mix: 1.0,
             input_gain_db: 0.0,
@@ -533,10 +530,9 @@ mod tests {
 
     #[test]
     fn defaults_map_to_the_engine_defaults() {
-        assert_eq!(
-            WallParams::default().engine_params(),
-            EngineParams::default()
-        );
+        let mut d = EngineParams::default();
+        d.pocket.sidechain = 0.0;
+        assert_eq!(WallParams::default().engine_params(), d);
     }
 
     #[test]
@@ -591,7 +587,6 @@ mod tests {
             "mp_scoop",
             "mp_width",
             "drop_trim",
-            "sc_amount",
         ]
         .into_iter()
         .map(String::from)

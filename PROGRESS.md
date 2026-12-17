@@ -312,7 +312,7 @@ All rows are in `LEGACY_PARAMS`. `ab::SNAPSHOT_VERSION` is now 2, so A/B snapsho
   - CC120 (3 ms fade) and CC123.
 - **Sub:** a sine one octave below the lowest held note (Osc 1 octave, pitch bend). It glides over 40 ms and folds up below 25 Hz. It skips every wall stage, follows the sequencer's step level (gate shape, glide, Depth; Ring counts as the step), and is added before the limiter. It is latency-aligned and costs nothing while silent.
 - **Drop Trim:** applies to the Drop tap only; the master dry stays clean. The default patch's Dry Synth drop was 5.9 dB over the default wall; with -6 dB it is -0.1 dB.
-- **Sidechain:** both plugins list a stereo "Sidechain" aux layout first and the 0.1 layout second.
+- **Sidechain (FX only since part 5, see below):** the FX lists a stereo "Sidechain" aux layout first and the 0.1 layout second. The synth has its single output-only layout: nih-plug's VST3 bug (below) reads past the host's array for an aux input without a main input, so `sc_amount` moved from `WallParams` to the FX params (same ID, default and legacy value).
   - The envelope (instant peak, 20 ms release) maps -50..-12 dBFS to a depth. The depth uses 5 ms attack and 110 ms release.
   - At full depth: the 1 kHz mid band -12 dB, the whole mid -2.5 dB, sides untouched.
   - The sidechain is delayed by the wall latency (-3 dB 2 ms after a kick).
@@ -325,7 +325,7 @@ All rows are in `LEGACY_PARAMS`. `ab::SNAPSHOT_VERSION` is now 2, so A/B snapsho
 | `rv_play_over` | on / off | on | off |
 | `sub_lvl` (synth) | 0..100 % | 0 | 0 |
 | `drop_trim` | -12..+24 dB | -6 dB | 0 dB |
-| `sc_amount` | 0..100 % | 50 % | 0 |
+| `sc_amount` (FX only) | 0..100 % | 50 % | 0 |
 
 **Behaviour change:** projects saved with Size < 0.4 now sound like rooms (shorter lines), not short-decay halls.
 
@@ -383,7 +383,7 @@ Note: bundling several packages needs `-p` before each one.
   - A/B and Mutate in host undo
   - automation of `ch_slot`
 - Tune the first-pass voicings: drive ranges, reverb wet level and tank headroom at max size, stutter slice, the 1 kHz scoop, synth gain staging (`VOICE_GAIN` / `NOISE_GAIN`), and the scope fracture thresholds on real material.
-- Check the sidechain in REAPER and Ableton (synth VST3: see the nih-plug note above).
+- Check the FX sidechain in REAPER and Ableton.
 - Optional:
   - a host-dirty nudge for pattern edits
   - an EQ response curve in the Sculpt panel

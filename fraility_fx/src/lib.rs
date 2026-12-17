@@ -37,6 +37,10 @@ pub struct FrailityFxParams {
     /// Master dry/wet.
     #[id = "dry_wet"]
     pub dry_wet: FloatParam,
+    /// How far the sidechain input opens the centre pocket (FX only: the
+    /// synth has no aux input, see its `AUDIO_IO_LAYOUTS`).
+    #[id = "sc_amount"]
+    pub sidechain_amount: FloatParam,
 
     #[nested(group = "Wall")]
     pub wall: WallParams,
@@ -57,6 +61,10 @@ impl Default for FrailityFxParams {
                 .with_unit("%")
                 .with_value_to_string(formatters::v2s_f32_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
+            sidechain_amount: fraility_common::wall::percent(
+                "Sidechain",
+                fraility_dsp::PocketParams::default().sidechain,
+            ),
             wall: WallParams::default(),
         }
     }
@@ -68,6 +76,7 @@ impl FrailityFxParams {
         let mut p = self.wall.engine_params();
         p.input_gain_db = self.input_gain.value();
         p.master_mix = self.dry_wet.value();
+        p.pocket.sidechain = self.sidechain_amount.value();
         p
     }
 }
@@ -220,8 +229,9 @@ mod tests {
         let ep = p.engine_params();
         assert_eq!(ep.input_gain_db, 0.0);
         assert_eq!(ep.master_mix, 1.0);
+        assert_eq!(ep, fraility_dsp::EngineParams::default());
         let ids: Vec<String> = p.param_map().into_iter().map(|(id, _, _)| id).collect();
-        for id in ["in_gain", "dry_wet", "d1_drive", "mp_width"] {
+        for id in ["in_gain", "dry_wet", "sc_amount", "d1_drive", "mp_width"] {
             assert!(ids.iter().any(|i| i == id), "{id}");
         }
         let mut unique = ids.clone();
@@ -316,6 +326,7 @@ mod tests {
         assert!(state.fields.contains_key("steps") && !state.fields.contains_key("patterns"));
         assert_eq!(p("tx_grain"), "F32(0.0)");
         assert_eq!(p("tx_bed"), r#"String("vinyl")"#);
+        assert_eq!(p("sc_amount"), "F32(0.0)");
         assert!(state.fields["ab"].contains("\"version\":3"));
     }
 }

@@ -10,8 +10,7 @@
 
 use fraility_common::formatters as fmt;
 use fraility_common::{
-    gui, host_transport, sidechain, FeedWriter, UiFeed, WallParams, PROCESS_STATUS,
-    SIDECHAIN_NAMES, SIDECHAIN_PORTS,
+    gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS,
 };
 use fraility_dsp::synth::{
     DropSource, NoiseMode, OscParams, SynthParams, SynthSource, Waveform, ATTACK_RANGE_MS,
@@ -290,25 +289,14 @@ impl Plugin for FrailitySynth {
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    // Stereo out plus a stereo sidechain (default), then the 0.1 layout so
-    // hosts restoring output-only projects still match.
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
-        AudioIOLayout {
-            main_input_channels: None,
-            main_output_channels: NonZeroU32::new(2),
-            aux_input_ports: SIDECHAIN_PORTS,
-            names: PortNames {
-                aux_inputs: SIDECHAIN_NAMES,
-                ..PortNames::const_default()
-            },
-            ..AudioIOLayout::const_default()
-        },
-        AudioIOLayout {
-            main_input_channels: None,
-            main_output_channels: NonZeroU32::new(2),
-            ..AudioIOLayout::const_default()
-        },
-    ];
+    // Stereo out only. No sidechain: nih-plug's VST3 `setBusArrangements`
+    // (pinned de42101, wrapper.rs line 744) reads past the host's input
+    // array for a plugin with an aux input but no main input.
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: None,
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
 
     // CCs: sustain (64), mod wheel (1), All Sound / Notes Off (120 / 123),
     // and pitch bend.
@@ -360,7 +348,7 @@ impl Plugin for FrailitySynth {
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        aux: &mut AuxiliaryBuffers,
+        _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let transport = host_transport(context.transport());
@@ -373,7 +361,6 @@ impl Plugin for FrailitySynth {
         let num_samples = buffer.samples();
         let section_len = self.source.max_block().max(1);
         let mut next_event = context.next_event();
-        let sc = sidechain(aux);
         let channels = buffer.as_slice();
         let [left, right, ..] = channels else {
             while context.next_event().is_some() {}
@@ -412,13 +399,7 @@ impl Plugin for FrailitySynth {
                 ),
                 // The sub skips the wall and follows the step level.
                 sub: Some(self.source.sub_bus(end - start)),
-                // A short (stale) aux slice reads as silence.
-                sidechain: sc.map(|(l, r)| {
-                    (
-                        l.get(start..end).unwrap_or(&[]),
-                        r.get(start..end).unwrap_or(&[]),
-                    )
-                }),
+                sidechain: None,
             };
             // The mod wheel adds Grain and Blur (nothing at rest).
             let mut params = engine_params;
@@ -473,29 +454,24 @@ nih_export_vst3!(FrailitySynth);
 mod tests {
     use super::*;
 
-    /// The sidechain layout is the default; the 0.1 layout (no aux) stays
-    /// listed, so hosts restoring old projects find their bus counts.
+    /// Output only, as in 0.1: no sidechain (see `AUDIO_IO_LAYOUTS`).
     #[test]
-    fn sidechain_layout_first_old_layout_kept() {
-        let [sc, old] = FrailitySynth::AUDIO_IO_LAYOUTS else {
-            panic!("two layouts expected");
+    fn single_output_only_layout() {
+        let [layout] = FrailitySynth::AUDIO_IO_LAYOUTS else {
+            panic!("one layout expected");
         };
-        assert_eq!(sc.main_input_channels, None);
-        assert_eq!(sc.aux_input_ports, &[NonZeroU32::new(2).unwrap()]);
-        assert_eq!(sc.names.aux_inputs, &["Sidechain"]);
-        assert_eq!(old.main_input_channels, None);
-        assert_eq!(old.main_output_channels, NonZeroU32::new(2));
-        assert!(old.aux_input_ports.is_empty() && old.aux_output_ports.is_empty());
+        assert_eq!(layout.main_input_channels, None);
+        assert_eq!(layout.main_output_channels, NonZeroU32::new(2));
+        assert!(layout.aux_input_ports.is_empty() && layout.aux_output_ports.is_empty());
     }
 
     #[test]
     fn defaults_map_to_the_source_and_engine_defaults() {
         let p = FrailitySynthParams::default();
         assert_eq!(p.synth_params(), SynthParams::default());
-        assert_eq!(
-            p.wall.engine_params(),
-            fraility_dsp::EngineParams::default()
-        );
+        let mut engine = fraility_dsp::EngineParams::default();
+        engine.pocket.sidechain = 0.0;
+        assert_eq!(p.wall.engine_params(), engine);
         assert_eq!(
             DropSource::from(p.drop_source.value()),
             DropSource::DrySynth
@@ -529,6 +505,7 @@ mod tests {
         ] {
             assert!(ids.iter().any(|i| i == id), "{id}");
         }
+        assert!(!ids.iter().any(|i| i == "sc_amount"), "the sidechain is FX-only");
         let mut unique = ids.clone();
         unique.sort();
         unique.dedup();
@@ -627,6 +604,7 @@ mod tests {
         assert_eq!(p("tx_grain"), "F32(0.0)");
         assert_eq!(p("tx_bed"), r#"String("vinyl")"#);
         assert_eq!(p("sub_lvl"), "F32(0.0)");
+        assert!(!state.params.contains_key("sc_amount"));
         assert!(state.fields["ab"].contains("\"version\":3"));
     }
 }

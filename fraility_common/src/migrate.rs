@@ -63,7 +63,7 @@ pub const LEGACY_PARAMS: &[(&str, Legacy)] = &[
     ("sub_lvl", Legacy::Float(0.0)),
     // 0.2.0: Drop Trim (both plugins).
     (ids::DROP_TRIM, Legacy::Float(0.0)),
-    // 0.2.0: the sidechain pocket (both plugins).
+    // 0.2.0: the sidechain pocket (Fraility FX only; skipped where absent).
     (ids::SC_AMOUNT, Legacy::Float(0.0)),
 ];
 

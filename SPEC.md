@@ -111,7 +111,7 @@ BPM-synced motion and glitch engine sitting at the end of the wet chain:
 Master output spatializer and safety stage with an explicit **Active / Bypass** toggle:
 - **Center Scoop:** `0%` to `100%` mid-channel EQ dip (carves a clean pocket in the stereo center for pianos, guitars, or vocals).
 - **Stereo Width:** `0%` (mono) to `200%` (extra-wide side boost).
-- **Sidechain:** `0%`–`100%`. A stereo sidechain input (kick, vocal) opens the centre pocket: a deeper 1 kHz mid scoop plus a slight mid duck, time-aligned with the wall. It works with the stage bypassed and has no effect without a signal.
+- **Sidechain (Fraility FX only):** `0%`–`100%`. A stereo sidechain input (kick, vocal) opens the centre pocket: a deeper 1 kHz mid scoop plus a slight mid duck, time-aligned with the wall. It works with the stage bypassed and has no effect without a signal.
 - **Safety Limiter:** Transparent brickwall lookahead/peak limiter fixed at `-0.3 dBFS` so stacked distortions and frozen reverb never clip the DAW master bus.
 
 ---
