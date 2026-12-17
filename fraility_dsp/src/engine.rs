@@ -768,6 +768,65 @@ mod tests {
         }
     }
 
+    /// Acceptance for the "too abrupt" complaint: Breathing at 1/4 with the
+    /// new-instance Glide over a held chord moves the level by several dB in
+    /// Ring (levels close the reverb input, so the wet part follows with the
+    /// decay: 5 to 7.6 dB over 16 steps, depending on Size and reverb mix)
+    /// and frozen (Ring falls back to Cut: 8.2 dB, the full pattern).
+    #[test]
+    fn breathing_moves_a_held_chord_in_every_tail() {
+        let steps = 13; // Breathing's low point is step 6
+        let sps = 24_000; // 1/4 at 120 BPM
+        let n = (steps + 2) * sps;
+        let chord: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / SR;
+                [110.0, 164.8, 220.0, 277.2]
+                    .iter()
+                    .map(|f| 0.08 * (2.0 * (t * f).fract() - 1.0))
+                    .sum()
+            })
+            .collect();
+        // (tail, size, reverb mix, frozen, minimum range in dB). Breathing
+        // spans 100 % to 40 % (8 dB).
+        for (tail, size, mix, freeze, min_db) in [
+            (ChopTail::Ring, 1.0, 0.4, false, 4.5),
+            (ChopTail::Ring, 0.6, 1.0, false, 5.5),
+            (ChopTail::Ring, 0.6, 0.4, true, 7.0),
+        ] {
+            let mut p = EngineParams::default();
+            p.chop.rate = ChopRate::Quarter;
+            p.chop.slot = PatternSlot::B; // Breathing
+            p.chop.tail = tail;
+            p.reverb.size = size;
+            p.reverb.mix = mix;
+            let mut e = engine(512);
+            if freeze {
+                let (mut l, mut r) = (chord[..2 * sps].to_vec(), chord[..2 * sps].to_vec());
+                run(&mut e, &mut l, &mut r, None, &p, 512);
+                p.reverb.freeze = true;
+            }
+            let (mut l, mut r) = (chord.clone(), chord.clone());
+            run(&mut e, &mut l, &mut r, None, &p, 512);
+            let lat = e.latency_samples() as usize;
+            let db: Vec<f32> = (2..steps + 1)
+                .map(|k| 20.0 * rms(&l[k * sps + lat + sps / 2..(k + 1) * sps + lat]).log10())
+                .collect();
+            let (lo, hi) = db
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+            assert!(
+                hi - lo >= min_db && hi - lo <= 9.0,
+                "{tail:?} size {size} mix {mix} frozen {freeze}: {:.1} dB",
+                hi - lo
+            );
+            // Neighbouring steps never jump by more than the pattern does.
+            for w in db.windows(2) {
+                assert!((w[1] - w[0]).abs() < 4.0, "{tail:?}: {w:?}");
+            }
+        }
+    }
+
     /// Glide, swing, chance, ratchets, every mode and the Ring tail render
     /// the same for any host block size, and on a second run.
     #[test]

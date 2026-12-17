@@ -187,17 +187,19 @@ fn migrate_ab(ab: &mut Value, map: &BTreeMap<String, ParamPtr>) -> bool {
     changed
 }
 
+/// A 0.1.0 state for tests (params trimmed): Rate 1/8 live; A/B with B
+/// active and the stored A snapshot at Rate 1/32 (normalized 1.0 of 3
+/// variants); pattern C step 9 set to Stutter. Hand-edited from a capture of
+/// the 0.1.0 `WallParams` state shape.
+#[doc(hidden)]
+pub const STATE_010: &str = r#"{"fields":{"ab":"{\"active\":\"B\",\"stored\":[{\"params\":{\"ch_rate\":1.0,\"ch_slot\":0.0,\"ch_smooth\":0.5,\"d1_drive\":0.3,\"rv_mix\":0.4},\"patterns\":[0,1343229968,2852651008,4109431024]},{\"params\":{\"ch_rate\":0.5,\"ch_slot\":0.0,\"ch_smooth\":0.5,\"d1_drive\":0.3,\"rv_mix\":0.4},\"patterns\":[0,1343229968,2852651008,4109431024]}]}","patterns":"[0,1343229968,2852651008,4109431024]"},"params":{"ch_rate":{"string":"8th"},"ch_slot":{"string":"a"},"ch_smooth":{"f32":0.5},"d1_drive":{"f32":0.30000001192092896},"rv_freeze":{"bool":false},"rv_mix":{"f32":0.4000000059604645}},"version":"0.1.0"}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ab::{AbSlot, AbSlots};
     use crate::wall::{RateChoice, TailChoice, WallParams};
     use fraility_dsp::{PatternSlot, Step, StepMode};
-
-    /// A 0.1.0 state as the 0.1.0 build saved it (params trimmed): Rate 1/8
-    /// live; A/B with B active and the stored A snapshot at Rate 1/32
-    /// (normalized 1.0 of 3 variants); pattern C step 9 set to Stutter.
-    const STATE_010: &str = r#"{"fields":{"ab":"{\"active\":\"B\",\"stored\":[{\"params\":{\"ch_rate\":1.0,\"ch_slot\":0.0,\"ch_smooth\":0.5,\"d1_drive\":0.3,\"rv_mix\":0.4},\"patterns\":[0,1343229968,2852651008,4109431024]},{\"params\":{\"ch_rate\":0.5,\"ch_slot\":0.0,\"ch_smooth\":0.5,\"d1_drive\":0.3,\"rv_mix\":0.4},\"patterns\":[0,1343229968,2852651008,4109431024]}]}","patterns":"[0,1343229968,2852651008,4109431024]"},"params":{"ch_rate":{"string":"8th"},"ch_slot":{"string":"a"},"ch_smooth":{"f32":0.5},"d1_drive":{"f32":0.30000001192092896},"rv_freeze":{"bool":false},"rv_mix":{"f32":0.4000000059604645}},"version":"0.1.0"}"#;
 
     /// Restores the persisted fields (plain params are checked in the state).
     fn load(state: &PluginState) -> WallParams {

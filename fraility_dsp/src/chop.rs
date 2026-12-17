@@ -523,7 +523,6 @@ impl ChopSequencer {
     /// (and leaves `out` alone) when the gain is exactly 1 throughout.
     pub fn render_input_gate(&mut self, out: &mut [f32]) -> bool {
         self.snap_if_needed();
-        let depth = self.depth.value();
         let ring = self.ring_tail.value();
         let settled = self.ring_tail.is_settled()
             && ring == 0.0
@@ -533,11 +532,14 @@ impl ChopSequencer {
             return false;
         }
         let base = self.counter + self.input_lead;
+        // Copies tick in step with the ones `process_block` ticks later.
         let mut tail = self.ring_tail;
+        let mut depth_s = self.depth;
         let motion = self.motion;
         let mut any = false;
         for (i, g) in out.iter_mut().enumerate() {
             let r = tail.tick();
+            let depth = depth_s.tick();
             let t = self.targets_at(base + i as i64, r);
             let v = self.input_gain.tick(t.input, &motion);
             *g = 1.0 - depth + depth * v;

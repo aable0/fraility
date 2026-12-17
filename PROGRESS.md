@@ -153,6 +153,7 @@ No new host params, no GUI changes. Each fault has a regression test. "Old" numb
 - **Ring** moves the *gating* (Full Wall level, Silence, Swell, ratchet pulses) to the reverb input. The engine renders it with `ChopSequencer::render_input_gate` on the same clock, Dirt 2's latency ahead. Lag search on a neutral chain: 0 samples (6 with the lead removed).
 - Drop and the ring modes still swap at the output.
 - A silent step keeps the tail within 12 dB of the wall. Cut is exact silence. While frozen, Ring crossfades (30 ms) to Cut.
+- **Acceptance:** Breathing at 1/4 with 35 % glide over a held chord moves the output by 5–7.6 dB in Ring (depending on Size and reverb mix) and by 8.2 dB frozen (the full 100→40 % pattern), with no step-to-step jump.
 
 **Depth** blends with the untouched wall (0 % = bit-exact wall).
 
@@ -174,7 +175,7 @@ No new host params, no GUI changes. Each fault has a regression test. "Old" numb
 - `patterns` is converted to `steps`. A state with neither gets the 0.1.0 factory bank.
 - A/B snapshots now carry `version` (1) and `steps`. Older ones get the legacy values (normalized through the real params), re-normalized appended enums (`APPENDED_ENUMS`: `ch_rate` had 3 variants), and converted steps.
 - New state passes through unchanged.
-- **To extend:** add a row to `LEGACY_PARAMS`. If you append enum variants, add an `APPENDED_ENUMS` row and bump `ab::SNAPSHOT_VERSION`. Tested with a 0.1.0 state captured from the 0.1.0 build (A/B included).
+- **To extend:** add a row to `LEGACY_PARAMS`. If you append enum variants, add an `APPENDED_ENUMS` row and bump `ab::SNAPSHOT_VERSION`. Tested with `migrate::STATE_010`, a 0.1.0 state hand-edited from a capture of the 0.1.0 `WallParams` state shape (A/B included), both in `fraility_common` and through each plugin's own `filter_state`.
 
 **GUI** (minimal; the real UI is Part 5):
 - The step strip shows 8 colours and glyphs (W S T D U R P M), and a block's height shows its level. Click cycles through all 8 modes, painting changes only the mode, and Mutate keeps level, division, ratchet and chance.
@@ -190,6 +191,24 @@ No new host params, no GUI changes. Each fault has a regression test. "Old" numb
 - The pattern and step tests use the `Step` type.
 - The `patterns` key tests now check `steps`.
 - `freeze_on_an_empty_tank_arms_then_locks` is unchanged and passes.
+
+**Known limitations (part 2):**
+- **Old projects:** Stutter steps now capture forward, as the design mandates, so they sound different.
+- **After a transport reset** the ring is empty: a first Reverse or Smear step plays silence until there is audio before it.
+- **Stereo Offset dry-R alignment** reads the offset delay once per chunk, so it steps during the 10 ms offset fade.
+- **GUI reach:**
+  - No controls for Depth, Swing or Tail (host only).
+  - No per-step level, division, ratchet or chance editing, and no preset menu.
+  - Level patterns are reachable only through the new-instance bank (B Breathing, C Pulse).
+
+**For Parts 3–5:**
+- Any latency added between Reverb and Chop (the Texture stage) must go into both `wall_latency` and `chop.set_input_lead`.
+- The feed tag has 3 mode bits and 5 clip bits.
+- `Step` has bit 3 and bits 23–31 free.
+- To append enum variants:
+  - add an `APPENDED_ENUMS` row
+  - bump `SNAPSHOT_VERSION`
+  - use `segmented_mapped` in the GUI
 
 ## Commands
 ```sh

@@ -22,3 +22,6 @@ standalone = ["nih_plug/standalone"]
 name = "fraility_synth_standalone"
 path = "src/main.rs"
 required-features = ["standalone"]
+
+[dev-dependencies]
+serde_json.workspace = true
