@@ -609,3 +609,94 @@ fn a_forced_smaller_window_still_takes_input_where_it_is_drawn() {
     assert_eq!(rig.state.preset, Some("Porch Light"));
     assert_eq!(rig.state.menu, None);
 }
+
+/// Fault: Undo kept one stack for both A/B slots, so after switching to B
+/// it wrote A's state from before A's Mutate over B. Now each slot undoes
+/// only its own actions, and the preset name leaves with a switch or Undo.
+#[test]
+fn undo_stays_in_its_ab_slot() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let ab = reach.button("A|B").expect("A|B");
+    let a_cell = pos2(ab.left() + ab.width() * 0.25, ab.center().y);
+    let b_cell = pos2(ab.left() + ab.width() * 0.75, ab.center().y);
+    let mutate = reach.button("MUTATE").expect("mutate").center();
+    let undo = reach.button("UNDO").expect("undo").center();
+    let before = rig.params.wall.patterns.bits();
+
+    let mut ui = rig.ui();
+    h.click(mutate, &mut ui);
+    drop(ui);
+    let mutated = rig.params.wall.patterns.bits();
+    assert_ne!(mutated, before);
+    rig.state.preset = Some("Porch Light");
+
+    let mut ui = rig.ui();
+    h.click(b_cell, &mut ui);
+    drop(ui);
+    assert_eq!(rig.params.wall.ab.active(), AbSlot::B);
+    assert_eq!(rig.state.preset, None, "B is not the preset");
+    rig.recorder.take();
+    let mut ui = rig.ui();
+    h.click(undo, &mut ui);
+    drop(ui);
+    assert_eq!(rig.params.wall.patterns.bits(), mutated, "B keeps its state");
+    assert!(rig.recorder.take().is_empty(), "nothing to undo in B");
+    assert_eq!(rig.state.history.len(), 1);
+
+    let mut ui = rig.ui();
+    h.click(a_cell, &mut ui);
+    h.click(undo, &mut ui);
+    drop(ui);
+    assert_eq!(rig.params.wall.patterns.bits(), before, "A undoes its Mutate");
+    assert!(rig.state.history.is_empty());
+}
+
+/// Fault: a knob ends its host gesture only when egui sees the drag stop,
+/// so an editor closed mid-drag left the parameter "touched" in the host
+/// for good. The closing editor now ends it, exactly once.
+#[test]
+fn closing_mid_drag_ends_the_gesture_once() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let drive = reach.param("Dirt 1 Drive").expect("drive").center();
+    rig.recorder.take();
+    let mut ui = rig.ui();
+    h.move_to(drive);
+    h.frame(&mut ui);
+    h.button(drive, PointerButton::Primary, true);
+    h.frame(&mut ui);
+    for k in 1..4 {
+        h.move_to(drive - vec2(0.0, 6.0 * k as f32));
+        h.frame(&mut ui);
+    }
+    drop(ui);
+    let log = rig.recorder.take();
+    let ends = |log: &[Gesture]| log.iter().filter(|g| matches!(g, Gesture::End(_))).count();
+    assert!(matches!(log.first(), Some(Gesture::Begin(n)) if n == "Dirt 1 Drive"));
+    assert_eq!(ends(&log), 0, "still dragging");
+
+    // What the editor's window handle does when the host closes it.
+    rig.scale.end_open_gestures(&rig.recorder);
+    let log = rig.recorder.take();
+    assert!(matches!(log.as_slice(), [Gesture::End(n)] if n == "Dirt 1 Drive"));
+
+    // A late release (a frame that was already under way) does not end it
+    // twice.
+    let mut ui = rig.ui();
+    h.button(drive - vec2(0.0, 18.0), PointerButton::Primary, false);
+    h.frame(&mut ui);
+    h.frame(&mut ui);
+    drop(ui);
+    assert_eq!(ends(&rig.recorder.take()), 0);
+
+    // An ordinary drag still begins and ends once.
+    let mut ui = rig.ui();
+    h.drag(PointerButton::Primary, &vertical_path(drive, -6.0, 3), &mut ui);
+    drop(ui);
+    let log = rig.recorder.take();
+    assert_eq!(ends(&log), 1);
+    assert!(rig.scale.take_open_gestures().is_empty());
+}

@@ -286,6 +286,7 @@ pub fn draw(
     drop_source: impl FnOnce(&mut Ui),
 ) {
     state.frame = state.frame.wrapping_add(1);
+    super::widgets::track_gestures(ctx, spec.scale);
     let time = ctx.input(|i| i.time);
     let wall = spec.wall;
     let drive = 0.5 * (wall.dirt1.drive.value() + wall.dirt2.drive.value());
@@ -634,6 +635,8 @@ fn top_bar(
                 let target = if i == 0 { AbSlot::A } else { AbSlot::B };
                 if target != active {
                     wall.ab.switch_to(target, &store());
+                    // The other slot's state is not this preset.
+                    state.preset = None;
                 }
             }
             let from = wall.ab.active();
@@ -645,11 +648,12 @@ fn top_bar(
             {
                 wall.ab.copy(from, from.other(), &store());
             }
-            let undo = match state.history.len() {
+            let active = wall.ab.active();
+            let undo = match state.history.depth(active) {
                 0 => "UNDO".to_owned(),
                 n => format!("UNDO {n}"),
             };
-            let tip = match state.history.last_label() {
+            let tip = match state.history.last_label(active) {
                 Some(l) => format!(
                     "Undo {} (up to 16 steps: Mutate, presets, pattern loads)",
                     l.to_lowercase()
@@ -661,8 +665,14 @@ fn top_bar(
                 .on_hover_text(tip)
                 .clicked()
             {
-                if let Some(label) = state.history.undo(&store()) {
+                let restores = undoable_ids(spec);
+                if let Some(label) =
+                    state
+                        .history
+                        .undo(active, &store(), |id| restores.contains(&id))
+                {
                     state.notice = format!("UNDID {label}");
+                    state.preset = None;
                 }
             }
             ui.add_space(4.0);
@@ -681,7 +691,9 @@ fn top_bar(
                 .on_hover_text("Nudge the unlocked sections: circuits, drives, reverb, textures, EQ and a few steps. Only changes you can hear")
                 .clicked()
             {
-                state.history.record("MUTATE", &store());
+                state
+                    .history
+                    .record("MUTATE", wall.ab.active(), &store());
                 apply_mutation(wall, &store(), &state.mutate, seed_from_clock());
                 state.notice = "MUTATED".to_owned();
                 state.preset = None;
@@ -744,6 +756,23 @@ fn top_bar(
         paint_peak(&painter, led, *peak);
     }
     spilled.then(|| "TOP BAR".to_owned())
+}
+
+/// The params Undo puts back: everything a preset or Mutate can write (the
+/// wall and the plugin's preset extras). Others, such as the FX's Input
+/// Gain and Dry/Wet, keep what the user set since. Allocates (on click).
+fn undoable_ids(spec: &EditorSpec) -> Vec<&'static str> {
+    let any = FACTORY.first().map(|p| (p.voicing)());
+    let mut ids: Vec<&'static str> = spec
+        .wall
+        .targets(&spec.wall.engine_params())
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if let Some(v) = any {
+        ids.extend((spec.preset_extra)(&v).into_iter().map(|(id, _)| id));
+    }
+    ids
 }
 
 // ---------------------------------------------------------------------------
@@ -840,7 +869,11 @@ fn menus(
                 let s = store();
                 state
                     .history
-                    .record(&format!("PRESET {}", p.name.to_uppercase()), &s);
+                    .record(
+                        &format!("PRESET {}", p.name.to_uppercase()),
+                        wall.ab.active(),
+                        &s,
+                    );
                 let extra = (spec.preset_extra)(&(p.voicing)());
                 load_preset(p, wall, &s, &extra);
                 state.preset = Some(p.name);
@@ -874,7 +907,11 @@ fn menus(
                 let s = store();
                 state
                     .history
-                    .record(&format!("PATTERN {}", p.name.to_uppercase()), &s);
+                    .record(
+                        &format!("PATTERN {}", p.name.to_uppercase()),
+                        wall.ab.active(),
+                        &s,
+                    );
                 s.patterns().set_pattern(wall.active_slot(), &p.steps);
                 state.notice = format!("PATTERN {}", p.name.to_uppercase());
                 state.menu = None;

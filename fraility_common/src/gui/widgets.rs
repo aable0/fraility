@@ -193,6 +193,18 @@ fn set_snapped<P: Param>(setter: &ParamSetter, param: &P, normalized: f32) {
     }
 }
 
+const GESTURES_ID: &str = "fraility-open-gestures";
+
+/// Makes `scale` the record of open drag gestures for this frame (the
+/// editor calls it every frame; see `UiScale::gesture_opened`).
+pub fn track_gestures(ctx: &nih_plug_egui::egui::Context, scale: &super::UiScale) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(GESTURES_ID), scale.clone()));
+}
+
+fn gesture_tracker(ui: &Ui) -> Option<super::UiScale> {
+    ui.data(|d| d.get_temp::<super::UiScale>(Id::new(GESTURES_ID)))
+}
+
 /// One complete host gesture to a normalized value. The set is always sent
 /// (a reset to an unchanged default is a harmless no-op for the host).
 pub fn gesture<P: Param>(setter: &ParamSetter, param: &P, normalized: f32) {
@@ -612,6 +624,9 @@ pub fn knob<P: Param>(ui: &mut Ui, setter: &ParamSetter, param: &P, ctl: Ctl) ->
     }
     if response.drag_started() {
         setter.begin_set_parameter(param);
+        if let Some(scale) = gesture_tracker(ui) {
+            scale.gesture_opened(param.as_ptr());
+        }
         let start = param.unmodulated_normalized_value();
         ui.data_mut(|d| d.insert_temp(mem, start));
     }
@@ -626,7 +641,10 @@ pub fn knob<P: Param>(ui: &mut Ui, setter: &ParamSetter, param: &P, ctl: Ctl) ->
         }
     }
     if response.drag_stopped() {
-        setter.end_set_parameter(param);
+        // Unless the closing editor already ended it.
+        if gesture_tracker(ui).is_none_or(|s| s.gesture_closed(param.as_ptr())) {
+            setter.end_set_parameter(param);
+        }
         ui.data_mut(|d| d.remove::<f32>(mem));
     }
     if response.hovered() && !response.dragged() {

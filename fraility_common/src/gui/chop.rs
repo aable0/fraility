@@ -164,6 +164,13 @@ pub fn level_at(y: f32, top: f32, bottom: f32) -> u8 {
     ((1.0 - (y - top) / h).clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
+/// The bar for `level` (0..=100) in a step's level cell: level 100 fills
+/// it to the top, the inverse of [`level_at`]; a sliver stays at 0.
+pub fn level_bar(cell: Rect, level: u8) -> Rect {
+    let h = cell.height() * (f32::from(level.min(100)) / 100.0).max(0.03);
+    Rect::from_min_max(pos2(cell.left(), cell.bottom() - h), cell.max)
+}
+
 /// Sub-areas of the sequencer.
 #[derive(Debug, Clone, Copy)]
 pub struct SeqLayout {
@@ -176,16 +183,20 @@ pub struct SeqLayout {
 
 impl SeqLayout {
     pub const BRUSH_LABEL_W: f32 = 50.0;
+    /// Space between the mode row and the level bars.
+    pub const LEVEL_GAP: f32 = 6.0;
 
     pub fn new(area: Rect) -> Self {
         let row =
             |y: f32, h: f32| Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + h));
         let brushes = row(area.top(), SWITCH_H);
         let modes = row(brushes.bottom() + 6.0, 20.0);
+        // A clear gap of panel colour, so the mode block never reads as the
+        // unfilled top of a full level bar.
         let editor = row(area.bottom() - SWITCH_H, SWITCH_H);
         let numbers = row(editor.top() - 6.0 - 14.0, 14.0);
         let levels = Rect::from_min_max(
-            pos2(area.left(), modes.bottom() + 2.0),
+            pos2(area.left(), modes.bottom() + Self::LEVEL_GAP),
             pos2(
                 area.right(),
                 (numbers.top() - 2.0).max(modes.bottom() + 32.0),
@@ -620,11 +631,7 @@ fn paint_steps(
 
         // Level bar.
         if step.mode != StepMode::DeadSilence {
-            let h = level_cell.height() * step.gain().max(0.03);
-            let bar = Rect::from_min_max(
-                pos2(level_cell.left(), level_cell.bottom() - h),
-                level_cell.max,
-            );
+            let bar = level_bar(level_cell, step.level);
             let fill = if event { step_color(step.mode) } else { SAGE };
             painter.rect_filled(bar, 0.0, fill);
             if !event {
@@ -765,6 +772,27 @@ mod tests {
         assert_eq!(level_at(100.0, 0.0, 100.0), 0);
         assert_eq!(level_at(40.0, 0.0, 100.0), 60);
         assert_eq!(level_at(-30.0, 0.0, 100.0), 100);
+    }
+
+    /// Fault: the Full Wall mode block sat 2 px above the level bars, so a
+    /// step at 100 % looked like a bar with an unfilled band on top. A full
+    /// bar reaches the top of its cell, the inverse of `level_at`, and the
+    /// mode row stands clear of it.
+    #[test]
+    fn a_full_level_bar_fills_its_cell_below_a_clear_gap() {
+        let l = SeqLayout::new(Rect::from_min_size(pos2(10.0, 20.0), vec2(900.0, 160.0)));
+        assert!(l.levels.top() - l.modes.bottom() >= 6.0, "mode row clear of the bars");
+        assert!(l.levels.height() >= 32.0);
+        let cell = l.levels;
+        for level in [0, 1, 37, 50, 99, 100] {
+            let bar = level_bar(cell, level);
+            assert_eq!(bar.bottom(), cell.bottom());
+            if level >= 3 {
+                assert_eq!(level_at(bar.top(), cell.top(), cell.bottom()), level);
+            }
+        }
+        assert_eq!(level_bar(cell, 100).top(), cell.top());
+        assert_eq!(level_bar(cell, 200), level_bar(cell, 100));
     }
 
     #[test]

@@ -24,7 +24,7 @@ Two plugins, **Fraility Synth** (instrument) and **Fraility FX** (effect), share
   - What it touches: all five circuits, crush modes, reverb, textures, EQ and 2–4 steps.
   - Repeated presses settle around 4 events, because steps can return to Full Wall.
   - It skips changes that cannot be heard (`audible`).
-- **`history`:** 16 levels of undo over params and all four patterns, for Mutate, factory presets and pattern presets.
+- **`history`:** 16 levels of undo over params and all four patterns, for Mutate, factory presets and pattern presets. Undo is per A/B slot and leaves the FX's Input Gain, Dry/Wet and Sidechain alone.
 - **`presets`:** 18 factory presets (below), with `load_preset`. FX presets set wall params and patterns; synth presets also set synth params.
 - **`gui`:** the shared editor (below).
 
@@ -89,7 +89,7 @@ CARGO_TARGET_DIR=target/windows cargo xtask bundle -p fraility_synth -p fraility
 - **Standalone window size:** in the standalone, the nih-plug wrapper does not resize the embedded editor when a tiling window manager resizes the outer window, so the content is clipped rather than fitted. `fit` only acts when the egui window itself gets a different size. On small screens, pick 75 %.
 - **Scale on macOS:** on macOS the scale stays at 100 %, because the host owns the backing scale.
 - **Host dirty flag:** pattern edits and A/B switches are not params, so they do not mark the host project dirty (a nih-plug TODO). Touch any knob before saving.
-- **Freeze presets:** loading a Freeze preset over an already-frozen tank keeps the old chord until Freeze is toggled.
+- **Freeze presets:** loading a Freeze preset over an already-frozen tank (or over a still-ringing tail) keeps the old chord. To capture a new one, turn Freeze off, play the chord, and turn Freeze on. Turning Freeze on while the old tail still rings locks that tail. A fix needs a GUI-to-audio re-arm request and a short fade-out of the tank before it re-arms. A plain clear would click, and the request can arrive before the Freeze param does.
 - **nih-plug VST3 `setBusArrangements`** (pinned de42101, `wrapper.rs` line 744): `aux_input_start_idx` is inverted. This is why the synth has no sidechain.
   - On the FX, the aux channel count is never checked.
   - The upstream fix is `{ 1 } else { 0 }`.

@@ -22,13 +22,13 @@
 //! window) through an egui layer transform, which also maps the input.
 
 use nih_plug::params::persist::PersistentField;
-use nih_plug::prelude::{Editor, GuiContext, ParentWindowHandle};
+use nih_plug::prelude::{Editor, GuiContext, ParamPtr, ParentWindowHandle};
 use nih_plug_egui::egui::emath::TSTransform;
 use nih_plug_egui::egui::{vec2, Rect, Vec2};
 use nih_plug_egui::EguiState;
 use std::any::Any;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The window scales on offer, percent.
 pub const SCALES: [u32; 5] = [75, 100, 125, 150, 200];
@@ -58,6 +58,12 @@ struct ScaleInner {
     percent: AtomicU32,
     /// The scale the open window was created with.
     applied: AtomicU32,
+    /// Knob drags with an open host gesture (GUI threads only, never the
+    /// audio thread). Kept here because this is the one object both the
+    /// drawing code and [`ScaledEditor`] share: when the window closes
+    /// mid-drag, the editor ends them, so no host is left with a parameter
+    /// held "touched".
+    gestures: Mutex<Vec<ParamPtr>>,
 }
 
 /// The persisted window scale (`#[persist = "ui-scale"]`); clones share
@@ -70,6 +76,7 @@ impl Default for UiScale {
         Self(Arc::new(ScaleInner {
             percent: AtomicU32::new(DEFAULT_SCALE),
             applied: AtomicU32::new(DEFAULT_SCALE),
+            gestures: Mutex::new(Vec::new()),
         }))
     }
 }
@@ -99,6 +106,56 @@ impl UiScale {
     /// Whether a chosen scale waits for the editor to reopen.
     pub fn pending(&self) -> bool {
         self.percent() != self.applied()
+    }
+
+    fn gestures(&self) -> std::sync::MutexGuard<'_, Vec<ParamPtr>> {
+        self.0.gestures.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A drag opened a host gesture on `param`.
+    pub fn gesture_opened(&self, param: ParamPtr) {
+        let mut g = self.gestures();
+        if !g.contains(&param) {
+            g.push(param);
+        }
+    }
+
+    /// The drag on `param` ended; `true` if the caller should send the end
+    /// (`false` if the closing editor already did).
+    pub fn gesture_closed(&self, param: ParamPtr) -> bool {
+        let mut g = self.gestures();
+        let open = g.iter().position(|p| *p == param);
+        open.map(|i| g.swap_remove(i)).is_some()
+    }
+
+    /// Takes every gesture still open.
+    pub fn take_open_gestures(&self) -> Vec<ParamPtr> {
+        std::mem::take(&mut *self.gestures())
+    }
+
+    /// Ends every gesture still open through `context` (the editor closed
+    /// mid-drag).
+    pub fn end_open_gestures(&self, context: &dyn GuiContext) {
+        for param in self.take_open_gestures() {
+            // SAFETY: the pointer came from the plugin's live params, which
+            // outlive the editor; `context` is the editor's own.
+            unsafe { context.raw_end_set_parameter(param) };
+        }
+    }
+}
+
+/// The window handle [`ScaledEditor::spawn`] returns: closing it closes the
+/// window, then ends any host gesture a drag left open.
+struct ScaledWindow {
+    inner: Option<Box<dyn Any + Send>>,
+    scale: UiScale,
+    context: Arc<dyn GuiContext>,
+}
+
+impl Drop for ScaledWindow {
+    fn drop(&mut self) {
+        drop(self.inner.take());
+        self.scale.end_open_gestures(&*self.context);
     }
 }
 
@@ -168,7 +225,13 @@ impl Editor for ScaledEditor {
         #[cfg(not(target_os = "macos"))]
         self.inner
             .set_scale_factor(self.host() * percent as f32 / 100.0);
-        self.inner.spawn(parent, context)
+        // Nothing can be open from an earlier window (it ended its own).
+        self.scale.take_open_gestures();
+        Box::new(ScaledWindow {
+            inner: Some(self.inner.spawn(parent, context.clone())),
+            scale: self.scale.clone(),
+            context,
+        })
     }
 
     fn size(&self) -> (u32, u32) {

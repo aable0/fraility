@@ -119,7 +119,7 @@ Master output spatializer and safety stage with an explicit **Active / Bypass** 
 ## 4. Workflow & Global Controls
 - **A/B State Compare:** Top-bar toggle switching between State A and State B, plus a `Copy A -> B` / `B -> A` button so users can test destructive edits without losing a mix-ready sweet spot.
 - **Mutate Button:** Applies constrained, musical randomization within safe guardrails: Dirt 1/2 circuits (all five) and crush modes, drives, reverb size/tone/sway/shimmer, Texture amounts and bed, Sculpt EQ cuts and mid frequency, and 2–4 steps of the active Chop pattern (events or a return to `Full Wall`, so repeated presses keep the pattern balanced). An **Amount** (0–100 %, default 50 %) scales every move; **locks** keep Dirt 1, Reverb, Texture, Sculpt, Dirt 2 or Chop untouched. Changes that cannot be heard in the current state (e.g. a circuit while Mix is 0) are skipped.
-- **Undo:** Mutate, factory presets and pattern presets are undoable (16 levels, params and all four patterns).
+- **Undo:** Mutate, factory presets and pattern presets are undoable (16 levels, params and all four patterns). Each step belongs to the A/B slot it was made in, and Undo reverts only the active slot's own steps. Undo puts back only what presets and Mutate can write: the FX's Input Gain, Dry/Wet and Sidechain keep their current values.
 - **Factory Presets:** 18 presets in three groups (Drones, Walls, Glitches) stored as data in `fraility_common`. Both plugins load the wall params and all four patterns; the synth also loads its source params. Freeze presets rely on the armed Freeze filling from the first chord after loading.
 
 ---
