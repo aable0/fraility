@@ -28,6 +28,30 @@ struct Clip {
     params: Box<dyn Fn(f32) -> EngineParams>,
     /// Chord held over `[start, end)` seconds, re-struck at each start.
     chords: Vec<(f32, f32, [u8; 5])>,
+    extra: Extra,
+}
+
+/// Synth Sub level and an optional kick: fed to the sidechain, and mixed
+/// into the clip (delayed like a host's latency compensation would).
+#[derive(Clone, Copy)]
+struct Extra {
+    sub: f32,
+    kick: bool,
+}
+
+impl Extra {
+    const NONE: Self = Self {
+        sub: 0.0,
+        kick: false,
+    };
+}
+
+/// A 55 Hz kick on every beat at `BPM`, `t` in seconds.
+fn kick(t: f32) -> f32 {
+    let beat = 60.0 / BPM as f32;
+    let k = t.rem_euclid(beat);
+    let f = 55.0 + 90.0 * (-k * 40.0).exp();
+    0.45 * (-k * 9.0).exp() * (std::f32::consts::TAU * f * k).sin()
 }
 
 fn base() -> EngineParams {
@@ -70,6 +94,7 @@ fn clips() -> Vec<Clip> {
             seconds: 12.0,
             params: Box::new(frozen),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "02_frozen_grain_cloud",
@@ -77,6 +102,7 @@ fn clips() -> Vec<Clip> {
             seconds: 14.0,
             params: tx(|t| t.grain = 0.7),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "03_frozen_grain_glitter",
@@ -91,6 +117,7 @@ fn clips() -> Vec<Clip> {
                 t.grain_reverse = 0.1;
             }),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "04_frozen_reversed_fog",
@@ -105,6 +132,7 @@ fn clips() -> Vec<Clip> {
                 t.blur = 0.4;
             }),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "05_frozen_tape_wow_age",
@@ -115,6 +143,7 @@ fn clips() -> Vec<Clip> {
                 t.age = 0.7;
             }),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "06_frozen_blur_drift",
@@ -126,6 +155,7 @@ fn clips() -> Vec<Clip> {
                 t.drift_speed = 0.75;
             }),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "07_noise_beds_vinyl_rain_radio_air",
@@ -138,6 +168,7 @@ fn clips() -> Vec<Clip> {
                 p
             }),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "08_tuned_bed_on_played_chords",
@@ -151,6 +182,7 @@ fn clips() -> Vec<Clip> {
                 p
             }),
             chords: vec![(0.0, 3.5, CHORD), (4.0, 7.5, CHORD2)],
+            extra: Extra::NONE,
         },
         Clip {
             name: "09_drone_breathing_sequencer",
@@ -167,6 +199,7 @@ fn clips() -> Vec<Clip> {
                 p
             }),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "10_drone_tide_blur_air",
@@ -184,6 +217,7 @@ fn clips() -> Vec<Clip> {
                 p
             }),
             chords: held(3.0),
+            extra: Extra::NONE,
         },
         Clip {
             name: "11_broken_tape_sequence",
@@ -200,6 +234,7 @@ fn clips() -> Vec<Clip> {
                 p
             }),
             chords: vec![(0.0, 11.0, CHORD)],
+            extra: Extra::NONE,
         },
         Clip {
             name: "12_glitch_fill_grain_pitch",
@@ -216,6 +251,91 @@ fn clips() -> Vec<Clip> {
                 p
             }),
             chords: vec![(0.0, 11.0, CHORD)],
+            extra: Extra::NONE,
+        },
+        Clip {
+            name: "13_wavefold_then_octave_fuzz",
+            note: "Dirt 1 Wavefold (0-6 s) then Octave Fuzz (6-12 s), drive 70 %, Size 0.7",
+            seconds: 12.0,
+            params: Box::new(|t| {
+                let mut p = base();
+                p.dirt1.analog_mode = if t < 6.0 {
+                    AnalogMode::Wavefold
+                } else {
+                    AnalogMode::OctaveFuzz
+                };
+                p.dirt1.drive = 0.7;
+                p.dirt1.mix = 1.0;
+                p
+            }),
+            chords: vec![(0.0, 2.8, CHORD), (3.0, 5.8, CHORD2), (6.0, 8.8, CHORD), (9.0, 11.5, CHORD2)],
+            extra: Extra::NONE,
+        },
+        Clip {
+            name: "14_shimmer_bloom_then_freeze",
+            note: "Shimmer 70 %: the octave-up bloom grows, Freeze at 4 s holds it",
+            seconds: 12.0,
+            params: Box::new(|t| {
+                let mut p = base();
+                p.reverb.shimmer = 0.7;
+                p.reverb.mix = 0.7;
+                p.reverb.freeze = t >= 4.0;
+                p
+            }),
+            chords: vec![(0.0, 3.0, CHORD)],
+            extra: Extra::NONE,
+        },
+        Clip {
+            name: "15_play_over_frozen_breathing",
+            note: "frozen chord under Breathing at 1/4 (Ring), new chords played over it (Play Over)",
+            seconds: 16.0,
+            params: Box::new(|t| {
+                let mut p = frozen(t);
+                p.reverb.play_over = true;
+                p.chop.patterns[0] = preset("Breathing");
+                p.chop.rate = ChopRate::Quarter;
+                p.chop.glide = 0.6;
+                p.chop.tail = ChopTail::Ring;
+                p
+            }),
+            chords: vec![
+                (0.0, 2.4, CHORD),
+                (5.0, 7.0, [65, 69, 72, 76, 79]),
+                (9.0, 11.0, [64, 67, 71, 74, 76]),
+            ],
+            extra: Extra::NONE,
+        },
+        Clip {
+            name: "16_room_size_sweep",
+            note: "Size swept 0.6 -> 0 -> 0.6 over chord stabs: hall to small room and back",
+            seconds: 12.0,
+            params: Box::new(|t| {
+                let mut p = base();
+                p.reverb.size = 0.6 * (1.0 - (t / 12.0 * std::f32::consts::TAU).sin().abs());
+                p.reverb.mix = 0.6;
+                p
+            }),
+            chords: (0..12)
+                .map(|i| (i as f32, i as f32 + 0.4, if i % 2 == 0 { CHORD } else { CHORD2 }))
+                .collect(),
+            extra: Extra::NONE,
+        },
+        Clip {
+            name: "17_sub_and_sidechain_kick",
+            note: "Sub 60 % under the wall at 1/8 Pulse; a kick on the sidechain (100 %) opens the pocket",
+            seconds: 12.0,
+            params: Box::new(|_| {
+                let mut p = base();
+                p.chop.patterns[0] = preset("Pulse");
+                p.chop.rate = ChopRate::Eighth;
+                p.pocket.sidechain = 1.0;
+                p
+            }),
+            chords: vec![(0.0, 5.8, CHORD), (6.0, 11.5, CHORD2)],
+            extra: Extra {
+                sub: 0.6,
+                kick: true,
+            },
         },
     ]
 }
@@ -233,11 +353,20 @@ struct Check {
 fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
     let mut synth = SynthSource::new();
     synth.initialize(SR, BLOCK);
-    synth.set_params(&SynthParams::default());
+    let synth_params = SynthParams {
+        sub_level: clip.extra.sub,
+        ..SynthParams::default()
+    };
+    synth.set_params(&synth_params);
     let mut engine = WallEngine::new();
     engine.initialize(SR, BLOCK);
     let n = (clip.seconds * SR) as usize;
     let (mut out_l, mut out_r) = (vec![0.0; n], vec![0.0; n]);
+    // The kick track: sidechain now, heard `lat` samples later (PDC).
+    let lat = engine.latency_samples() as usize;
+    let kick_track: Vec<f32> = (0..n)
+        .map(|i| if clip.extra.kick { kick(i as f32 / SR) } else { 0.0 })
+        .collect();
     let mut pos = 0;
     let mut on: Option<[u8; 5]> = None;
     while pos < n {
@@ -264,7 +393,10 @@ fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
             drop_tap: Some(synth.drop_tap(synth::DropSource::DrySynth, len)),
             notes: HeldNotes::from_notes(synth.sounding_notes(), 0),
             sub: Some(synth.sub_bus(len)),
-            sidechain: None,
+            sidechain: clip
+                .extra
+                .kick
+                .then(|| (&kick_track[pos..pos + len], &kick_track[pos..pos + len])),
         };
         let beats = pos as f64 * BPM / 60.0 / f64::from(SR);
         engine.process_block_with(
@@ -281,6 +413,12 @@ fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
             &Transport::playing_at(BPM, beats),
         );
         pos += len;
+    }
+    if clip.extra.kick {
+        for (i, (l, r)) in out_l.iter_mut().zip(out_r.iter_mut()).enumerate().skip(lat) {
+            *l += kick_track[i - lat];
+            *r += kick_track[i - lat];
+        }
     }
     (out_l, out_r)
 }
