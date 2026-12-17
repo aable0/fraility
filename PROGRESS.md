@@ -6,7 +6,7 @@ Two plugins, **Fraility Synth** (instrument) and **Fraility FX** (effect), share
 
 ### DSP (`fraility_dsp`, no dependencies)
 - **Signal chain:** Dirt 1 → Lush Reverb → Texture → Sculpt EQ → Dirt 2 → Chop Sequencer → Mix Pocket (always-on −0.3 dBFS limiter with a 1.5 ms lookahead, reported as latency).
-- **Dirt:** five analog circuits (Overdrive, Shoegaze Fuzz, Amp Sag, Wavefold, Octave Fuzz; the last two 4x oversampled), three digital modes (Hard Clip, Bitcrush, SRR) and Stereo Offset.
+- **Dirt:** five analog circuits (Overdrive, Shoegaze Fuzz, Amp Sag, Wavefold, Octave Fuzz; all 4x oversampled), three digital modes (Hard Clip, Bitcrush, SRR) and Stereo Offset.
 - **Reverb:** 8-line FDN; Size below 0.4 gives real rooms. Sway, Shimmer (octave-up bloom), lossless Freeze (armed over silence) and Play Over (a second live tank while frozen).
 - **Texture:** grain cloud (size, density, pitch, reverse, spread), tape (Wow, Age), Blur, Drift and noise beds (Vinyl, Rain, Radio, Air, Tuned). Zero latency, deterministic.
 - **Chop Sequencer:** 4 patterns of 16 packed steps.
@@ -42,7 +42,6 @@ Two plugins, **Fraility Synth** (instrument) and **Fraility FX** (effect), share
 - **Legibility:**
   - Every text colour pair is tested at 4.5:1 or better; captions are 10 px or more.
   - The grain is visible at default drive (alpha 0.22 + 0.3 × drive).
-- **Screenshots:** `target/scratch/fraility_synth.png` and `target/scratch/fraility_fx.png` (100 %, standalone). They predate the wider gap between the step mode row and the level bars, which has not been seen on screen yet.
 
 ### Factory presets (render: `target/demos/presets/`)
 - **Drones:** Porch Light, Low Tide, Glitter Under Glass, Tape Memory, Fog Choir, Shimmer Rise.
