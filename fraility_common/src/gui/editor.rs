@@ -496,7 +496,14 @@ fn top_bar(
 fn dirt_body(ui: &mut Ui, setter: &ParamSetter, d: &DirtGroup) {
     let w = ui.available_width();
     labeled(ui, "ANALOG DRIVE", |ui| {
-        segmented(ui, setter, &d.analog, &["OD", "FUZZ", "SAG"], w, AMBER);
+        segmented(
+            ui,
+            setter,
+            &d.analog,
+            &["OD", "FUZZ", "SAG", "FOLD", "OCT"],
+            w,
+            AMBER,
+        );
     });
     row(ui, |ui| {
         knob(ui, setter, &d.drive, "DRIVE", AMBER);

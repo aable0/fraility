@@ -25,6 +25,13 @@ pub enum AnalogChoice {
     #[id = "sag"]
     #[name = "Amp Sag"]
     AmpSag,
+    // Appended in 0.2.0: never reorder, A/B snapshots store the index.
+    #[id = "fold"]
+    #[name = "Wavefold"]
+    Wavefold,
+    #[id = "octave"]
+    #[name = "Octave Fuzz"]
+    OctaveFuzz,
 }
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +124,7 @@ macro_rules! mirror {
     };
 }
 
-mirror!(AnalogChoice <=> AnalogMode { Overdrive, ShoegazeFuzz, AmpSag });
+mirror!(AnalogChoice <=> AnalogMode { Overdrive, ShoegazeFuzz, AmpSag, Wavefold, OctaveFuzz });
 mirror!(DigitalChoice <=> DigitalMode { HardClip, Bitcrush, SampleRateReduction });
 mirror!(RateChoice <=> ChopRate { Eighth, Sixteenth, ThirtySecond, Quarter, Half, Bar, TwoBars });
 mirror!(TailChoice <=> ChopTail { Cut, Ring });

@@ -42,10 +42,17 @@ const OS_FACTOR: f32 = 4.0;
 const OD_GAIN_DB: f32 = 30.0;
 const FUZZ_GAIN_DB: f32 = 40.0;
 const SAG_GAIN_DB: f32 = 30.0;
+const FOLD_GAIN_DB: f32 = 30.0;
+const OCT_GAIN_DB: f32 = 32.0;
 /// Loudness compensation `(k, G)` per circuit (see the module docs).
 const OD_COMP: (f32, f32) = (1.0, 8.0);
 const FUZZ_COMP: (f32, f32) = (1.576, 7.0);
 const SAG_COMP: (f32, f32) = (0.77, 2.2);
+const FOLD_COMP: (f32, f32) = (1.0, 5.6);
+const OCT_COMP: (f32, f32) = (0.6, 7.0);
+/// Corner of the Octave Fuzz rectifier: `sqrt(x^2 + e^2) - e` is `|x|`
+/// with the kink rounded off (fewer high harmonics to alias).
+const OCT_CORNER: f32 = 0.004;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct DcBlocker {
@@ -70,6 +77,11 @@ struct AnalogState {
     fuzz_lp1: f32,
     fuzz_lp2: f32,
     sag_env: f32,
+    fold_lp1: f32,
+    fold_lp2: f32,
+    /// Octave Fuzz: running mean of the rectified signal, output lowpass.
+    oct_dc: f32,
+    oct_lp: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -92,6 +104,14 @@ impl ChannelState {
                 self.an.fuzz_lp2 = 0.0;
             }
             AnalogMode::AmpSag => self.an.sag_env = 0.0,
+            AnalogMode::Wavefold => {
+                self.an.fold_lp1 = 0.0;
+                self.an.fold_lp2 = 0.0;
+            }
+            AnalogMode::OctaveFuzz => {
+                self.an.oct_dc = 0.0;
+                self.an.oct_lp = 0.0;
+            }
         }
     }
 
@@ -113,6 +133,9 @@ struct Coeffs {
     fuzz_lp: f32,
     sag_attack: f32,
     sag_release: f32,
+    fold_lp: f32,
+    oct_dc: f32,
+    oct_lp: f32,
     /// At the base rate.
     dc_r: f32,
     /// `400 Hz / sample_rate`, the lowest Sample-Rate Reduction ratio.
@@ -128,6 +151,9 @@ impl Coeffs {
             fuzz_lp: lowpass_coeff(5_000.0, os),
             sag_attack: crate::util::time_coeff(4.0, os),
             sag_release: crate::util::time_coeff(160.0, os),
+            fold_lp: lowpass_coeff(7_000.0, os),
+            oct_dc: lowpass_coeff(20.0, os),
+            oct_lp: lowpass_coeff(4_500.0, os),
             dc_r: 1.0 - TAU * 12.0 / sr,
             srr_min_ratio: (400.0 / sr).min(1.0),
             crush_release: crate::util::time_coeff(CRUSH_RELEASE_MS, sr),
@@ -155,6 +181,10 @@ struct Controls {
     fuzz_comp: f32,
     sag_gain: f32,
     sag_comp: f32,
+    fold_gain: f32,
+    fold_comp: f32,
+    oct_gain: f32,
+    oct_comp: f32,
     clip_ceiling: f32,
     clip_makeup: f32,
     crush_levels: f32,
@@ -368,6 +398,10 @@ impl Dirt {
             fuzz_comp: 0.0,
             sag_gain: 0.0,
             sag_comp: 0.0,
+            fold_gain: 0.0,
+            fold_comp: 0.0,
+            oct_gain: 0.0,
+            oct_comp: 0.0,
             clip_ceiling,
             clip_makeup: clip_ceiling.powf(-0.6),
             crush_levels: (2.0_f32.powf(bits - 1.0) - 1.0).max(1.0),
@@ -388,6 +422,14 @@ impl Dirt {
                     AnalogMode::AmpSag => {
                         ctl.sag_gain = db_to_gain(SAG_GAIN_DB * drive);
                         ctl.sag_comp = loudness_comp(ctl.sag_gain, SAG_COMP);
+                    }
+                    AnalogMode::Wavefold => {
+                        ctl.fold_gain = db_to_gain(FOLD_GAIN_DB * drive);
+                        ctl.fold_comp = loudness_comp(ctl.fold_gain, FOLD_COMP);
+                    }
+                    AnalogMode::OctaveFuzz => {
+                        ctl.oct_gain = db_to_gain(OCT_GAIN_DB * drive);
+                        ctl.oct_comp = loudness_comp(ctl.oct_gain, OCT_COMP);
                     }
                 }
             }
@@ -508,6 +550,28 @@ fn analog(
             };
             y * ctl.sag_comp
         }
+        AnalogMode::Wavefold => {
+            // A sine folder: past full scale the wave folds back on itself
+            // (more folds with more drive), then a gentle two-pole lowpass
+            // takes the glassy top off (and keeps the folds from aliasing).
+            let b = 0.12 * drive + bias;
+            let y = (ctl.fold_gain * x + b).sin() - b.sin();
+            s.fold_lp1 = flush_denormal(y + c.fold_lp * (s.fold_lp1 - y));
+            s.fold_lp2 = flush_denormal(s.fold_lp1 + c.fold_lp * (s.fold_lp2 - s.fold_lp1));
+            s.fold_lp2 * ctl.fold_comp
+        }
+        AnalogMode::OctaveFuzz => {
+            // Rounded full-wave rectifier (exactly 0 at 0): the octave up.
+            let x2 = x * x;
+            let r = x2 / ((x2 + OCT_CORNER * OCT_CORNER).sqrt() + OCT_CORNER);
+            // Its running mean is removed, so the fuzz sees a centred wave.
+            s.oct_dc = flush_denormal(r + c.oct_dc * (s.oct_dc - r));
+            let e = r - s.oct_dc + 0.2 * x;
+            let b = 0.08 + bias;
+            let y = (ctl.oct_gain * e + b).tanh() - b.tanh();
+            s.oct_lp = flush_denormal(y + c.oct_lp * (s.oct_lp - y));
+            s.oct_lp * ctl.oct_comp
+        }
     }
 }
 
@@ -557,11 +621,7 @@ mod tests {
     use super::*;
     use crate::test_util::{Noise, SR};
 
-    const ANALOG: [AnalogMode; 3] = [
-        AnalogMode::Overdrive,
-        AnalogMode::ShoegazeFuzz,
-        AnalogMode::AmpSag,
-    ];
+    const ANALOG: [AnalogMode; 5] = AnalogMode::ALL;
     const DIGITAL: [DigitalMode; 3] = [
         DigitalMode::HardClip,
         DigitalMode::Bitcrush,
@@ -803,11 +863,7 @@ mod fault_tests {
         }
     }
 
-    const ANALOG: [AnalogMode; 3] = [
-        AnalogMode::Overdrive,
-        AnalogMode::ShoegazeFuzz,
-        AnalogMode::AmpSag,
-    ];
+    const ANALOG: [AnalogMode; 5] = AnalogMode::ALL;
 
     fn analog_at(mode: AnalogMode, drive: f32) -> DirtParams {
         DirtParams {
@@ -832,6 +888,7 @@ mod fault_tests {
                 d.process_block(&mut l, &mut r);
                 for out in [l, r] {
                     let db = measure::inharmonic_db(&out, 1_245);
+                    eprintln!("{mode:?} offset {stereo_offset}: {db:.1} dB");
                     assert!(db <= -50.0, "{mode:?} offset {stereo_offset}: {db:.1} dB");
                 }
             }
@@ -884,6 +941,41 @@ mod fault_tests {
         assert!(thd[1] < thd[4] - 10.0, "saturated by 25 %: {thd:?}");
     }
 
+    /// Harmonic profile (dB of each of the first 8 harmonics over their sum)
+    /// of a 240 Hz sine at -18 dBFS RMS.
+    fn profile(mode: AnalogMode, drive: f32) -> Vec<f32> {
+        let src = sine(240.0, 0.177, (1.25 * SR) as usize);
+        let h = measure::harmonics(&measure::run(analog_at(mode, drive), &src), 240);
+        let sum: f64 = h.iter().take(8).sum();
+        h.iter()
+            .take(8)
+            .map(|p| (10.0 * (p / sum).max(1e-9).log10()) as f32)
+            .collect()
+    }
+
+    /// The appended circuits each have their own character: Octave Fuzz puts
+    /// the octave above the note, Wavefold moves the energy up into higher
+    /// odd harmonics as it folds, and every pair of circuits differs.
+    #[test]
+    fn every_circuit_has_its_own_character() {
+        let oct = profile(AnalogMode::OctaveFuzz, 0.5);
+        assert!(oct[1] > oct[0] + 3.0, "octave fuzz: {oct:?}");
+        let fold = profile(AnalogMode::Wavefold, 1.0);
+        let upper: f32 = fold.iter().skip(2).map(|v| 10.0_f32.powf(v / 10.0)).sum();
+        assert!(upper > 10.0_f32.powf(fold[0] / 10.0), "wavefold at 100 %: {fold:?}");
+        for drive in [0.5, 1.0] {
+            let all: Vec<Vec<f32>> = ANALOG.iter().map(|m| profile(*m, drive)).collect();
+            for (i, a) in all.iter().enumerate() {
+                for (j, b) in all.iter().enumerate().skip(i + 1) {
+                    let d = (a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / 8.0)
+                        .sqrt();
+                    eprintln!("drive {drive}: {:?} vs {:?}: {d:.1} dB", ANALOG[i], ANALOG[j]);
+                    assert!(d > 3.0, "{:?} vs {:?} at {drive}: {d:.1} dB", ANALOG[i], ANALOG[j]);
+                }
+            }
+        }
+    }
+
     /// Fault 3: 2-bit crush of a quiet note stays audible and stays crushed.
     #[test]
     fn full_bitcrush_keeps_quiet_signals_audible() {
@@ -928,6 +1020,11 @@ pub(crate) mod measure {
         let (total, harm) = harmonic_powers(y, f0);
         let harm: f64 = harm.iter().sum();
         (10.0 * ((total - harm).max(1e-30) / total).log10()) as f32
+    }
+
+    /// Power of each harmonic below Nyquist (last `SR` samples).
+    pub fn harmonics(y: &[f32], f0: usize) -> Vec<f64> {
+        harmonic_powers(y, f0).1
     }
 
     /// Total harmonic distortion (dB, harmonics 2+ over the fundamental).

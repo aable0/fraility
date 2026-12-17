@@ -18,6 +18,22 @@ pub enum AnalogMode {
     ShoegazeFuzz,
     /// Starved, spongy, blown-out speaker collapse.
     AmpSag,
+    // Appended in 0.2.0: never reorder (A/B snapshots store the index).
+    /// Sine wavefolder: the wave folds back over itself, hollow and metallic.
+    Wavefold,
+    /// Octave-up fuzz: a full-wave rectifier before the fuzz, so the
+    /// octave above rings over a ripping, gated tone.
+    OctaveFuzz,
+}
+
+impl AnalogMode {
+    pub const ALL: [Self; 5] = [
+        Self::Overdrive,
+        Self::ShoegazeFuzz,
+        Self::AmpSag,
+        Self::Wavefold,
+        Self::OctaveFuzz,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

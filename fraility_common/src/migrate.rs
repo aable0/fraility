@@ -68,11 +68,24 @@ pub struct AppendedEnum {
     pub before_snapshot: u32,
 }
 
-pub const APPENDED_ENUMS: &[AppendedEnum] = &[AppendedEnum {
-    id: ids::CH_RATE,
-    old_variants: 3,
-    before_snapshot: 1,
-}];
+pub const APPENDED_ENUMS: &[AppendedEnum] = &[
+    AppendedEnum {
+        id: ids::CH_RATE,
+        old_variants: 3,
+        before_snapshot: 1,
+    },
+    // Wavefold and Octave Fuzz (snapshot version 3).
+    AppendedEnum {
+        id: ids::D1_ANALOG,
+        old_variants: 3,
+        before_snapshot: 3,
+    },
+    AppendedEnum {
+        id: ids::D2_ANALOG,
+        old_variants: 3,
+        before_snapshot: 3,
+    },
+];
 
 /// The persisted key of the step bank, and the 0.1.0 key it replaces.
 pub const STEPS_KEY: &str = "steps";
@@ -213,7 +226,7 @@ pub const STATE_010: &str = r#"{"fields":{"ab":"{\"active\":\"B\",\"stored\":[{\
 mod tests {
     use super::*;
     use crate::ab::{AbSlot, AbSlots};
-    use crate::wall::{BedChoice, RateChoice, TailChoice, WallParams};
+    use crate::wall::{AnalogChoice, BedChoice, RateChoice, TailChoice, WallParams};
     use fraility_dsp::{PatternSlot, Step, StepMode};
 
     /// Restores the persisted fields (plain params are checked in the state).
@@ -350,6 +363,42 @@ mod tests {
         assert_eq!(a.params[ids::TX_GRAIN], 0.0);
         assert_eq!(a.params[ids::DRIFT_AMT], 0.0);
         assert!(a.params.contains_key(ids::TX_GSIZE) && a.params.contains_key(ids::TX_BED));
+    }
+
+    /// A version 2 snapshot (three analog circuits) keeps its circuit:
+    /// Fuzz was 0.5 and Sag 1.0 of three variants, now 0.25 and 0.5 of five.
+    #[test]
+    fn version_2_snapshots_keep_their_circuits() {
+        use crate::ab::Snapshot;
+        let w = WallParams::default();
+        let snap = Snapshot {
+            version: 2,
+            params: [
+                (ids::D1_ANALOG.to_owned(), 1.0),
+                (ids::D2_ANALOG.to_owned(), 0.5),
+                (ids::TX_GRAIN.to_owned(), 0.3),
+            ]
+            .into_iter()
+            .collect(),
+            steps: Default::default(),
+        };
+        let slots = AbSlots {
+            active: AbSlot::B,
+            stored: [Some(snap), None],
+        };
+        let mut state: PluginState = serde_json::from_str(STATE_010).unwrap();
+        state.version = "0.2.0".into();
+        state.fields = w.serialize_fields();
+        state
+            .fields
+            .insert(AB_KEY.into(), serde_json::to_string(&slots).unwrap());
+        migrate_state(&mut state, &WallParams::default());
+        let a = load(&state).ab.slots().stored[0].clone().unwrap();
+        assert_eq!(a.version, SNAPSHOT_VERSION);
+        let n = |c: AnalogChoice| w.dirt1.analog.preview_normalized(c);
+        assert_eq!(a.params[ids::D1_ANALOG], n(AnalogChoice::AmpSag));
+        assert_eq!(a.params[ids::D2_ANALOG], n(AnalogChoice::ShoegazeFuzz));
+        assert_eq!(a.params[ids::TX_GRAIN], 0.3);
     }
 
     #[test]

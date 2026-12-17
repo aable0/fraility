@@ -565,6 +565,6 @@ mod tests {
         assert!(state.fields.contains_key("steps") && !state.fields.contains_key("patterns"));
         assert_eq!(p("tx_grain"), "F32(0.0)");
         assert_eq!(p("tx_bed"), r#"String("vinyl")"#);
-        assert!(state.fields["ab"].contains("\"version\":2"));
+        assert!(state.fields["ab"].contains("\"version\":3"));
     }
 }

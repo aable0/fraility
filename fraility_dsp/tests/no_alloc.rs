@@ -39,11 +39,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-const ANALOG: [AnalogMode; 3] = [
-    AnalogMode::Overdrive,
-    AnalogMode::ShoegazeFuzz,
-    AnalogMode::AmpSag,
-];
+const ANALOG: [AnalogMode; 5] = AnalogMode::ALL;
 const DIGITAL: [DigitalMode; 3] = [
     DigitalMode::HardClip,
     DigitalMode::Bitcrush,
@@ -64,12 +60,12 @@ fn main() {
     let param_sets: Vec<EngineParams> = (0..24)
         .map(|i| {
             let mut p = EngineParams::default();
-            p.dirt1.analog_mode = ANALOG[i % 3];
+            p.dirt1.analog_mode = ANALOG[i % 5];
             p.dirt1.digital_mode = DIGITAL[(i / 3) % 3];
             p.dirt1.drive = (i % 5) as f32 / 4.0;
             p.dirt1.crush = (i % 4) as f32 / 3.0;
             p.dirt1.stereo_offset = i % 2 == 0;
-            p.dirt2.analog_mode = ANALOG[(i + 1) % 3];
+            p.dirt2.analog_mode = ANALOG[(i + 1) % 5];
             p.dirt2.digital_mode = DIGITAL[(i + 2) % 3];
             p.dirt2.drive = 1.0;
             p.dirt2.crush = 0.7;
