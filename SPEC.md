@@ -118,7 +118,9 @@ Master output spatializer and safety stage with an explicit **Active / Bypass** 
 
 ## 4. Workflow & Global Controls
 - **A/B State Compare:** Top-bar toggle switching between State A and State B, plus a `Copy A -> B` / `B -> A` button so users can test destructive edits without losing a mix-ready sweet spot.
-- **Mutate Button:** Applies constrained, musical randomization within safe guardrails—nudging Dirt 1/2 modes and drive levels, shifting the Sculpt EQ mid-boost frequency, and flipping 2–4 steps in the active Chop Sequencer pattern into `Stutter`, `Drop`, or `Dead Silence`.
+- **Mutate Button:** Applies constrained, musical randomization within safe guardrails: Dirt 1/2 circuits (all five) and crush modes, drives, reverb size/tone/sway/shimmer, Texture amounts and bed, Sculpt EQ cuts and mid frequency, and 2–4 steps of the active Chop pattern (events or a return to `Full Wall`, so repeated presses keep the pattern balanced). An **Amount** (0–100 %, default 50 %) scales every move; **locks** keep Dirt 1, Reverb, Texture, Sculpt, Dirt 2 or Chop untouched. Changes that cannot be heard in the current state (e.g. a circuit while Mix is 0) are skipped.
+- **Undo:** Mutate, factory presets and pattern presets are undoable (16 levels, params and all four patterns).
+- **Factory Presets:** 18 presets in three groups (Drones, Walls, Glitches) stored as data in `fraility_common`. Both plugins load the wall params and all four patterns; the synth also loads its source params. Freeze presets rely on the armed Freeze filling from the first chord after loading.
 
 ---
 
@@ -134,7 +136,11 @@ Single-screen, fixed horizontal layout in `egui` inspired by the cover art of Ja
   - **Chroma-Noise Grain:** Subtle procedural RGB pixel-noise overlay rendered across background panels, increasing slightly in visual density as Dirt 1 and Dirt 2 drive values rise.
   - **Framing:** Crisp `1px` stark off-white (`#EAECEB`) grid lines separating the 8 stages from left to right, paired with crisp monospace typography.
   - **Reactive Visualizer:** Top-bar stereo waveform / dither scope that displays the output signal and visibly fractures into colorful RGB pixel scatter during heavy clipping, stutters, and dropouts.
-  - **Chop Sequencer Strip:** Prominent 16-block horizontal bar along the lower section with distinct color-coded states (`Full Wall`, `Dead Silence`, `Stutter`, `Drop`) and real-time playhead tracking.
+  - **Chop Sequencer Strip:** Full-width strip under the stages: pattern A–D and a pattern-preset menu, Rate, Tail, Drop Source; Smooth, Glide, Depth, Swing, Drop Trim; then a brush picker (8 step modes), the 16 mode cells (paint by click or drag, right-click erases), level bars (vertical drag, draw across), step numbers and a step editor (Level, Chance, Ratchet, Stutter slices). `Full Wall` steps are quiet and dithered so events stand out; the playhead is an outlined column with a marker.
+- **Layout:** Top bar (title, factory presets, A|B, Copy, Undo, Mutate with Amount and locks, window size, scope), then the stage row `01` Source · `02` Dirt 1 · `03` Lush Reverb (decay display; Freeze shows FREEZE / ARMED / FROZEN, Play Over beside it) · `04` Texture (grain cloud, tape, haze, drift, bed) · `05` Sculpt EQ (response curve) · `06` Dirt 2 · `08` Mix Pocket, and the `07` Chop strip. Base size 1428×646 (synth) and 1272×646 (FX).
+- **Window Scale:** 75 / 100 / 125 / 150 / 200 %, saved with the project, applied when the editor is reopened (the top bar says so). If the editor window is given another size, the content is scaled down or centred to fit.
+- **Controls:** Knobs drag (Shift fine), scroll (Shift fine), double-click or Ctrl-click to reset, right-click to type a value. Controls that do nothing in the current state are dimmed but still work. Every host param has a control and a tooltip that says what it does to the sound.
+- **Legibility:** All text meets 4.5:1 contrast (text sits on dark wells or on lit accent fills); captions are at least 10 px at 100 %.
 
 ---
 
