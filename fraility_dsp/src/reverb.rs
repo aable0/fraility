@@ -1,5 +1,6 @@
 //! Lush Reverb: a dense stereo 8-line FDN hall with input diffusion,
-//! in-loop damping, Sway (modulated delay reads) and a lossless Freeze.
+//! in-loop damping, Sway (modulated delay reads), an octave Shimmer, small
+//! rooms, a lossless Freeze and a Play Over layer.
 //!
 //! Freeze ramps feedback to exactly 1.0, bypasses damping, mutes the tank
 //! input and takes in-loop modulation to zero so every loop read is an
@@ -12,12 +13,32 @@
 //! *armed*: the reverb runs normally until the tank has stayed above
 //! `AUDIBLE_TANK` for `ARM_FILL_MS`, then it locks. A host `reset()` while fully
 //! frozen keeps the tank, so a transport restart does not lose the wall.
+//!
+//! **Rooms.** From Size 0.4 up the loop and diffuser lengths are fixed (40 to
+//! 100 ms lines). Below 0.4 they shrink together, down to 15 % at Size 0 (a
+//! small room whose first reflections arrive after about 6 ms). The delays
+//! glide at a limited rate (a slight pitch bend while Size moves, never a
+//! jump). A frozen tank latches its delays to whole samples, so Freeze stays
+//! lossless at any Size.
+//!
+//! **Shimmer.** Each tank's wet output goes through an octave-up pitch
+//! shifter (two Hann-windowed taps) and back into that tank's input. Every
+//! pass moves energy one octave up, where the shimmer path's lowpass and the
+//! damping end it, so the cascade blooms and cannot run away; the return also
+//! backs off as the tank gets loud. A frozen tank takes no shimmer (it cannot
+//! lose energy), so Freeze holds whatever shimmer has bloomed.
+//!
+//! **Play Over.** While frozen, new input goes to a second, live tank instead
+//! of being muted. It runs only while it is fed or still ringing (then it
+//! sleeps, costing nothing). Leaving Freeze closes its input as the first tank
+//! reopens, and its tail rings out. Reset keeps the frozen tank and clears the
+//! live one.
 
 use crate::params::ReverbParams;
 use crate::util::{
     flush_denormal, lowpass_coeff, ms_to_samples, param01, sanitize, DelayLine, Ramp, Smoother,
 };
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 const N: usize = 8;
 /// FDN line lengths at 48 kHz (mutually prime, ~40-100 ms).
@@ -62,6 +83,24 @@ const COMP_MAKEUP: f32 = 1.412_537_5;
 const FREEZE_FADE_MS: f32 = 30.0;
 const RT60_MIN: f32 = 0.25;
 const RT60_MAX: f32 = 60.0;
+/// Sizes from here up keep the full line lengths.
+const ROOM_FULL_SIZE: f32 = 0.4;
+/// Line and diffuser length scale at Size 0.
+const ROOM_MIN_SCALE: f32 = 0.15;
+/// Fastest change of the longest loop delay while Size moves (samples per
+/// sample, a pitch bend of at most 6 %). The other delays move in proportion.
+const ROOM_RATE: f32 = 0.06;
+/// Tank gains are recomputed this often while the delays glide.
+const ROOM_UPDATE: u32 = 32;
+/// Shimmer: pitch shifter window, return gain at 100 % and its filters.
+const SHIMMER_WINDOW_MS: f32 = 60.0;
+const SHIMMER_GAIN: f32 = 0.55;
+const SHIMMER_HP_HZ: f32 = 150.0;
+const SHIMMER_LP_HZ: f32 = 6_000.0;
+/// The shimmer return is scaled by `1 / (1 + SHIMMER_GUARD * tank level)`.
+const SHIMMER_GUARD: f32 = 2.0;
+/// Play Over (and Shimmer amount) fades.
+const LAYER_FADE_MS: f32 = 30.0;
 
 /// RT60 decay time in seconds for a Size / Decay value in `0..=1`
 /// (0.25 s up to 60 s, exponential). Used by the plugins to display Size.
@@ -78,250 +117,197 @@ pub fn size_for_rt60(rt60_s: f32) -> f32 {
     (rt / RT60_MIN).ln() / (RT60_MAX / RT60_MIN).ln()
 }
 
+/// Line and diffuser length scale for a Size: 0.15 at 0, exponential up to
+/// exactly 1 at 0.4 and above.
+pub fn room_scale(size: f32) -> f32 {
+    let size = param01(size);
+    if size >= ROOM_FULL_SIZE {
+        1.0
+    } else {
+        ROOM_MIN_SCALE * (1.0 / ROOM_MIN_SCALE).powf(size / ROOM_FULL_SIZE)
+    }
+}
+
+/// Moves `cur` towards `target` by at most `step`. Returns whether it moved.
+#[inline]
+fn slew(cur: &mut f32, target: f32, step: f32) -> bool {
+    let d = target - *cur;
+    if d == 0.0 {
+        return false;
+    }
+    *cur = if d.abs() <= step {
+        target
+    } else {
+        *cur + step.copysign(d)
+    };
+    true
+}
+
 #[derive(Debug, Clone, Default)]
 struct Allpass {
     line: DelayLine,
-    delay: usize,
+    /// Full-size delay and the current (gliding) delay, samples.
+    base: f32,
+    delay: f32,
 }
 
 impl Allpass {
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
-        let delayed = self.line.tap(self.delay.saturating_sub(1));
+        let d = self.delay - 1.0;
+        let delayed = if d.fract() == 0.0 {
+            self.line.tap(d.max(0.0) as usize)
+        } else {
+            self.line.tap_linear(d)
+        };
         let w = flush_denormal(x + DIFFUSER_GAIN * delayed);
         self.line.push(w);
         delayed - DIFFUSER_GAIN * w
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct LushReverb {
-    sample_rate: f32,
+/// Octave-up pitch shifter: two taps sweep a delay line at double speed,
+/// each faded by a Hann window, half a window apart (the windows sum to 1).
+#[derive(Debug, Clone, Default)]
+struct Shifter {
+    lines: [DelayLine; 2],
+    phase: f32,
+    hp: [f32; 2],
+    lp: [f32; 2],
+    active: bool,
+}
+
+impl Shifter {
+    fn clear(&mut self) {
+        for l in &mut self.lines {
+            l.clear();
+        }
+        self.phase = 0.0;
+        self.hp = [0.0; 2];
+        self.lp = [0.0; 2];
+        self.active = false;
+    }
+
+    #[inline]
+    fn process(&mut self, x: [f32; 2], c: &ShimmerCoeffs) -> [f32; 2] {
+        self.active = true;
+        let mut phase = self.phase + c.inc;
+        if phase >= 1.0 {
+            phase -= 1.0;
+        }
+        self.phase = phase;
+        let p2 = if phase >= 0.5 { phase - 0.5 } else { phase + 0.5 };
+        let (s1, s2) = ((PI * phase).sin(), (PI * p2).sin());
+        let (g1, g2) = (s1 * s1, s2 * s2);
+        let (d1, d2) = (c.window * (1.0 - phase), c.window * (1.0 - p2));
+        let mut out = [0.0; 2];
+        for (k, o) in out.iter_mut().enumerate() {
+            let (Some(line), Some(xk)) = (self.lines.get_mut(k), x.get(k)) else {
+                continue;
+            };
+            line.push(*xk);
+            let y = g1 * line.tap_linear(d1) + g2 * line.tap_linear(d2);
+            // Highpass (one-pole, by subtracting its lowpass) then lowpass.
+            let hp = &mut self.hp[k];
+            *hp = flush_denormal(y + c.hp * (*hp - y));
+            let h = y - *hp;
+            let lp = &mut self.lp[k];
+            *lp = flush_denormal(h + c.lp * (*lp - h));
+            *o = *lp;
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ShimmerCoeffs {
+    window: f32,
+    inc: f32,
+    hp: f32,
+    lp: f32,
+}
+
+/// One FDN tank with its own delays, decay gains, level and shimmer.
+#[derive(Debug, Clone, Default)]
+struct Tank {
     lines: [DelayLine; N],
-    lengths: [usize; N],
-    diffusers: [[Allpass; 4]; 2],
     damp: [f32; N],
-    gains: [f32; N],
     lfo_phase: [f32; N],
-    lfo_inc: [f32; N],
-    max_depth: f32,
-    size: Smoother,
-    mix: Smoother,
-    tone: Smoother,
-    sway: Smoother,
-    freeze: Ramp,
-    freeze_len: u32,
-    last_size: f32,
-    last_tone: f32,
-    damp_coeff: f32,
-    /// Injection gain that keeps the tank's steady-state energy (and so the
-    /// wet level) near the input level at any Size and Tone.
+    /// Loop read delay per line (`length - 1` at full size), gliding.
+    delay: [f32; N],
+    /// Latched whole-sample delays while frozen.
+    hold: Option<[f32; N]>,
+    gains: [f32; N],
+    /// Injection gain that keeps the steady-state wet level near the input.
     comp: f32,
-    shimmer: f32,
-    shimmer_coeff: f32,
-    shimmer_lp: [f32; 2],
-    needs_snap: bool,
-    /// Freeze is on but the tank was empty: waiting for signal to lock.
-    armed: bool,
-    arm_count: u32,
-    arm_need: u32,
-    /// Freeze parameter as last seen by `set_params`.
-    freeze_param: bool,
-    /// `reset()` kept a frozen tank.
-    kept: bool,
+    /// The delays moved since the gains were computed.
+    stale: bool,
     /// Smoothed mean square of the loop reads.
-    tank_level: f32,
-    tank_level_coeff: f32,
-    #[cfg(test)]
-    tank_peak: f32,
+    level: f32,
+    shimmer: Shifter,
+    /// Last wet output (the shimmer's input), before `OUTPUT_SCALE`.
+    wet: [f32; 2],
 }
 
-impl Default for LushReverb {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LushReverb {
-    pub fn new() -> Self {
-        let mut r = Self {
-            sample_rate: 44_100.0,
-            lines: Default::default(),
-            lengths: [1; N],
-            diffusers: Default::default(),
-            damp: [0.0; N],
-            gains: [0.0; N],
-            lfo_phase: [0.0; N],
-            lfo_inc: [0.0; N],
-            max_depth: 0.0,
-            size: Smoother::new(0.5),
-            mix: Smoother::new(0.0),
-            tone: Smoother::new(0.5),
-            sway: Smoother::new(0.0),
-            freeze: Ramp::new(0.0),
-            freeze_len: 1,
-            last_size: f32::NAN,
-            last_tone: f32::NAN,
-            damp_coeff: 0.0,
-            comp: 1.0,
-            shimmer: 0.0,
-            shimmer_coeff: 0.0,
-            shimmer_lp: [0.0; 2],
-            needs_snap: true,
-            armed: false,
-            arm_count: 0,
-            arm_need: 1,
-            freeze_param: false,
-            kept: false,
-            tank_level: 0.0,
-            tank_level_coeff: 0.0,
-            #[cfg(test)]
-            tank_peak: 0.0,
-        };
-        r.initialize(44_100.0);
-        r
-    }
-
-    /// Allocates every tank and diffuser line. Not real-time safe.
-    ///
-    /// Hosts re-initialize on every activation: at an unchanged sample rate
-    /// the lines are kept and this is a `reset()`, so a locked tank survives.
-    pub fn initialize(&mut self, sample_rate: f32) {
-        if sample_rate == self.sample_rate && self.lines.iter().all(|l| l.capacity() > 4) {
-            self.reset();
-            return;
-        }
-        self.sample_rate = sample_rate;
-        let scale = sample_rate / 48_000.0;
-        self.max_depth = MAX_SWAY_48K * scale;
-        let headroom = self.max_depth.ceil() as usize + 8;
-        for (i, line) in self.lines.iter_mut().enumerate() {
-            let len = ((LINE_LENGTHS_48K[i] * scale).round() as usize).max(headroom + 4);
-            self.lengths[i] = len;
-            line.allocate(len + headroom);
-        }
-        for (ch, diffs) in self.diffusers.iter_mut().enumerate() {
-            for (k, ap) in diffs.iter_mut().enumerate() {
-                let len = ((DIFFUSER_LENGTHS_48K[ch][k] * scale).round() as usize).max(1);
-                ap.delay = len;
-                ap.line.allocate(len + 1);
-            }
-        }
-        for (inc, rate) in self.lfo_inc.iter_mut().zip(LFO_RATES) {
-            *inc = rate / sample_rate;
-        }
-        for s in [
-            &mut self.size,
-            &mut self.mix,
-            &mut self.tone,
-            &mut self.sway,
-        ] {
-            s.set_time(SMOOTH_MS, sample_rate);
-        }
-        self.freeze_len = ms_to_samples(FREEZE_FADE_MS, sample_rate).max(1);
-        self.shimmer_coeff = lowpass_coeff(3_000.0, sample_rate);
-        self.arm_need = ms_to_samples(ARM_FILL_MS, sample_rate).max(1);
-        self.tank_level_coeff = crate::util::time_coeff(TANK_LEVEL_MS, sample_rate);
-        // The lines were just reallocated: nothing is left to keep.
-        self.tank_level = 0.0;
-        self.freeze.snap(0.0);
-        self.reset();
-    }
-
-    /// Clears the reverb, except that a fully frozen (locked) tank is kept
-    /// together with its Sway phases. Without a kept tank, Freeze re-arms.
-    pub fn reset(&mut self) {
-        let keep = self.freeze.value() >= 1.0
-            && self.freeze.target() >= 1.0
-            && !self.armed
-            && self.tank_level > TANK_EMPTY;
-        if !keep {
-            self.clear_tank();
-            for (i, phase) in self.lfo_phase.iter_mut().enumerate() {
-                *phase = i as f32 / N as f32;
-            }
-        }
-        for diffs in &mut self.diffusers {
-            for ap in diffs {
-                ap.line.clear();
-            }
-        }
-        self.kept = keep;
-        self.armed = false;
-        self.arm_count = 0;
-        self.last_size = f32::NAN;
-        self.last_tone = f32::NAN;
-        self.needs_snap = true;
-    }
-
-    fn clear_tank(&mut self) {
+impl Tank {
+    fn clear(&mut self) {
         for line in &mut self.lines {
             line.clear();
         }
         self.damp = [0.0; N];
-        self.shimmer_lp = [0.0; 2];
-        self.tank_level = 0.0;
+        self.level = 0.0;
+        self.wet = [0.0; 2];
+        self.shimmer.clear();
+        for (i, phase) in self.lfo_phase.iter_mut().enumerate() {
+            *phase = i as f32 / N as f32;
+        }
     }
 
-    /// `(armed, frozen)`: Freeze is waiting for signal, or the tank is
-    /// locked (or fading into the lock).
-    pub fn freeze_state(&self) -> (bool, bool) {
-        (self.armed, self.freeze.target() >= 1.0)
+    fn latch(&mut self) {
+        self.hold = Some(self.delay.map(f32::round));
     }
 
-    fn arm(&mut self) {
-        self.armed = true;
-        self.arm_count = 0;
+    /// Glides the delays towards `base * scale` (or the latched delays).
+    /// Returns whether any moved.
+    #[inline]
+    fn follow(&mut self, base: &[f32; N], scale: f32, step: f32) -> bool {
+        let mut moved = false;
+        for (i, d) in self.delay.iter_mut().enumerate() {
+            let target = match &self.hold {
+                Some(h) => h[i],
+                None => base[i] * scale,
+            };
+            moved |= slew(d, target, step * base[i] / base[N - 1]);
+        }
+        self.stale |= moved;
+        moved
     }
 
-    pub fn set_params(&mut self, p: &ReverbParams) {
-        self.size.set_target(param01(p.size));
-        self.mix.set_target(param01(p.mix));
-        self.tone.set_target(param01(p.tone));
-        self.sway.set_target(param01(p.sway));
-        if self.needs_snap {
-            self.needs_snap = false;
-            self.size.snap_to_target();
-            self.mix.snap_to_target();
-            self.tone.snap_to_target();
-            self.sway.snap_to_target();
-            let lock = p.freeze && self.kept;
-            self.freeze.snap(if lock { 1.0 } else { 0.0 });
-            if p.freeze && !lock {
-                self.arm();
-            }
-            self.kept = false;
-        } else if !p.freeze {
-            self.armed = false;
-            self.freeze.set_target(0.0, self.freeze_len);
-        } else if !self.freeze_param {
-            if self.tank_level > AUDIBLE_TANK {
-                self.freeze.set_target(1.0, self.freeze_len);
-            } else {
-                self.arm();
+    fn snap(&mut self, base: &[f32; N], scale: f32) {
+        if self.hold.is_none() {
+            for (d, b) in self.delay.iter_mut().zip(base) {
+                *d = b * scale;
             }
         }
-        self.freeze_param = p.freeze;
+        self.stale = true;
     }
 
-    fn update_decay(&mut self, size: f32) {
-        let rt60 = rt60_for_size(size);
-        let denom = rt60 * self.sample_rate;
-        for (g, len) in self.gains.iter_mut().zip(self.lengths) {
-            *g = 10.0_f32.powf(-3.0 * len as f32 / denom).min(1.0);
+    fn update_gains(&mut self, rt60: f32, sample_rate: f32, damp_coeff: f32) {
+        let denom = rt60 * sample_rate;
+        for (g, d) in self.gains.iter_mut().zip(self.delay) {
+            *g = 10.0_f32.powf(-3.0 * (d + 1.0) / denom).min(1.0);
         }
-        self.last_size = size;
-        self.update_comp();
+        self.update_comp(sample_rate, damp_coeff);
+        self.stale = false;
     }
 
     /// Steady-state tank energy gain for noise-like input, averaged over a
     /// few reference frequencies: per line and frequency it is
     /// `1 / (1 - (g |D(f)|)^2)` with `D` the in-loop damping filter.
-    fn update_comp(&mut self) {
-        let a = self.damp_coeff;
+    fn update_comp(&mut self, sample_rate: f32, a: f32) {
         let mut energy = 0.0;
         for f in COMP_FREQS {
-            let w = TAU * f / self.sample_rate;
+            let w = TAU * f / sample_rate;
             let h2 = (1.0 - a) * (1.0 - a) / (1.0 - 2.0 * a * w.cos() + a * a);
             for g in self.gains {
                 let loop2 = (g * g * h2).min(COMP_MAX_LOOP);
@@ -341,92 +327,37 @@ impl LushReverb {
         self.comp = comp * COMP_MAKEUP;
     }
 
-    fn update_tone(&mut self, tone: f32) {
-        let cutoff = 1_200.0 * 15.0_f32.powf(tone);
-        let open = ((tone - 0.9) / 0.1).clamp(0.0, 1.0);
-        self.damp_coeff = lowpass_coeff(cutoff, self.sample_rate) * (1.0 - open);
-        self.shimmer = ((tone - 0.7) / 0.3).clamp(0.0, 1.0) * 0.5;
-        self.last_tone = tone;
-        self.update_comp();
-    }
-
-    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
-        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            let (ol, or) = self.process_sample(*l, *r);
-            *l = ol;
-            *r = or;
-        }
-    }
-
+    /// One sample: `inject` is added to the line writes. Returns the wet
+    /// (before `OUTPUT_SCALE`), or `None` if the loop blew up (then cleared).
     #[inline]
-    fn process_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
-        let dry_l = sanitize(in_l, INPUT_LIMIT);
-        let dry_r = sanitize(in_r, INPUT_LIMIT);
-
-        let size = self.size.tick();
-        if size != self.last_size {
-            self.update_decay(size);
-        }
-        let tone = self.tone.tick();
-        if tone != self.last_tone {
-            self.update_tone(tone);
-        }
-        let mix = self.mix.tick();
-        let sway = self.sway.tick();
-        if self.armed {
-            // The tank must stay audible for the whole fill time: any dip
-            // below the threshold starts the count over.
-            if self.tank_level > AUDIBLE_TANK {
-                self.arm_count += 1;
-            } else {
-                self.arm_count = 0;
-            }
-            if self.arm_count >= self.arm_need {
-                self.armed = false;
-                self.freeze.set_target(1.0, self.freeze_len);
-            }
-        }
-        let frozen = self.freeze.tick();
-
-        let in_gain = 1.0 - frozen;
-        let depth = sway * self.max_depth;
-        let loop_depth = depth * (1.0 - frozen);
-        let damp = self.damp_coeff * (1.0 - frozen);
-
-        // Input diffusion (drains naturally while frozen).
-        let mut x = [dry_l * in_gain, dry_r * in_gain];
-        for (xc, diffs) in x.iter_mut().zip(self.diffusers.iter_mut()) {
-            for ap in diffs.iter_mut() {
-                *xc = ap.process(*xc);
-            }
-        }
-        let inj = in_gain * INPUT_SCALE * self.comp;
-        let inject = [x[0] * inj, x[1] * inj];
-
+    fn tick(&mut self, inject: [f32; 2], k: &TickCtl, lfo_inc: &[f32; N]) -> Option<[f32; 2]> {
+        let frozen = k.frozen;
+        let loop_depth = k.depth * (1.0 - frozen);
+        let damp = k.damp * (1.0 - frozen);
         let mut fb = [0.0_f32; N];
         let mut wet = [0.0_f32; 2];
         let mut level = 0.0;
         for i in 0..N {
-            let mut phase = self.lfo_phase[i] + self.lfo_inc[i];
+            let mut phase = self.lfo_phase[i] + lfo_inc[i];
             if phase >= 1.0 {
                 phase -= 1.0;
             }
             self.lfo_phase[i] = phase;
-            let lfo = if depth > 0.0 {
+            let lfo = if k.depth > 0.0 {
                 (TAU * phase).sin()
             } else {
                 0.0
             };
 
             let line = &self.lines[i];
-            let base = (self.lengths[i] - 1) as f32;
-            let loop_read = if loop_depth > 0.0 {
+            let base = self.delay[i];
+            let loop_read = if loop_depth > 0.0 || base.fract() != 0.0 {
                 line.tap_hermite(base + loop_depth * lfo)
             } else {
-                line.tap(self.lengths[i] - 1)
+                line.tap(base as usize)
             };
-            let out_read = if depth != loop_depth {
-                line.tap_hermite(base + depth * lfo)
+            let out_read = if k.depth != loop_depth {
+                line.tap_hermite(base + k.depth * lfo)
             } else {
                 loop_read
             };
@@ -446,7 +377,7 @@ impl LushReverb {
 
         hadamard8(&mut fb);
         let level = level * (1.0 / N as f32);
-        self.tank_level = flush_denormal(level + self.tank_level_coeff * (self.tank_level - level));
+        self.level = flush_denormal(level + k.level_coeff * (self.level - level));
 
         let mut blown = false;
         for (i, (line, v)) in self.lines.iter_mut().zip(fb).enumerate() {
@@ -454,23 +385,454 @@ impl LushReverb {
             if !w.is_finite() {
                 blown = true;
             }
-            #[cfg(test)]
-            {
-                self.tank_peak = self.tank_peak.max(w.abs());
-            }
             line.push(flush_denormal(soft_limit(w)));
         }
-        if blown {
-            self.clear_tank();
+        if blown || !self.level.is_finite() {
+            self.clear();
+            return None;
+        }
+        self.wet = wet;
+        Some(wet)
+    }
+}
+
+/// Per-sample values shared by both tanks' `tick`.
+#[derive(Debug, Clone, Copy)]
+struct TickCtl {
+    frozen: f32,
+    depth: f32,
+    damp: f32,
+    level_coeff: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LushReverb {
+    sample_rate: f32,
+    /// Full-size loop read delays (`length - 1`).
+    base: [f32; N],
+    /// Tank A (the frozen one) and B (Play Over's live layer).
+    tanks: [Tank; 2],
+    /// Tank B is running (fed, or still ringing), and how long it has been
+    /// unfed and silent.
+    b_on: bool,
+    b_quiet: u32,
+    diffusers: [[Allpass; 4]; 2],
+    lfo_inc: [f32; N],
+    max_depth: f32,
+    size: Smoother,
+    mix: Smoother,
+    tone: Smoother,
+    sway: Smoother,
+    shimmer: Smoother,
+    play_over: Ramp,
+    freeze: Ramp,
+    freeze_len: u32,
+    layer_len: u32,
+    last_size: f32,
+    last_tone: f32,
+    damp_coeff: f32,
+    /// Tone's high boost (Tone above 70 %) and its lowpass state.
+    bright: f32,
+    bright_coeff: f32,
+    bright_lp: [f32; 2],
+    shimmer_c: ShimmerCoeffs,
+    /// Largest per-sample change of the longest loop delay.
+    room_step: f32,
+    /// Internal sample counter (the gain-update grid).
+    count: u32,
+    needs_snap: bool,
+    /// Freeze is on but the tank was empty: waiting for signal to lock.
+    armed: bool,
+    arm_count: u32,
+    arm_need: u32,
+    /// Freeze parameter as last seen by `set_params`.
+    freeze_param: bool,
+    /// `reset()` kept a frozen tank.
+    kept: bool,
+    tank_level_coeff: f32,
+    #[cfg(test)]
+    tank_peak: f32,
+}
+
+impl Default for LushReverb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LushReverb {
+    pub fn new() -> Self {
+        let mut r = Self {
+            sample_rate: 44_100.0,
+            base: [1.0; N],
+            tanks: Default::default(),
+            b_on: false,
+            b_quiet: 0,
+            diffusers: Default::default(),
+            lfo_inc: [0.0; N],
+            max_depth: 0.0,
+            size: Smoother::new(0.5),
+            mix: Smoother::new(0.0),
+            tone: Smoother::new(0.5),
+            sway: Smoother::new(0.0),
+            shimmer: Smoother::new(0.0),
+            play_over: Ramp::new(0.0),
+            freeze: Ramp::new(0.0),
+            freeze_len: 1,
+            layer_len: 1,
+            last_size: f32::NAN,
+            last_tone: f32::NAN,
+            damp_coeff: 0.0,
+            bright: 0.0,
+            bright_coeff: 0.0,
+            bright_lp: [0.0; 2],
+            shimmer_c: ShimmerCoeffs::default(),
+            room_step: 0.0,
+            count: 0,
+            needs_snap: true,
+            armed: false,
+            arm_count: 0,
+            arm_need: 1,
+            freeze_param: false,
+            kept: false,
+            tank_level_coeff: 0.0,
+            #[cfg(test)]
+            tank_peak: 0.0,
+        };
+        r.initialize(44_100.0);
+        r
+    }
+
+    /// Allocates every tank, diffuser and shifter line. Not real-time safe.
+    ///
+    /// Hosts re-initialize on every activation: at an unchanged sample rate
+    /// the lines are kept and this is a `reset()`, so a locked tank survives.
+    pub fn initialize(&mut self, sample_rate: f32) {
+        if sample_rate == self.sample_rate
+            && self.tanks[0].lines.iter().all(|l| l.capacity() > 4)
+        {
+            self.reset();
+            return;
+        }
+        self.sample_rate = sample_rate;
+        let scale = sample_rate / 48_000.0;
+        self.max_depth = MAX_SWAY_48K * scale;
+        let headroom = self.max_depth.ceil() as usize + 8;
+        for i in 0..N {
+            let len = ((LINE_LENGTHS_48K[i] * scale).round() as usize).max(headroom + 4);
+            self.base[i] = (len - 1) as f32;
+        }
+        for tank in &mut self.tanks {
+            for (line, b) in tank.lines.iter_mut().zip(self.base) {
+                line.allocate(b as usize + 1 + headroom);
+            }
+            tank.delay = self.base;
+            tank.hold = None;
+        }
+        for (ch, diffs) in self.diffusers.iter_mut().enumerate() {
+            for (k, ap) in diffs.iter_mut().enumerate() {
+                let len = ((DIFFUSER_LENGTHS_48K[ch][k] * scale).round()).max(1.0);
+                ap.base = len;
+                ap.delay = len;
+                ap.line.allocate(len as usize + 1);
+            }
+        }
+        let window = (SHIMMER_WINDOW_MS * 0.001 * sample_rate).max(16.0);
+        for tank in &mut self.tanks {
+            for line in &mut tank.shimmer.lines {
+                line.allocate(window as usize + 4);
+            }
+        }
+        self.shimmer_c = ShimmerCoeffs {
+            window,
+            inc: 1.0 / window,
+            hp: lowpass_coeff(SHIMMER_HP_HZ, sample_rate),
+            lp: lowpass_coeff(SHIMMER_LP_HZ, sample_rate),
+        };
+        self.room_step = ROOM_RATE;
+        for (inc, rate) in self.lfo_inc.iter_mut().zip(LFO_RATES) {
+            *inc = rate / sample_rate;
+        }
+        for s in [
+            &mut self.size,
+            &mut self.mix,
+            &mut self.tone,
+            &mut self.sway,
+            &mut self.shimmer,
+        ] {
+            s.set_time(SMOOTH_MS, sample_rate);
+        }
+        self.freeze_len = ms_to_samples(FREEZE_FADE_MS, sample_rate).max(1);
+        self.layer_len = ms_to_samples(LAYER_FADE_MS, sample_rate).max(1);
+        self.bright_coeff = lowpass_coeff(3_000.0, sample_rate);
+        self.arm_need = ms_to_samples(ARM_FILL_MS, sample_rate).max(1);
+        self.tank_level_coeff = crate::util::time_coeff(TANK_LEVEL_MS, sample_rate);
+        // The lines were just reallocated: nothing is left to keep.
+        self.tanks[0].level = 0.0;
+        self.freeze.snap(0.0);
+        self.reset();
+    }
+
+    /// Clears the reverb, except that a fully frozen (locked) tank is kept
+    /// together with its Sway phases and latched delays. The Play Over layer
+    /// is always cleared. Without a kept tank, Freeze re-arms.
+    pub fn reset(&mut self) {
+        let keep = self.freeze.value() >= 1.0
+            && self.freeze.target() >= 1.0
+            && !self.armed
+            && self.tanks[0].level > TANK_EMPTY;
+        let [a, b] = &mut self.tanks;
+        if !keep {
+            a.clear();
+            a.hold = None;
+        } else {
+            a.shimmer.clear();
+        }
+        b.clear();
+        b.hold = None;
+        self.b_on = false;
+        for diffs in &mut self.diffusers {
+            for ap in diffs {
+                ap.line.clear();
+            }
+        }
+        self.bright_lp = [0.0; 2];
+        self.kept = keep;
+        self.armed = false;
+        self.arm_count = 0;
+        self.count = 0;
+        self.last_size = f32::NAN;
+        self.last_tone = f32::NAN;
+        self.needs_snap = true;
+    }
+
+    /// `(armed, frozen)`: Freeze is waiting for signal, or the tank is
+    /// locked (or fading into the lock).
+    pub fn freeze_state(&self) -> (bool, bool) {
+        (self.armed, self.freeze.target() >= 1.0)
+    }
+
+    /// Whether the Play Over layer is running (it costs CPU only then).
+    pub fn live_layer_running(&self) -> bool {
+        self.b_on
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+        self.arm_count = 0;
+    }
+
+    fn lock(&mut self) {
+        self.freeze.set_target(1.0, self.freeze_len);
+        self.tanks[0].latch();
+    }
+
+    pub fn set_params(&mut self, p: &ReverbParams) {
+        self.size.set_target(param01(p.size));
+        self.mix.set_target(param01(p.mix));
+        self.tone.set_target(param01(p.tone));
+        self.sway.set_target(param01(p.sway));
+        self.shimmer.set_target(param01(p.shimmer));
+        let play_over = if p.play_over { 1.0 } else { 0.0 };
+        if self.needs_snap {
+            self.needs_snap = false;
+            self.size.snap_to_target();
+            self.mix.snap_to_target();
+            self.tone.snap_to_target();
+            self.sway.snap_to_target();
+            self.shimmer.snap_to_target();
+            self.play_over.snap(play_over);
+            let lock = p.freeze && self.kept;
+            self.freeze.snap(if lock { 1.0 } else { 0.0 });
+            if !lock {
+                self.tanks[0].hold = None;
+            }
+            if p.freeze && !lock {
+                self.arm();
+            }
+            self.kept = false;
+            let scale = room_scale(self.size.value());
+            for tank in &mut self.tanks {
+                tank.snap(&self.base, scale);
+            }
+            for ap in self.diffusers.iter_mut().flatten() {
+                ap.delay = ap.base * scale;
+            }
+        } else {
+            self.play_over.set_target(play_over, self.layer_len);
+            if !p.freeze {
+                self.armed = false;
+                self.freeze.set_target(0.0, self.freeze_len);
+                self.tanks[0].hold = None;
+            } else if !self.freeze_param {
+                if self.tanks[0].level > AUDIBLE_TANK {
+                    self.lock();
+                } else {
+                    self.arm();
+                }
+            }
+        }
+        self.freeze_param = p.freeze;
+    }
+
+    fn update_tone(&mut self, tone: f32) {
+        let cutoff = 1_200.0 * 15.0_f32.powf(tone);
+        let open = ((tone - 0.9) / 0.1).clamp(0.0, 1.0);
+        self.damp_coeff = lowpass_coeff(cutoff, self.sample_rate) * (1.0 - open);
+        self.bright = ((tone - 0.7) / 0.3).clamp(0.0, 1.0) * 0.5;
+        self.last_tone = tone;
+        let (sr, a) = (self.sample_rate, self.damp_coeff);
+        for tank in &mut self.tanks {
+            tank.update_comp(sr, a);
+        }
+    }
+
+    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let (ol, or) = self.process_sample(*l, *r);
+            *l = ol;
+            *r = or;
+        }
+    }
+
+    /// Size, room delays and decay gains for this sample.
+    #[inline]
+    fn update_room(&mut self) {
+        let size = self.size.tick();
+        let scale = room_scale(size);
+        let step = self.room_step;
+        let mut moved = false;
+        for ap in self.diffusers.iter_mut().flatten() {
+            moved |= slew(&mut ap.delay, ap.base * scale, step * ap.base / self.base[N - 1]);
+        }
+        let b_on = self.b_on;
+        for (i, tank) in self.tanks.iter_mut().enumerate() {
+            if i == 0 || b_on {
+                moved |= tank.follow(&self.base, scale, step);
+            }
+        }
+        self.count = self.count.wrapping_add(1);
+        let grid = self.count.is_multiple_of(ROOM_UPDATE);
+        let settle = !moved && self.tanks.iter().any(|t| t.stale);
+        if size != self.last_size || settle || (moved && grid) {
+            let rt60 = rt60_for_size(size);
+            let (sr, a) = (self.sample_rate, self.damp_coeff);
+            for tank in &mut self.tanks {
+                if size != self.last_size || tank.stale {
+                    tank.update_gains(rt60, sr, a);
+                }
+            }
+            self.last_size = size;
+        }
+    }
+
+    #[inline]
+    fn process_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let dry_l = sanitize(in_l, INPUT_LIMIT);
+        let dry_r = sanitize(in_r, INPUT_LIMIT);
+
+        let tone = self.tone.tick();
+        if tone != self.last_tone {
+            self.update_tone(tone);
+        }
+        self.update_room();
+        let mix = self.mix.tick();
+        let sway = self.sway.tick();
+        let shimmer = self.shimmer.tick();
+        let play_over = self.play_over.tick();
+        if self.armed {
+            // The tank must stay audible for the whole fill time: any dip
+            // below the threshold starts the count over.
+            if self.tanks[0].level > AUDIBLE_TANK {
+                self.arm_count += 1;
+            } else {
+                self.arm_count = 0;
+            }
+            if self.arm_count >= self.arm_need {
+                self.armed = false;
+                self.lock();
+            }
+        }
+        let frozen = self.freeze.tick();
+
+        // Tank A takes the input as it unfreezes, tank B (Play Over) as A
+        // freezes; the diffusers drain while neither does.
+        let in_a = 1.0 - frozen;
+        let in_b = frozen * play_over;
+        let in_gain = in_a + in_b;
+        let depth = sway * self.max_depth;
+
+        // Input diffusion.
+        let mut x = [dry_l * in_gain, dry_r * in_gain];
+        for (xc, diffs) in x.iter_mut().zip(self.diffusers.iter_mut()) {
+            for ap in diffs.iter_mut() {
+                *xc = ap.process(*xc);
+            }
+        }
+
+        let fed = in_b > 0.0 && (x[0] != 0.0 || x[1] != 0.0);
+        if fed && !self.b_on {
+            // Wakes from silence: the lines are clear, start at the target.
+            self.b_on = true;
+            self.b_quiet = 0;
+            let b = &mut self.tanks[1];
+            b.snap(&self.base, room_scale(self.size.value()));
+            b.update_gains(rt60_for_size(self.size.value()), self.sample_rate, self.damp_coeff);
+        }
+
+        let ctl = TickCtl {
+            frozen,
+            depth,
+            damp: self.damp_coeff,
+            level_coeff: self.tank_level_coeff,
+        };
+        let sc = self.shimmer_c;
+        let [a, b] = &mut self.tanks;
+        // Shimmer return of each tank (its last wet, an octave up).
+        let shim_a = shimmer_return(a, shimmer * in_a, &sc);
+        let inj = in_a * INPUT_SCALE * a.comp;
+        let inject = [(x[0] + shim_a[0]) * inj, (x[1] + shim_a[1]) * inj];
+        let Some(mut wet) = a.tick(inject, &ctl, &self.lfo_inc) else {
             return (dry_l, dry_r);
+        };
+        #[cfg(test)]
+        {
+            self.tank_peak = self.tank_peak.max(a.peak_last());
+        }
+
+        if self.b_on {
+            let shim_b = shimmer_return(b, shimmer, &sc);
+            let inj = INPUT_SCALE * b.comp;
+            let inject = [
+                (x[0] * in_b + shim_b[0]) * inj,
+                (x[1] * in_b + shim_b[1]) * inj,
+            ];
+            let ctl_b = TickCtl { frozen: 0.0, ..ctl };
+            match b.tick(inject, &ctl_b, &self.lfo_inc) {
+                Some(w) => {
+                    wet[0] += w[0];
+                    wet[1] += w[1];
+                }
+                None => self.b_on = false,
+            }
+            // Asleep once unfed and silent for two passes of the longest line.
+            if !fed && b.level < TANK_EMPTY {
+                self.b_quiet += 1;
+                if self.b_quiet as f32 > 2.0 * self.base[N - 1] {
+                    b.clear();
+                    self.b_on = false;
+                }
+            } else {
+                self.b_quiet = 0;
+            }
         }
 
         let mut out = [0.0_f32; 2];
         for k in 0..2 {
             let w = wet[k] * OUTPUT_SCALE;
-            let lp = flush_denormal(w + self.shimmer_coeff * (self.shimmer_lp[k] - w));
-            self.shimmer_lp[k] = lp;
-            out[k] = w + self.shimmer * (w - lp);
+            let lp = flush_denormal(w + self.bright_coeff * (self.bright_lp[k] - w));
+            self.bright_lp[k] = lp;
+            out[k] = w + self.bright * (w - lp);
         }
 
         (
@@ -481,10 +843,37 @@ impl LushReverb {
 
     #[cfg(test)]
     fn tank_has_subnormals(&self) -> bool {
-        self.lines
-            .iter()
-            .any(|l| l.samples().iter().any(|v| v.is_subnormal()))
-            || self.damp.iter().any(|v| v.is_subnormal())
+        self.tanks.iter().any(|t| {
+            t.lines
+                .iter()
+                .any(|l| l.samples().iter().any(|v| v.is_subnormal()))
+                || t.damp.iter().any(|v| v.is_subnormal())
+        })
+    }
+}
+
+/// The octave-up shimmer to add to a tank's input (before the injection
+/// gain): its last wet output shifted, scaled by `amount` and backed off as
+/// the tank gets loud. Zero (and the shifter idle) at amount 0.
+#[inline]
+fn shimmer_return(tank: &mut Tank, amount: f32, c: &ShimmerCoeffs) -> [f32; 2] {
+    if amount <= 0.0 {
+        if tank.shimmer.active {
+            tank.shimmer.clear();
+        }
+        return [0.0; 2];
+    }
+    let y = tank.shimmer.process(tank.wet, c);
+    let g = amount * SHIMMER_GAIN / (1.0 + SHIMMER_GUARD * tank.level);
+    [y[0] * g, y[1] * g]
+}
+
+#[cfg(test)]
+impl Tank {
+    /// Peak of the last line writes (the saturator is the identity below
+    /// its knee, so this crosses the knee exactly when the input did).
+    fn peak_last(&self) -> f32 {
+        self.lines.iter().fold(0.0, |m, l| m.max(l.tap(0).abs()))
     }
 }
 
@@ -554,6 +943,8 @@ mod tests {
         tone: 0.5,
         sway: 0.5,
         freeze: false,
+        shimmer: 0.0,
+        play_over: false,
     };
 
     #[test]
@@ -647,6 +1038,8 @@ mod tests {
             tone: 1.0,
             sway: 1.0,
             freeze: false,
+            shimmer: 0.0,
+            play_over: false,
         });
         let mut noise = Noise::new(13);
         for _ in 0..30 {
@@ -719,6 +1112,8 @@ mod fault_tests {
             tone: 0.5,
             sway: 0.3,
             freeze: false,
+            shimmer: 0.0,
+            play_over: false,
         }
     }
 
@@ -887,5 +1282,393 @@ mod fault_tests {
         run(&mut r, &mut at, 6.0, None);
         r.set_params(&frozen(0.3));
         assert_eq!(r.freeze_state(), (true, false), "inaudible tail locked");
+    }
+
+    /// Fingerprint of the output at Size 0.4 and above, running and frozen,
+    /// pinned on the code before rooms, Shimmer and Play Over existed: these
+    /// sizes must sound exactly as they did.
+    fn fingerprint(size: f32, sway: f32) -> (f64, f64) {
+        let p = ReverbParams {
+            sway,
+            tone: 0.6,
+            ..wet(size)
+        };
+        let mut r = reverb(p);
+        let mut at = 0;
+        let mut out = run(&mut r, &mut at, 1.0, Some(8.0));
+        r.set_params(&ReverbParams { freeze: true, ..p });
+        out.extend(run(&mut r, &mut at, 1.0, None));
+        let energy: f64 = out.iter().map(|v| f64::from(*v).powi(2)).sum();
+        let shape: f64 = out
+            .iter()
+            .enumerate()
+            .map(|(i, v)| f64::from(*v) * ((i % 977) as f64 - 488.0))
+            .sum();
+        (energy, shape)
+    }
+
+    #[test]
+    fn sizes_from_0_4_sound_as_before() {
+        let pinned = [
+            (0.4, 0.0, (11_008.334_357_676_846, -419.552_599_978_909_7)),
+            (0.6, 0.3, (8_570.843_055_757_561, 5_287.566_477_812_667)),
+            (1.0, 1.0, (4_147.872_503_244_98, 1_625.595_435_410_636_1)),
+        ];
+        for (size, sway, want) in pinned {
+            let got = fingerprint(size, sway);
+            assert_eq!(got, want, "size {size} sway {sway}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+    use crate::test_util::{rms, sine, SR};
+
+    fn params(size: f32) -> ReverbParams {
+        ReverbParams {
+            size,
+            mix: 1.0,
+            tone: 0.5,
+            sway: 0.3,
+            ..ReverbParams::NEUTRAL
+        }
+    }
+
+    fn reverb(p: ReverbParams) -> LushReverb {
+        let mut r = LushReverb::new();
+        r.initialize(SR);
+        r.set_params(&p);
+        r
+    }
+
+    /// Processes `src` (mono, both channels) in 64-sample blocks, calling
+    /// `each` with the block index first. Returns the left output.
+    fn process(r: &mut LushReverb, src: &[f32], mut each: impl FnMut(&mut LushReverb, usize)) -> Vec<f32> {
+        let (mut l, mut rr) = (src.to_vec(), src.to_vec());
+        for (i, (cl, cr)) in l.chunks_mut(64).zip(rr.chunks_mut(64)).enumerate() {
+            each(r, i);
+            r.process_block(cl, cr);
+        }
+        l
+    }
+
+    fn silence(s: f32) -> Vec<f32> {
+        vec![0.0; (s * SR) as usize]
+    }
+
+    /// Three sines (A2 E3 A3), 0.3 peak each.
+    fn chord(s: f32) -> Vec<f32> {
+        let n = (s * SR) as usize;
+        let (a, b, c) = (sine(110.0, 0.3, n), sine(164.8, 0.3, n), sine(220.0, 0.3, n));
+        (0..n).map(|i| a[i] + b[i] + c[i]).collect()
+    }
+
+    fn db(x: f32) -> f32 {
+        20.0 * x.max(1e-12).log10()
+    }
+
+    /// Power (dB) at `f` Hz over `y` (single-bin DFT).
+    fn tone_db(y: &[f32], f: f32) -> f32 {
+        let w = TAU * f / SR;
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for (i, v) in y.iter().enumerate() {
+            re += f64::from(*v) * f64::from(w * i as f32).cos();
+            im += f64::from(*v) * f64::from(w * i as f32).sin();
+        }
+        let p = (re * re + im * im) / (y.len() as f64).powi(2);
+        (10.0 * p.max(1e-30).log10()) as f32
+    }
+
+    /// Power (dB) between `lo` and `hi` Hz (1 Hz steps; `y` should be 1 s).
+    fn band_db(y: &[f32], lo: u32, hi: u32) -> f32 {
+        let p: f64 = (lo..=hi)
+            .map(|f| 10.0_f64.powf(f64::from(tone_db(y, f as f32)) / 10.0))
+            .sum();
+        (10.0 * p.max(1e-30).log10()) as f32
+    }
+
+    fn first_arrival_ms(size: f32) -> f32 {
+        let mut r = reverb(ReverbParams {
+            sway: 0.0,
+            ..params(size)
+        });
+        let mut x = silence(0.3);
+        x[0] = 1.0;
+        let y = process(&mut r, &x, |_, _| {});
+        let peak = y.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let first = y.iter().skip(1).position(|v| v.abs() > 0.01 * peak).unwrap_or(0) + 1;
+        first as f32 * 1000.0 / SR
+    }
+
+    /// Small sizes are rooms: the first reflection arrives after about 6 ms
+    /// at Size 0 (was 40 ms at every size), from 0.4 up nothing changed.
+    #[test]
+    fn small_sizes_are_rooms() {
+        let t: Vec<f32> = [0.0, 0.2, 0.4, 1.0].map(first_arrival_ms).to_vec();
+        eprintln!("first arrival at size 0 / 0.2 / 0.4 / 1: {t:?} ms");
+        assert!(t[0] > 4.0 && t[0] < 8.0, "{t:?}");
+        assert!(t[1] > 10.0 && t[1] < 25.0, "{t:?}");
+        assert!(t[2] > 39.0 && t[2] < 42.0 && t[3] == t[2], "{t:?}");
+        assert_eq!(room_scale(0.4), 1.0);
+        assert_eq!(room_scale(0.0), ROOM_MIN_SCALE);
+        // The small room still decays over its RT60 (0.25 s at Size 0).
+        let mut r = reverb(params(0.0));
+        let mut x = silence(1.0);
+        x[0] = 1.0;
+        let y = process(&mut r, &x, |_, _| {});
+        let early = rms(&y[..(0.05 * SR) as usize]);
+        let late = rms(&y[(0.5 * SR) as usize..]);
+        assert!(db(late / early) < -40.0, "{:.1} dB", db(late / early));
+    }
+
+    /// Largest |second difference| of `y` (clicks show up there).
+    fn max_d2(y: &[f32]) -> f32 {
+        y.windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// Sweeping Size through the room range glides: no sample jumps beyond
+    /// what the static sizes produce, and the level stays sensible.
+    #[test]
+    fn size_sweep_is_click_free() {
+        let src = chord(6.0);
+        let still = |size| {
+            let mut r = reverb(params(size));
+            max_d2(&process(&mut r, &src, |_, _| {})[24_000..])
+        };
+        let reference = [0.0, 0.1, 0.2, 0.3, 0.5].map(still).iter().fold(0.0, |m: f32, v| m.max(*v));
+        let mut r = reverb(params(0.0));
+        let blocks = src.len() / 64;
+        let y = process(&mut r, &src, |r, i| {
+            // 0 -> 0.5 -> 0 -> 0.5 over 6 s, a full sweep every 2 s.
+            let t = (i as f32 / blocks as f32 * 3.0).fract();
+            let size = 0.5 * (1.0 - (2.0 * t - 1.0).abs());
+            r.set_params(&params(size));
+        });
+        let swept = max_d2(&y[24_000..]);
+        // A click is a second-difference spike well above its 10 ms
+        // surroundings; the Doppler of the gliding delays only raises the
+        // level of the whole passage a little.
+        let d2: Vec<f32> = y
+            .windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .collect();
+        let spike = (24_000..d2.len() - 480)
+            .map(|i| {
+                let local = d2[i - 480..i - 2]
+                    .iter()
+                    .chain(&d2[i + 3..i + 480])
+                    .fold(1e-9_f32, |m, v| m.max(*v));
+                d2[i] / local
+            })
+            .fold(0.0_f32, f32::max);
+        eprintln!("max second difference: still {reference}, swept {swept}, spike ratio {spike}");
+        assert!(spike < 2.0, "spike ratio {spike}");
+        assert!(swept < 2.0 * reference, "still {reference}, swept {swept}");
+        assert!(y.iter().all(|v| v.is_finite()));
+    }
+
+    /// Noise rings in (broadband, so the frozen level does not beat), then
+    /// Freeze locks it.
+    fn chord_then_freeze(p: ReverbParams) -> LushReverb {
+        let noise = crate::test_util::Noise::new(9).block((1.5 * SR) as usize, 0.3);
+        freeze_on(p, &noise)
+    }
+
+    fn freeze_on(p: ReverbParams, src: &[f32]) -> LushReverb {
+        let mut r = reverb(ReverbParams { freeze: false, ..p });
+        process(&mut r, src, |_, _| {});
+        r.set_params(&ReverbParams { freeze: true, ..p });
+        assert_eq!(r.freeze_state(), (false, true));
+        process(&mut r, &silence(0.2), |_, _| {});
+        r
+    }
+
+    /// Freeze stays lossless at room sizes, also while Size moves.
+    #[test]
+    fn freeze_is_lossless_at_room_sizes() {
+        for size in [0.0, 0.2] {
+            let mut r = chord_then_freeze(params(size));
+            let a = rms(&process(&mut r, &silence(1.0), |_, _| {}));
+            process(&mut r, &silence(8.0), |r, i| {
+                let s = if (i / 500) % 2 == 0 { 0.0 } else { 0.3 };
+                r.set_params(&ReverbParams {
+                    freeze: true,
+                    ..params(s)
+                });
+            });
+            r.set_params(&ReverbParams {
+                freeze: true,
+                ..params(size)
+            });
+            let b = rms(&process(&mut r, &silence(1.0), |_, _| {}));
+            assert!(a > 1e-2 && db(b / a).abs() < 0.1, "size {size}: {a} -> {b}");
+        }
+    }
+
+    fn shimmer(size: f32, amount: f32) -> ReverbParams {
+        ReverbParams {
+            shimmer: amount,
+            ..params(size)
+        }
+    }
+
+    /// Shimmer builds octaves above the input over time.
+    #[test]
+    fn shimmer_blooms_octaves_up() {
+        let src = sine(220.0, 0.5, (4.0 * SR) as usize);
+        let octaves = |amount| {
+            let mut r = reverb(shimmer(0.6, amount));
+            let y = process(&mut r, &src, |_, _| {});
+            let tail = &y[3 * SR as usize..];
+            let base = band_db(tail, 200, 240);
+            (
+                band_db(tail, 400, 480) - base,
+                band_db(tail, 800, 960) - base,
+            )
+        };
+        let (off, on) = (octaves(0.0), octaves(1.0));
+        eprintln!("octave, two octaves over the note: off {off:?}, on {on:?}");
+        assert!(on.0 > off.0 + 20.0 && on.0 > -10.0, "{off:?} {on:?}");
+        assert!(on.1 > off.1 + 20.0 && on.1 > -20.0, "{off:?} {on:?}");
+    }
+
+    /// The worst case (Size 1, Tone 1, Sway 1, Shimmer 1, a hot chord)
+    /// stays under the tank knee and dies away once the input stops.
+    #[test]
+    fn shimmer_never_runs_away() {
+        let p = ReverbParams {
+            tone: 1.0,
+            sway: 1.0,
+            ..shimmer(1.0, 1.0)
+        };
+        let mut r = reverb(p);
+        let hot: Vec<f32> = chord(20.0).iter().map(|v| (4.0 * v).tanh()).collect();
+        let y = process(&mut r, &hot, |_, _| {});
+        let level = db(rms(&y[(18.0 * SR) as usize..]) / rms(&hot));
+        let start = rms(&process(&mut r, &silence(1.0), |_, _| {}));
+        process(&mut r, &silence(18.0), |_, _| {});
+        let end = rms(&process(&mut r, &silence(1.0), |_, _| {}));
+        eprintln!("wet over input {level:.1} dB, tank peak {}, tail {start} -> {end}", r.tank_peak);
+        assert!(r.tank_peak < TANK_KNEE, "tank peak {}", r.tank_peak);
+        assert!(level < 6.0, "{level:.1} dB");
+        assert!(end < start, "tail grew: {start} -> {end}");
+    }
+
+    /// A frozen tank with Shimmer stays lossless (no energy is added).
+    #[test]
+    fn shimmer_freeze_stays_lossless() {
+        // 2 s windows over 24 s: the frozen level wanders by about 1 %
+        // (the frozen modes beat), but does not grow.
+        let mut r = chord_then_freeze(shimmer(0.6, 1.0));
+        let v: Vec<f32> = (0..12)
+            .map(|_| rms(&process(&mut r, &silence(2.0), |_, _| {})))
+            .collect();
+        let mean = |w: &[f32]| w.iter().sum::<f32>() / w.len() as f32;
+        let drift = db(mean(&v[8..]) / mean(&v[..4]));
+        assert!(v[0] > 1e-2 && drift.abs() < 0.1, "{drift:.2} dB: {v:?}");
+    }
+
+    fn frozen(play_over: bool) -> ReverbParams {
+        ReverbParams {
+            freeze: true,
+            play_over,
+            ..params(0.6)
+        }
+    }
+
+    /// Play Over: while frozen, a new note rings through a live layer over
+    /// the untouched frozen chord (without it the note is muted).
+    #[test]
+    fn play_over_layers_new_notes_over_the_frozen_chord() {
+        let tones = |play_over: bool| {
+            let mut r = chord_then_freeze(params(0.6));
+            r.set_params(&frozen(play_over));
+            let melody = sine(659.3, 0.4, (3.0 * SR) as usize);
+            let y = process(&mut r, &melody, |_, _| {});
+            let tail = &y[(2.0 * SR) as usize..];
+            (tone_db(tail, 659.3), tone_db(tail, 110.0), r.live_layer_running())
+        };
+        let (off, on) = (tones(false), tones(true));
+        eprintln!("(new note, frozen chord, layer running): off {off:?}, on {on:?}");
+        assert!(on.0 > off.0 + 30.0, "{off:?} {on:?}");
+        assert!((on.1 - off.1).abs() < 1.0, "{off:?} {on:?}");
+        assert!(on.2 && !off.2);
+    }
+
+    /// Leaving Freeze with Play Over while playing: no click, no jump.
+    #[test]
+    fn leaving_freeze_with_play_over_is_smooth() {
+        // A tonal frozen chord (no Sway), so a click would stand out.
+        let p = ReverbParams {
+            sway: 0.0,
+            ..frozen(true)
+        };
+        let mut r = freeze_on(p, &chord(1.5));
+        let melody = sine(659.3, 0.4, (2.0 * SR) as usize);
+        let switch = (1.5 * SR) as usize / 64;
+        let y = process(&mut r, &melody, |r, i| {
+            r.set_params(&ReverbParams {
+                freeze: i < switch,
+                ..p
+            });
+        });
+        let at = switch * 64;
+        let ms = |a: usize, b: usize| rms(&y[a..b]);
+        let w = (0.05 * SR) as usize;
+        let jump = db(ms(at, at + w) / ms(at - w, at));
+        let before = max_d2(&y[at - 24_000..at]);
+        let around = max_d2(&y[at - 64..at + w]);
+        eprintln!("level step {jump:.2} dB, d2 before {before}, around {around}");
+        assert!(jump.abs() < 1.5, "{jump:.2} dB");
+        assert!(around < 1.5 * before, "{before} -> {around}");
+    }
+
+    /// The live layer costs nothing unless fed: it sleeps after its tail,
+    /// and never wakes without Play Over or input.
+    #[test]
+    fn live_layer_runs_only_while_in_use() {
+        let mut r = chord_then_freeze(ReverbParams {
+            play_over: true,
+            ..params(0.2)
+        });
+        // The diffusers' last bit of chord wakes it; then it sleeps.
+        process(&mut r, &silence(3.0), |_, _| {});
+        assert!(!r.live_layer_running(), "never slept");
+        process(&mut r, &silence(0.5), |_, _| {});
+        assert!(!r.live_layer_running(), "woke on silence");
+        process(&mut r, &chord(0.5), |_, _| {});
+        assert!(r.live_layer_running());
+        process(&mut r, &silence(3.0), |_, _| {});
+        assert!(!r.live_layer_running(), "never slept");
+        r.set_params(&ReverbParams {
+            freeze: true,
+            ..params(0.2)
+        });
+        process(&mut r, &silence(0.1), |_, _| {});
+        process(&mut r, &chord(0.5), |_, _| {});
+        assert!(!r.live_layer_running(), "ran without Play Over");
+    }
+
+    /// Reset and re-activation keep the frozen layer and clear the live one.
+    #[test]
+    fn reset_keeps_the_frozen_layer_and_clears_play_over() {
+        let mut r = chord_then_freeze(frozen(true));
+        r.set_params(&frozen(true));
+        process(&mut r, &chord(0.5), |_, _| {});
+        let frozen_only = |r: &mut LushReverb| {
+            r.set_params(&frozen(true));
+            assert!(!r.live_layer_running());
+            assert_eq!(r.freeze_state(), (false, true));
+            rms(&process(r, &silence(0.5), |_, _| {}))
+        };
+        r.reset();
+        let a = frozen_only(&mut r);
+        r.initialize(SR);
+        let b = frozen_only(&mut r);
+        assert!(a > 1e-2 && db(b / a).abs() < 0.5, "{a} -> {b}");
     }
 }

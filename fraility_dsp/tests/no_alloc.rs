@@ -72,6 +72,8 @@ fn main() {
             p.reverb.freeze = i % 6 >= 3;
             p.reverb.sway = 1.0;
             p.reverb.size = (i % 7) as f32 / 6.0;
+            p.reverb.shimmer = (i % 3) as f32 / 2.0;
+            p.reverb.play_over = i % 4 != 0;
             p.sculpt.mid_gain_db = 18.0;
             p.sculpt.mid_freq_hz = 250.0 + 200.0 * i as f32;
             p.chop.smooth = (i % 3) as f32 / 2.0;

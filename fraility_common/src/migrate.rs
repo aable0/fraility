@@ -56,6 +56,9 @@ pub const LEGACY_PARAMS: &[(&str, Legacy)] = &[
     (ids::TX_BED, Legacy::Enum("vinyl")),
     (ids::DRIFT_AMT, Legacy::Float(0.0)),
     (ids::DRIFT_RATE, Legacy::Float(0.5)),
+    // 0.2.0: reverb Shimmer and Play Over (snapshot version 3).
+    (ids::RV_SHIMMER, Legacy::Float(0.0)),
+    (ids::RV_PLAY_OVER, Legacy::Bool(false)),
 ];
 
 /// An enum param whose variants were appended in some version.

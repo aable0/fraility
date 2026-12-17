@@ -92,8 +92,13 @@ pub struct ReverbParams {
     pub tone: f32,
     /// Sway / drift tank modulation, `0..=1`.
     pub sway: f32,
-    /// Locks the tank and mutes new input.
+    /// Locks the tank and mutes new input (or sends it to the Play Over
+    /// layer).
     pub freeze: bool,
+    /// Octave-up shimmer in the tank feedback, `0..=1`.
+    pub shimmer: f32,
+    /// While frozen, new input plays into a second, live reverb layer.
+    pub play_over: bool,
 }
 
 impl ReverbParams {
@@ -103,6 +108,8 @@ impl ReverbParams {
         tone: 0.5,
         sway: 0.0,
         freeze: false,
+        shimmer: 0.0,
+        play_over: false,
     };
 }
 
@@ -114,6 +121,8 @@ impl Default for ReverbParams {
             tone: 0.5,
             sway: 0.3,
             freeze: false,
+            shimmer: 0.0,
+            play_over: true,
         }
     }
 }

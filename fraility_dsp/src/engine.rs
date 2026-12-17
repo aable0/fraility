@@ -453,6 +453,8 @@ mod tests {
                 tone: 1.0,
                 sway: 1.0,
                 freeze: false,
+                shimmer: 1.0,
+                play_over: true,
             },
             texture: TextureParams {
                 grain: 1.0,
@@ -1162,5 +1164,92 @@ mod tests {
             &Transport::default(),
         );
         assert!(l.iter().all(|v| v.is_finite()));
+    }
+
+    /// The favourite use: a frozen chord moved by Breathing (Ring tail,
+    /// glide) while new notes play over it through Play Over, then Freeze
+    /// is released mid-phrase without a step.
+    #[test]
+    fn frozen_chord_breathes_under_play_over() {
+        let run_case = |play_over: bool| {
+            let mut e = engine(512);
+            let mut p = EngineParams {
+                reverb: ReverbParams {
+                    size: 0.7,
+                    mix: 1.0,
+                    sway: 0.0,
+                    play_over,
+                    ..ReverbParams::default()
+                },
+                ..EngineParams::default()
+            };
+            p.chop.patterns[0] = crate::presets::BREATHING.steps;
+            p.chop.rate = ChopRate::Sixteenth;
+            let n = (2.0 * SR) as usize;
+            let chord: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / SR;
+                    [110.0_f32, 164.8, 220.0]
+                        .iter()
+                        .map(|f| 0.15 * (2.0 * (t * f).fract() - 1.0))
+                        .sum()
+                })
+                .collect();
+            let (mut l, mut r) = (chord.clone(), chord);
+            let mut pos = 0;
+            let mut go = |e: &mut WallEngine, l: &mut [f32], r: &mut [f32], p: &EngineParams| {
+                for (cl, cr) in l.chunks_mut(256).zip(r.chunks_mut(256)) {
+                    let beats = pos as f64 * 2.0 / SR as f64;
+                    e.process_block(cl, cr, None, p, &Transport::playing_at(120.0, beats));
+                    pos += cl.len();
+                }
+            };
+            go(&mut e, &mut l, &mut r, &p);
+            p.reverb.freeze = true;
+            // 4 s frozen with a melody note on top, then Freeze off.
+            let m = (4.0 * SR) as usize;
+            let note = sine(659.3, 0.3, m + (SR as usize));
+            let (mut l, mut r) = (note.clone(), note);
+            let (a, b) = l.split_at_mut(m);
+            let (ra, rb) = r.split_at_mut(m);
+            go(&mut e, a, ra, &p);
+            p.reverb.freeze = false;
+            go(&mut e, b, rb, &p);
+            l
+        };
+        let on = run_case(true);
+        let off = run_case(false);
+        let w = (0.1 * SR) as usize;
+        let levels: Vec<f32> = on[..(4.0 * SR) as usize]
+            .chunks(w)
+            .map(|c| 20.0 * rms(c).log10())
+            .collect();
+        let (lo, hi) = levels
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+        let band = |y: &[f32], f: f32| {
+            let wv = std::f32::consts::TAU * f / SR;
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for (i, v) in y.iter().enumerate() {
+                re += f64::from(*v) * f64::from(wv * i as f32).cos();
+                im += f64::from(*v) * f64::from(wv * i as f32).sin();
+            }
+            10.0 * ((re * re + im * im) / (y.len() as f64).powi(2)).log10()
+        };
+        let span = (2.0 * SR) as usize..(4.0 * SR) as usize;
+        let note_on = band(&on[span.clone()], 659.3);
+        let note_off = band(&off[span], 659.3);
+        // Around the release of Freeze (4 s): 50 ms windows, no step.
+        let at = (4.0 * SR) as usize;
+        let k = (0.05 * SR) as usize;
+        let step = 20.0 * (rms(&on[at..at + k]) / rms(&on[at - k..at])).log10();
+        eprintln!(
+            "breath {lo:.1}..{hi:.1} dB, note {note_on:.1} vs muted {note_off:.1} dB, release step {step:.2} dB"
+        );
+        assert!(hi - lo > 5.0, "the frozen chord does not move: {levels:?}");
+        // Reverb mix 100 %: without Play Over the note is muted.
+        assert!(note_on > note_off + 20.0, "{note_on:.1} vs {note_off:.1}");
+        assert!(step.abs() < 1.5, "{step:.2} dB");
+        assert!(on.iter().all(|v| v.is_finite()));
     }
 }

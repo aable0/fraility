@@ -147,6 +147,8 @@ fn grain_size_01(ms: f32) -> f32 {
 /// Parameter IDs that code outside the `Params` derive needs (Mutate).
 pub mod ids {
     pub const D1_ANALOG: &str = "d1_analog";
+    pub const RV_SHIMMER: &str = "rv_shimmer";
+    pub const RV_PLAY_OVER: &str = "rv_play_over";
     pub const D1_DRIVE: &str = "d1_drive";
     pub const D1_DIGITAL: &str = "d1_digital";
     pub const D2_ANALOG: &str = "d2_analog";
@@ -251,6 +253,10 @@ pub struct WallParams {
     pub reverb_sway: FloatParam,
     #[id = "rv_freeze"]
     pub reverb_freeze: BoolParam,
+    #[id = "rv_shimmer"]
+    pub reverb_shimmer: FloatParam,
+    #[id = "rv_play_over"]
+    pub reverb_play_over: BoolParam,
 
     #[id = "tx_grain"]
     pub grain: FloatParam,
@@ -331,6 +337,8 @@ impl Default for WallParams {
             tone,
             sway,
             freeze,
+            shimmer,
+            play_over,
         } = d.reverb;
         let tx = d.texture;
         Self {
@@ -346,6 +354,8 @@ impl Default for WallParams {
             reverb_tone: percent("Reverb Tone", tone),
             reverb_sway: percent("Reverb Sway", sway),
             reverb_freeze: BoolParam::new("Reverb Freeze", freeze),
+            reverb_shimmer: percent("Reverb Shimmer", shimmer),
+            reverb_play_over: BoolParam::new("Reverb Play Over", play_over),
 
             grain: percent("Grain", tx.grain),
             grain_size: FloatParam::new(
@@ -444,6 +454,8 @@ impl WallParams {
                 tone: self.reverb_tone.value(),
                 sway: self.reverb_sway.value(),
                 freeze: self.reverb_freeze.value(),
+                shimmer: self.reverb_shimmer.value(),
+                play_over: self.reverb_play_over.value(),
             },
             texture: TextureParams {
                 grain: self.grain.value(),
@@ -522,6 +534,8 @@ mod tests {
             "rv_tone",
             "rv_sway",
             "rv_freeze",
+            "rv_shimmer",
+            "rv_play_over",
             "tx_grain",
             "tx_gsize",
             "tx_gdens",
