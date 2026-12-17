@@ -5,6 +5,7 @@
 //! - [`patterns::PatternBank`]: the four Chop patterns, lock-free
 //! - [`ab`]: A/B State Compare
 //! - [`mutate`]: constrained randomization
+//! - [`migrate`]: loading state saved by older versions
 //! - [`gui`]: the shared *Frailty* egui editor, widgets and param store
 //!
 //! The DSP itself lives in the dependency-free `fraility_dsp` crate.
@@ -12,6 +13,7 @@
 pub mod ab;
 pub mod formatters;
 pub mod gui;
+pub mod migrate;
 pub mod mutate;
 pub mod patterns;
 pub mod wall;

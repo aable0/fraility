@@ -49,12 +49,7 @@ const DIGITAL: [DigitalMode; 3] = [
     DigitalMode::Bitcrush,
     DigitalMode::SampleRateReduction,
 ];
-const MODES: [StepMode; 4] = [
-    StepMode::FullWall,
-    StepMode::DeadSilence,
-    StepMode::Stutter,
-    StepMode::Drop,
-];
+const MODES: [StepMode; 8] = StepMode::ALL;
 
 fn main() {
     const MAX_BLOCK: usize = 256;
@@ -87,7 +82,13 @@ fn main() {
             p.chop.slot = PatternSlot::ALL[i % 4];
             for (s, pattern) in p.chop.patterns.iter_mut().enumerate() {
                 for (k, step) in pattern.iter_mut().enumerate() {
-                    *step = MODES[(k + s + i) % 4];
+                    *step = Step {
+                        mode: MODES[(k + s + i) % 8],
+                        level: ((k * 37 + i * 11) % 101) as u8,
+                        division: ((k + i) % 8) as u8,
+                        ratchet: ((k + s) % 4 + 1) as u8,
+                        chance: if k % 3 == 0 { 50 } else { 100 },
+                    };
                 }
             }
             p.pocket.active = i % 5 != 0;

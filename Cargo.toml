@@ -3,7 +3,7 @@ resolver = "2"
 members = ["fraility_dsp", "fraility_common", "fraility_synth", "fraility_fx", "xtask"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # VST3 builds link the GPLv3 `vst3-sys` bindings (see nih-plug README), so the
 # plugins must be GPLv3-compatible when distributed.

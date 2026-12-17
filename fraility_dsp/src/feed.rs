@@ -16,26 +16,26 @@ pub const RING: usize = 1024;
 /// Columns per second (each column is a min/max over `sr / COLUMN_RATE`
 /// samples), so the ring holds about half a second.
 pub const COLUMN_RATE: f32 = 2000.0;
-/// Highest clip intensity stored in a column tag (6 bits).
-pub const CLIP_MAX: u8 = 63;
+/// Highest clip intensity stored in a column tag (5 bits).
+pub const CLIP_MAX: u8 = 31;
 /// Limiter gain reduction that maps to full clip intensity.
 const CLIP_FULL_DB: f32 = 9.0;
 /// Gain reduction below this is normal loudness, not "heavy clipping".
 const CLIP_START_DB: f32 = 1.5;
 
-/// Packs a column tag: step mode in bits 0–1, clip intensity in bits 2–7.
+/// Packs a column tag: step mode in bits 0–2, clip intensity in bits 3–7.
 #[inline]
 pub fn pack_tag(mode: StepMode, clip: u8) -> u8 {
-    (mode.code() as u8) | (clip.min(CLIP_MAX) << 2)
+    (mode.code() as u8) | (clip.min(CLIP_MAX) << 3)
 }
 
 /// Inverse of [`pack_tag`].
 #[inline]
 pub fn unpack_tag(tag: u8) -> (StepMode, u8) {
-    (StepMode::from_code(u32::from(tag)), tag >> 2)
+    (StepMode::from_code(u32::from(tag)), tag >> 3)
 }
 
-/// Clip intensity (0..=63) for a block from the safety limiter's gain
+/// Clip intensity (0..=31) for a block from the safety limiter's gain
 /// reduction: 0 up to 1.5 dB (a loud wall riding the ceiling is normal),
 /// full at 9 dB. Output peaks are not used: after the limiter, any loud
 /// signal peaks near the ceiling.

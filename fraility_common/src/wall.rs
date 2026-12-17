@@ -9,7 +9,7 @@ use crate::ab::AbStore;
 use crate::formatters as fmt;
 use crate::patterns::PatternBank;
 use fraility_dsp::{
-    AnalogMode, ChopParams, ChopRate, DigitalMode, DirtParams, EngineParams, PatternSlot,
+    AnalogMode, ChopParams, ChopRate, ChopTail, DigitalMode, DirtParams, EngineParams, PatternSlot,
     PocketParams, ReverbParams, SculptParams,
 };
 use nih_plug::prelude::*;
@@ -51,6 +51,29 @@ pub enum RateChoice {
     #[id = "32nd"]
     #[name = "1/32"]
     ThirtySecond,
+    // Appended in 0.2.0: never reorder, A/B snapshots store the index.
+    #[id = "4th"]
+    #[name = "1/4"]
+    Quarter,
+    #[id = "half"]
+    #[name = "1/2"]
+    Half,
+    #[id = "bar"]
+    #[name = "1 Bar"]
+    Bar,
+    #[id = "2bars"]
+    #[name = "2 Bars"]
+    TwoBars,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailChoice {
+    #[id = "cut"]
+    #[name = "Cut"]
+    Cut,
+    #[id = "ring"]
+    #[name = "Ring"]
+    Ring,
 }
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +105,8 @@ macro_rules! mirror {
 
 mirror!(AnalogChoice <=> AnalogMode { Overdrive, ShoegazeFuzz, AmpSag });
 mirror!(DigitalChoice <=> DigitalMode { HardClip, Bitcrush, SampleRateReduction });
-mirror!(RateChoice <=> ChopRate { Eighth, Sixteenth, ThirtySecond });
+mirror!(RateChoice <=> ChopRate { Eighth, Sixteenth, ThirtySecond, Quarter, Half, Bar, TwoBars });
+mirror!(TailChoice <=> ChopTail { Cut, Ring });
 mirror!(SlotChoice <=> PatternSlot { A, B, C, D });
 
 /// Parameter IDs that code outside the `Params` derive needs (Mutate).
@@ -95,6 +119,11 @@ pub mod ids {
     pub const D2_DIGITAL: &str = "d2_digital";
     pub const EQ_MID: &str = "eq_mid";
     pub const CH_SLOT: &str = "ch_slot";
+    pub const CH_RATE: &str = "ch_rate";
+    pub const CH_GLIDE: &str = "ch_glide";
+    pub const CH_DEPTH: &str = "ch_depth";
+    pub const CH_SWING: &str = "ch_swing";
+    pub const CH_TAIL: &str = "ch_tail";
 }
 
 fn percent(name: impl Into<String>, default: f32) -> FloatParam {
@@ -193,6 +222,14 @@ pub struct WallParams {
     pub chop_slot: EnumParam<SlotChoice>,
     #[id = "ch_smooth"]
     pub chop_smooth: FloatParam,
+    #[id = "ch_glide"]
+    pub chop_glide: FloatParam,
+    #[id = "ch_depth"]
+    pub chop_depth: FloatParam,
+    #[id = "ch_swing"]
+    pub chop_swing: FloatParam,
+    #[id = "ch_tail"]
+    pub chop_tail: EnumParam<TailChoice>,
 
     #[id = "mp_active"]
     pub pocket_active: BoolParam,
@@ -201,8 +238,9 @@ pub struct WallParams {
     #[id = "mp_width"]
     pub pocket_width: FloatParam,
 
-    /// The four Chop Sequencer patterns (A–D).
-    #[persist = "patterns"]
+    /// The four Chop Sequencer patterns (A–D), one packed word per step.
+    /// The 0.1.0 key was `patterns` (see [`crate::migrate`]).
+    #[persist = "steps"]
     pub patterns: PatternBank,
     /// A/B State Compare slots.
     #[persist = "ab"]
@@ -260,6 +298,20 @@ impl Default for WallParams {
             chop_rate: EnumParam::new("Chop Rate", d.chop.rate.into()),
             chop_slot: EnumParam::new("Chop Pattern", d.chop.slot.into()),
             chop_smooth: percent("Click / Smooth", d.chop.smooth),
+            chop_glide: percent("Chop Glide", d.chop.glide),
+            chop_depth: percent("Chop Depth", d.chop.depth),
+            chop_swing: FloatParam::new(
+                "Chop Swing",
+                d.chop.swing,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 0.75,
+                },
+            )
+            .with_unit("%")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+            chop_tail: EnumParam::new("Chop Tail", d.chop.tail.into()),
 
             pocket_active: BoolParam::new("Mix Pocket", d.pocket.active)
                 .with_value_to_string(fmt::v2s_active_bypass())
@@ -305,6 +357,10 @@ impl WallParams {
                 patterns: self.patterns.load(),
                 slot: self.chop_slot.value().into(),
                 smooth: self.chop_smooth.value(),
+                glide: self.chop_glide.value(),
+                depth: self.chop_depth.value(),
+                swing: self.chop_swing.value(),
+                tail: self.chop_tail.value().into(),
             },
             pocket: PocketParams {
                 active: self.pocket_active.value(),
@@ -364,6 +420,10 @@ mod tests {
             "ch_rate",
             "ch_slot",
             "ch_smooth",
+            "ch_glide",
+            "ch_depth",
+            "ch_swing",
+            "ch_tail",
             "mp_active",
             "mp_scoop",
             "mp_width",
@@ -381,6 +441,11 @@ mod tests {
             ids::D2_DIGITAL,
             ids::EQ_MID,
             ids::CH_SLOT,
+            ids::CH_RATE,
+            ids::CH_GLIDE,
+            ids::CH_DEPTH,
+            ids::CH_SWING,
+            ids::CH_TAIL,
         ] {
             assert!(ids.contains(id), "{id}");
         }
@@ -390,9 +455,10 @@ mod tests {
     fn persisted_fields_round_trip() {
         let p = WallParams::default();
         p.patterns
-            .set_step(PatternSlot::B, 7, fraility_dsp::StepMode::Stutter);
+            .set_mode(PatternSlot::B, 7, fraility_dsp::StepMode::Stutter);
         let fields = p.serialize_fields();
-        assert!(fields.contains_key("patterns") && fields.contains_key("ab"));
+        assert!(fields.contains_key("steps") && fields.contains_key("ab"));
+        assert!(!fields.contains_key("patterns"));
         let q = WallParams::default();
         q.deserialize_fields(&fields);
         assert_eq!(q.patterns.load(), p.patterns.load());
@@ -420,6 +486,10 @@ mod tests {
             "Bypass"
         );
         assert_eq!(p.pocket_width.normalized_value_to_string(1.0, true), "200%");
-        assert_eq!(p.chop_rate.normalized_value_to_string(0.5, true), "1/16");
+        assert_eq!(
+            p.chop_rate.normalized_value_to_string(1.0 / 6.0, true),
+            "1/16"
+        );
+        assert_eq!(p.chop_rate.normalized_value_to_string(1.0, true), "2 Bars");
     }
 }

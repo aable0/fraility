@@ -150,16 +150,18 @@ impl ChopSequencer {
 
     fn enter(&mut self, mode: StepMode, new_step: bool, samples_per_step: f64) {
         let targets = match mode {
-            StepMode::FullWall => [1.0, 0.0, 0.0],
+            StepMode::FullWall | StepMode::Swell => [1.0, 0.0, 0.0],
             StepMode::DeadSilence => [0.0, 0.0, 0.0],
-            StepMode::Stutter => [0.0, 0.0, 1.0],
+            StepMode::Stutter | StepMode::Reverse | StepMode::TapeStop | StepMode::Smear => {
+                [0.0, 0.0, 1.0]
+            }
             StepMode::Drop => [0.0, 1.0, 0.0],
         };
         let len = if self.started { self.edge_len } else { 0 };
         for (g, t) in self.gains.iter_mut().zip(targets) {
             g.set_target(t, len);
         }
-        if mode == StepMode::Stutter && (new_step || self.cur_mode != StepMode::Stutter) {
+        if mode.uses_ring() && (new_step || !self.cur_mode.uses_ring()) {
             let cap = self.ring[0].len();
             let slice = (samples_per_step / SLICE_DIVISOR).round();
             let slice = if slice.is_finite() {
@@ -260,6 +262,7 @@ mod tests {
     use crate::test_util::{Noise, SR};
 
     fn chop(pattern: [StepMode; STEPS], smooth: f32) -> ChopSequencer {
+        let pattern = pattern.map(crate::params::Step::of);
         let mut c = ChopSequencer::new();
         c.initialize(SR);
         let mut p = ChopParams {
@@ -393,7 +396,7 @@ mod tests {
             smooth: 0.0,
             ..ChopParams::NEUTRAL
         };
-        p.patterns[1] = [StepMode::DeadSilence; STEPS];
+        p.patterns[1] = [crate::params::Step::of(StepMode::DeadSilence); STEPS];
         c.set_params(&p);
         let mut l = vec![1.0; 1_000];
         let mut r = vec![1.0; 1_000];

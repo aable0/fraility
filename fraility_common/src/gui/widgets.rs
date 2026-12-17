@@ -232,6 +232,32 @@ pub fn segmented<P: Param>(
     response.on_hover_text(param.name())
 }
 
+/// Like [`segmented`], but cell `i` selects enum variant `variants[i]`, so
+/// the cells can be ordered differently from the variants (appended enum
+/// variants keep their index). `variants` must list every variant once.
+pub fn segmented_mapped<P: Param>(
+    ui: &mut Ui,
+    setter: &ParamSetter,
+    param: &P,
+    labels: &[&str],
+    variants: &[usize],
+    width: f32,
+    accent: Color32,
+) -> Response {
+    let n = variants.len();
+    let index = segment_index(param.unmodulated_normalized_value(), n);
+    let current = variants.iter().position(|v| *v == index).unwrap_or(0);
+    let (response, clicked) = choice_cells(ui, vec2(width, SWITCH_H), labels, current, accent);
+    if let Some(i) = clicked {
+        if let Some(&v) = variants.get(i) {
+            if v != index {
+                gesture(setter, param, segment_normalized(v, n));
+            }
+        }
+    }
+    response.on_hover_text(param.name())
+}
+
 /// A latching toggle for a bool param. Shows `on_label` when on.
 pub fn toggle(
     ui: &mut Ui,

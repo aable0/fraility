@@ -10,6 +10,4 @@ fraility_dsp.workspace = true
 nih_plug.workspace = true
 nih_plug_egui.workspace = true
 serde.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true

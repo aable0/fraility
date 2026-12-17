@@ -10,7 +10,7 @@
 //! Each plugin passes its Stage 1 body and its Drop Source control as
 //! closures; everything else is drawn here from [`WallParams`].
 
-use super::chop::{step_color, step_glyph, step_name, step_strip};
+use super::chop::{step_color, step_glyph, step_short_name, step_strip};
 use super::scope::{merge_columns, paint_peak, paint_scope, PX, SCOPE_READ};
 use super::store::GuiParamStore;
 use super::texture::{bake, paint_grain};
@@ -18,8 +18,8 @@ use super::theme::{
     self, mono, ACID, AMBER, CANVAS, CYAN, MAGENTA, RAILING, RAILING_DIM, SAGE, WELL,
 };
 use super::widgets::{
-    caption, choice_cells, flat_button, gr_meter, knob, labeled, row, segmented, toggle, KNOB_CELL,
-    SWITCH_H,
+    caption, choice_cells, flat_button, gr_meter, knob, labeled, row, segmented, segmented_mapped,
+    toggle, KNOB_CELL, SWITCH_H,
 };
 use crate::ab::AbSlot;
 use crate::mutate::apply_mutation;
@@ -605,15 +605,18 @@ fn chop_panel(
                 AMBER,
             );
         });
-        labeled(ui, "RATE", |ui| {
-            segmented(
+        labeled(ui, "RATE (BARS · 1/N)", |ui| {
+            // Slowest to fastest; the slow rates were appended to the enum.
+            segmented_mapped(
                 ui,
                 setter,
                 &wall.chop_rate,
-                &["1/8", "1/16", "1/32"],
+                &["2B", "1B", "2", "4", "8", "16", "32"],
+                &[6, 5, 4, 3, 0, 1, 2],
                 COL_W,
                 AMBER,
-            );
+            )
+            .on_hover_text("Chop Rate: 2 bars, 1 bar, 1/2, 1/4, 1/8, 1/16, 1/32");
         });
         labeled(ui, "DROP SOURCE", drop_source);
     });
@@ -639,7 +642,7 @@ fn legend(painter: &Painter, rect: Rect) {
         let r = painter.text(
             pos2(x, y),
             Align2::RIGHT_CENTER,
-            format!("{} {}", step_glyph(*mode), step_name(*mode)),
+            format!("{} {}", step_glyph(*mode), step_short_name(*mode)),
             mono(theme::TEXT_CAPTION),
             RAILING,
         );
@@ -651,15 +654,20 @@ fn legend(painter: &Painter, rect: Rect) {
             Stroke::new(1.0_f32, RAILING_DIM),
             StrokeKind::Inside,
         );
-        x = swatch.left() - 14.0;
+        x = swatch.left() - 10.0;
     }
-    painter.text(
-        pos2(x, y),
-        Align2::RIGHT_CENTER,
-        "CLICK / DRAG TO PAINT · RIGHT-DRAG ERASES",
-        mono(theme::TEXT_CAPTION),
-        RAILING_DIM,
-    );
+    // The hint only where it clears the "06 CHOP SEQUENCER" header.
+    let hint = "CLICK/DRAG PAINTS · RIGHT ERASES";
+    let hint_w = hint.chars().count() as f32 * theme::TEXT_CAPTION * 0.62;
+    if x - hint_w > rect.left() + 190.0 {
+        painter.text(
+            pos2(x, y),
+            Align2::RIGHT_CENTER,
+            hint,
+            mono(theme::TEXT_CAPTION),
+            RAILING_DIM,
+        );
+    }
 }
 
 #[cfg(test)]

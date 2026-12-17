@@ -4,8 +4,10 @@
 //! Painting: a primary press on a step advances it to the next mode and
 //! latches that mode; dragging paints the latched mode onto every step the
 //! pointer crosses. A secondary (right) press/drag paints Full Wall.
+//! Painting changes the mode only; a step's level shows as the height of
+//! its block.
 
-use super::theme::{self, mono, ACID, CYAN, MAGENTA, RAILING, RAILING_DIM, WELL};
+use super::theme::{self, mono, ACID, AMBER, CYAN, MAGENTA, RAILING, RAILING_DIM, WELL};
 use super::widgets::cell_at;
 use crate::patterns::PatternBank;
 use fraility_dsp::{PatternSlot, StepMode, STEPS};
@@ -18,6 +20,10 @@ pub fn step_color(mode: StepMode) -> Color32 {
         StepMode::DeadSilence => WELL,
         StepMode::Stutter => MAGENTA,
         StepMode::Drop => CYAN,
+        StepMode::Swell => ACID.lerp_to_gamma(RAILING, 0.45),
+        StepMode::Reverse => AMBER,
+        StepMode::TapeStop => AMBER.lerp_to_gamma(WELL, 0.4),
+        StepMode::Smear => MAGENTA.lerp_to_gamma(CYAN, 0.5),
     }
 }
 
@@ -28,6 +34,10 @@ pub fn step_glyph(mode: StepMode) -> &'static str {
         StepMode::DeadSilence => "S",
         StepMode::Stutter => "T",
         StepMode::Drop => "D",
+        StepMode::Swell => "U",
+        StepMode::Reverse => "R",
+        StepMode::TapeStop => "P",
+        StepMode::Smear => "M",
     }
 }
 
@@ -37,6 +47,20 @@ pub fn step_name(mode: StepMode) -> &'static str {
         StepMode::DeadSilence => "DEAD SILENCE",
         StepMode::Stutter => "STUTTER",
         StepMode::Drop => "DROP",
+        StepMode::Swell => "SWELL",
+        StepMode::Reverse => "REVERSE",
+        StepMode::TapeStop => "TAPE STOP",
+        StepMode::Smear => "SMEAR",
+    }
+}
+
+/// A short name for the legend.
+pub fn step_short_name(mode: StepMode) -> &'static str {
+    match mode {
+        StepMode::FullWall => "WALL",
+        StepMode::DeadSilence => "SILENCE",
+        StepMode::TapeStop => "TAPE",
+        other => step_name(other),
     }
 }
 
@@ -113,8 +137,8 @@ pub fn step_strip(
 
     if p_pressed || s_pressed {
         if let Some(step) = step_under(pos) {
-            let latch = PaintLatch::begin(step, bank.step(slot, step), p_pressed);
-            bank.set_step(slot, step, latch.mode);
+            let latch = PaintLatch::begin(step, bank.step(slot, step).mode, p_pressed);
+            bank.set_mode(slot, step, latch.mode);
             ui.data_mut(|d| d.insert_temp(latch_id, latch));
         }
     } else if any_down {
@@ -123,7 +147,7 @@ pub fn step_strip(
         {
             if let Some(range) = latch.drag_to(step) {
                 for s in range {
-                    bank.set_step(slot, s, latch.mode);
+                    bank.set_mode(slot, s, latch.mode);
                 }
                 ui.data_mut(|d| d.insert_temp(latch_id, latch));
             }
@@ -139,7 +163,8 @@ pub fn step_strip(
     let w = rect.width() / STEPS as f32;
     let pattern = bank.pattern(slot);
     let hovered = response.hover_pos().and_then(|p| step_under(Some(p)));
-    for (i, mode) in pattern.iter().enumerate() {
+    for (i, step) in pattern.iter().enumerate() {
+        let mode = &step.mode;
         let cell = Rect::from_min_size(
             pos2(rect.left() + w * i as f32, rect.top()),
             vec2(w, rect.height()),
@@ -150,7 +175,15 @@ pub fn step_strip(
         if lit && *mode != StepMode::DeadSilence {
             fill = fill.lerp_to_gamma(RAILING, 0.45);
         }
-        painter.rect_filled(block, 0.0, fill);
+        if *mode != StepMode::DeadSilence && step.level < 100 {
+            // Level: the block fills from the bottom.
+            painter.rect_filled(block, 0.0, WELL);
+            let h = block.height() * step.gain().max(0.06);
+            let bar = Rect::from_min_max(pos2(block.left(), block.bottom() - h), block.max);
+            painter.rect_filled(bar, 0.0, fill);
+        } else {
+            painter.rect_filled(block, 0.0, fill);
+        }
         if *mode == StepMode::DeadSilence {
             painter.rect_stroke(
                 block,
@@ -220,7 +253,7 @@ mod tests {
     fn primary_press_advances_and_secondary_erases() {
         let l = PaintLatch::begin(3, StepMode::FullWall, true);
         assert_eq!(l.mode, StepMode::DeadSilence);
-        let l = PaintLatch::begin(3, StepMode::Drop, true);
+        let l = PaintLatch::begin(3, StepMode::Smear, true);
         assert_eq!(l.mode, StepMode::FullWall);
         let l = PaintLatch::begin(3, StepMode::Stutter, false);
         assert_eq!(l.mode, StepMode::FullWall);

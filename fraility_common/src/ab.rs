@@ -8,7 +8,9 @@
 //!
 //! Snapshots key parameters by their stable ID and store normalized values,
 //! so sessions saved before a parameter existed still load (missing IDs are
-//! left untouched, unknown IDs are ignored).
+//! left untouched, unknown IDs are ignored). Normalized enum values shift
+//! when variants are appended, so snapshots carry a version and older ones
+//! are converted by [`crate::migrate`] when a project loads.
 //!
 //! Only the GUI thread and nih-plug's state (de)serialization touch the
 //! slots; the audio thread never does. Lock sections only clone or swap
@@ -16,7 +18,7 @@
 //! thread.
 
 use crate::patterns::PatternBank;
-use fraility_dsp::PATTERN_SLOTS;
+use fraility_dsp::PatternBits;
 use nih_plug::params::persist::PersistentField;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -55,17 +57,26 @@ impl AbSlot {
     }
 }
 
+/// Version written into new snapshots. 0 (missing) is a 0.1.0 snapshot.
+pub const SNAPSHOT_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub version: u32,
     pub params: BTreeMap<String, f32>,
-    pub patterns: [u32; PATTERN_SLOTS],
+    /// Packed steps (see [`fraility_dsp::Step::pack`]). 0.1.0 snapshots had
+    /// `patterns` (2 bits per step) instead.
+    #[serde(default)]
+    pub steps: PatternBits,
 }
 
 impl Snapshot {
     pub fn capture(store: &impl ParamStore) -> Self {
         Self {
+            version: SNAPSHOT_VERSION,
             params: store.read_params(),
-            patterns: store.patterns().bits(),
+            steps: store.patterns().bits(),
         }
     }
 
@@ -75,7 +86,7 @@ impl Snapshot {
                 store.write_param(id, value.clamp(0.0, 1.0));
             }
         }
-        store.patterns().set_bits(self.patterns);
+        store.patterns().set_bits(self.steps);
     }
 }
 
@@ -245,13 +256,13 @@ pub(crate) mod tests {
 
         // Destructive edits on B.
         store.set("drive", 0.95);
-        store.bank.set_step(PatternSlot::A, 3, StepMode::Stutter);
+        store.bank.set_mode(PatternSlot::A, 3, StepMode::Stutter);
         let b_patterns = store.bank.bits();
 
         ab.switch_to(AbSlot::A, &store);
         assert_eq!(store.get("drive"), 0.3);
         assert_eq!(store.get("mix"), 0.4);
-        assert_eq!(store.bank.step(PatternSlot::A, 3), StepMode::FullWall);
+        assert_eq!(store.bank.step(PatternSlot::A, 3).mode, StepMode::FullWall);
 
         ab.switch_to(AbSlot::B, &store);
         assert_eq!(store.get("drive"), 0.95);
@@ -314,7 +325,7 @@ pub(crate) mod tests {
         let ab = AbStore::default();
         ab.switch_to(AbSlot::B, &store);
         store.set("drive", 0.66);
-        store.bank.set_step(PatternSlot::B, 0, StepMode::Drop);
+        store.bank.set_mode(PatternSlot::B, 0, StepMode::Drop);
         ab.switch_to(AbSlot::A, &store);
 
         let json = PersistentField::map(&ab, serialize_field).unwrap();
@@ -323,6 +334,6 @@ pub(crate) mod tests {
         assert_eq!(restored.slots(), ab.slots());
         restored.switch_to(AbSlot::B, &store);
         assert_eq!(store.get("drive"), 0.66);
-        assert_eq!(store.bank.step(PatternSlot::B, 0), StepMode::Drop);
+        assert_eq!(store.bank.step(PatternSlot::B, 0).mode, StepMode::Drop);
     }
 }

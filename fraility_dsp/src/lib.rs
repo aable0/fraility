@@ -18,6 +18,7 @@ pub mod feed;
 pub mod oversample;
 pub mod params;
 pub mod pocket;
+pub mod presets;
 pub mod reverb;
 pub mod sculpt;
 pub mod synth;
@@ -28,3 +29,4 @@ pub(crate) mod test_util;
 
 pub use engine::{EngineReport, WallEngine};
 pub use params::*;
+pub use presets::{PatternPreset, DEFAULT_PATTERNS, PATTERN_PRESETS};

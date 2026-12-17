@@ -101,6 +101,10 @@ impl Plugin for FrailityFx {
         self.params.clone()
     }
 
+    fn filter_state(state: &mut PluginState) {
+        fraility_common::migrate::migrate_state(state, &FrailityFxParams::default());
+    }
+
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let params = self.params.clone();
         let feed = self.feed.feed().clone();
@@ -242,20 +246,20 @@ mod tests {
         saved
             .wall
             .patterns
-            .set_step(PatternSlot::C, 9, StepMode::Stutter);
+            .set_mode(PatternSlot::C, 9, StepMode::Stutter);
         saved
             .wall
             .ab
             .switch_to(AbSlot::B, &Store(&saved.wall.patterns));
         let fields = saved.serialize_fields();
-        for key in ["patterns", "ab", "editor-state"] {
+        for key in ["steps", "ab", "editor-state"] {
             assert!(fields.contains_key(key), "{key} missing from saved state");
         }
 
         let loaded = FrailityFxParams::default();
         loaded.deserialize_fields(&fields);
         assert_eq!(
-            loaded.wall.patterns.step(PatternSlot::C, 9),
+            loaded.wall.patterns.step(PatternSlot::C, 9).mode,
             StepMode::Stutter
         );
         assert_eq!(loaded.wall.ab.slots(), saved.wall.ab.slots());

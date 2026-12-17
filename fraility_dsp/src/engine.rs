@@ -126,7 +126,8 @@ impl WallEngine {
         // The dry right channel is also read behind the whole chunk, by up to
         // both slots' Stereo Offset delay (see the master mix).
         let offset_max = self.dirt1.max_right_delay() + self.dirt2.max_right_delay();
-        self.dry_delay[1].allocate(self.wall_latency + self.max_block + offset_max.ceil() as usize + 4);
+        self.dry_delay[1]
+            .allocate(self.wall_latency + self.max_block + offset_max.ceil() as usize + 4);
         self.master_mix.set_time(MASTER_SMOOTH_MS, sr);
         self.input_gain.set_time(INPUT_GAIN_SMOOTH_MS, sr);
         self.reset();
@@ -381,7 +382,8 @@ mod tests {
             1 => StepMode::Stutter,
             2 => StepMode::Drop,
             _ => StepMode::DeadSilence,
-        });
+        })
+        .map(Step::of);
         EngineParams {
             dirt1: DirtParams {
                 analog_mode: AnalogMode::ShoegazeFuzz,
@@ -460,7 +462,7 @@ mod tests {
     #[test]
     fn drop_steps_expose_the_raw_tap_through_the_whole_chain() {
         let mut p = extreme();
-        p.chop.patterns[0] = [StepMode::Drop; STEPS];
+        p.chop.patterns[0] = [Step::of(StepMode::Drop); STEPS];
         p.reverb.freeze = true;
         p.pocket = PocketParams::NEUTRAL;
         let n = SR as usize;
@@ -507,14 +509,14 @@ mod tests {
 
         // 100 % wet, all Drop: the FX Drop tap is the clean (ungained) input.
         p.master_mix = 1.0;
-        p.chop.patterns[0] = [StepMode::Drop; STEPS];
+        p.chop.patterns[0] = [Step::of(StepMode::Drop); STEPS];
         let mut e = engine(512);
         let (mut l, mut r) = (src_l.clone(), src_r.clone());
         run(&mut e, &mut l, &mut r, None, &p, 512);
         assert_eq!(&l[lat..], &src_l[..n - lat]);
 
         // 100 % wet, Full Wall: the wall itself is +24 dB hotter than at 0 dB.
-        p.chop.patterns[0] = [StepMode::FullWall; STEPS];
+        p.chop.patterns[0] = [Step::of(StepMode::FullWall); STEPS];
         let wall = |gain_db: f32| {
             let mut p = p;
             p.input_gain_db = gain_db;
@@ -562,7 +564,8 @@ mod tests {
             } else {
                 StepMode::DeadSilence
             }
-        });
+        })
+        .map(Step::of);
         let n = 24_000;
         let mut noise = Noise::new(4);
         let src = noise.block(n, 0.3);
@@ -677,7 +680,8 @@ mod tests {
             } else {
                 StepMode::DeadSilence
             }
-        });
+        })
+        .map(Step::of);
         let mut e = engine(512);
         let lat = e.latency_samples() as usize;
         let mut noise = Noise::new(31);
@@ -829,7 +833,7 @@ mod tests {
     fn report_tracks_step_and_limiter() {
         let mut e = engine(512);
         let mut p = EngineParams::neutral();
-        p.chop.patterns[0][3] = StepMode::Stutter;
+        p.chop.patterns[0][3] = Step::of(StepMode::Stutter);
         let mut l = vec![8.0; 512];
         let mut r = vec![8.0; 512];
         // Beat 0.75 is step 3 at 1/16.

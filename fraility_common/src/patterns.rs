@@ -1,19 +1,20 @@
 //! The four Chop Sequencer patterns (A–D) as lock-free persistent state.
 //!
-//! Each 16-step pattern is packed into one `AtomicU32` (2 bits per step, see
-//! [`fraility_dsp::pack_pattern`]). The audio thread does four `Relaxed`
-//! loads per block. The GUI is the only writer, and nih-plug's state restore
-//! replaces all four words.
+//! Every step is packed into one `AtomicU32` (see [`fraility_dsp::Step::pack`]),
+//! 4 slots x 16 steps. The audio thread does 64 `Relaxed` loads per block.
+//! The GUI is the only writer, and nih-plug's state restore replaces all
+//! words. Persisted under the `steps` key; the 0.1.0 `patterns` key (2 bits
+//! per step) is converted by [`crate::migrate`].
 
 use fraility_dsp::{
-    pack_pattern, unpack_pattern, Pattern, PatternSlot, StepMode, DEFAULT_PATTERNS, PATTERN_SLOTS,
-    STEPS,
+    pack_pattern, unpack_pattern, Pattern, PatternBits, PatternSlot, Step, StepMode,
+    DEFAULT_PATTERNS, PATTERN_SLOTS, STEPS,
 };
 use nih_plug::params::persist::PersistentField;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Debug)]
-pub struct PatternBank([AtomicU32; PATTERN_SLOTS]);
+pub struct PatternBank([[AtomicU32; STEPS]; PATTERN_SLOTS]);
 
 impl Default for PatternBank {
     fn default() -> Self {
@@ -23,62 +24,93 @@ impl Default for PatternBank {
 
 impl PatternBank {
     pub fn from_patterns(patterns: &[Pattern; PATTERN_SLOTS]) -> Self {
-        Self(std::array::from_fn(|i| {
-            AtomicU32::new(patterns.get(i).map(pack_pattern).unwrap_or(0))
+        Self(std::array::from_fn(|s| {
+            std::array::from_fn(|i| {
+                AtomicU32::new(
+                    patterns
+                        .get(s)
+                        .and_then(|p| p.get(i))
+                        .map_or(0, |st| st.pack()),
+                )
+            })
         }))
     }
 
     /// All four patterns, decoded. Real-time safe.
     #[inline]
     pub fn load(&self) -> [Pattern; PATTERN_SLOTS] {
-        std::array::from_fn(|i| {
-            unpack_pattern(self.0.get(i).map_or(0, |a| a.load(Ordering::Relaxed)))
+        std::array::from_fn(|s| {
+            std::array::from_fn(|i| {
+                Step::unpack(
+                    self.0
+                        .get(s)
+                        .and_then(|p| p.get(i))
+                        .map_or(0, |a| a.load(Ordering::Relaxed)),
+                )
+            })
         })
     }
 
-    pub fn bits(&self) -> [u32; PATTERN_SLOTS] {
-        std::array::from_fn(|i| self.0.get(i).map_or(0, |a| a.load(Ordering::Relaxed)))
+    pub fn bits(&self) -> PatternBits {
+        std::array::from_fn(|s| {
+            std::array::from_fn(|i| {
+                self.0
+                    .get(s)
+                    .and_then(|p| p.get(i))
+                    .map_or(0, |a| a.load(Ordering::Relaxed))
+            })
+        })
     }
 
-    pub fn set_bits(&self, bits: [u32; PATTERN_SLOTS]) {
-        for (a, b) in self.0.iter().zip(bits) {
-            a.store(b, Ordering::Relaxed);
+    pub fn set_bits(&self, bits: PatternBits) {
+        for (slot, words) in self.0.iter().zip(bits) {
+            for (a, b) in slot.iter().zip(words) {
+                a.store(b, Ordering::Relaxed);
+            }
         }
     }
 
     pub fn pattern(&self, slot: PatternSlot) -> Pattern {
-        unpack_pattern(self.word(slot).load(Ordering::Relaxed))
+        let words = self.slot(slot);
+        unpack_pattern(&std::array::from_fn(|i| {
+            words.get(i).map_or(0, |a| a.load(Ordering::Relaxed))
+        }))
     }
 
     pub fn set_pattern(&self, slot: PatternSlot, pattern: &Pattern) {
-        self.word(slot)
-            .store(pack_pattern(pattern), Ordering::Relaxed);
+        for (a, b) in self.slot(slot).iter().zip(pack_pattern(pattern)) {
+            a.store(b, Ordering::Relaxed);
+        }
     }
 
-    pub fn step(&self, slot: PatternSlot, step: usize) -> StepMode {
-        self.pattern(slot)
+    pub fn step(&self, slot: PatternSlot, step: usize) -> Step {
+        self.slot(slot)
             .get(step % STEPS)
-            .copied()
-            .unwrap_or_default()
+            .map_or(Step::FULL, |a| Step::unpack(a.load(Ordering::Relaxed)))
     }
 
-    pub fn set_step(&self, slot: PatternSlot, step: usize, mode: StepMode) {
-        let shift = 2 * (step % STEPS) as u32;
-        let _ = self
-            .word(slot)
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
-                Some((bits & !(0b11 << shift)) | (mode.code() << shift))
-            });
+    pub fn set_step(&self, slot: PatternSlot, step: usize, value: Step) {
+        if let Some(a) = self.slot(slot).get(step % STEPS) {
+            a.store(value.pack(), Ordering::Relaxed);
+        }
+    }
+
+    /// Changes only the mode of a step (level, division, ratchet and chance
+    /// stay).
+    pub fn set_mode(&self, slot: PatternSlot, step: usize, mode: StepMode) {
+        let mut s = self.step(slot, step);
+        s.mode = mode;
+        self.set_step(slot, step, s);
     }
 
     /// Advances a step to the next mode (UI click). Returns the new mode.
     pub fn cycle_step(&self, slot: PatternSlot, step: usize) -> StepMode {
-        let next = self.step(slot, step).next();
-        self.set_step(slot, step, next);
+        let next = self.step(slot, step).mode.next();
+        self.set_mode(slot, step, next);
         next
     }
 
-    fn word(&self, slot: PatternSlot) -> &AtomicU32 {
+    fn slot(&self, slot: PatternSlot) -> &[AtomicU32; STEPS] {
         let [a, b, c, d] = &self.0;
         match slot {
             PatternSlot::A => a,
@@ -89,14 +121,14 @@ impl PatternBank {
     }
 }
 
-impl<'a> PersistentField<'a, [u32; PATTERN_SLOTS]> for PatternBank {
-    fn set(&self, new_value: [u32; PATTERN_SLOTS]) {
+impl<'a> PersistentField<'a, PatternBits> for PatternBank {
+    fn set(&self, new_value: PatternBits) {
         self.set_bits(new_value);
     }
 
     fn map<F, R>(&self, f: F) -> R
     where
-        F: Fn(&[u32; PATTERN_SLOTS]) -> R,
+        F: Fn(&PatternBits) -> R,
     {
         f(&self.bits())
     }
@@ -116,31 +148,42 @@ mod tests {
     fn step_edits_touch_only_their_step() {
         let bank = PatternBank::default();
         let before = bank.load();
-        bank.set_step(PatternSlot::C, 5, StepMode::Drop);
+        let drop = Step {
+            level: 40,
+            ratchet: 3,
+            ..Step::of(StepMode::Drop)
+        };
+        bank.set_step(PatternSlot::C, 5, drop);
         let after = bank.load();
         for (s, (b, a)) in before.iter().zip(after.iter()).enumerate() {
             for (k, (x, y)) in b.iter().zip(a.iter()).enumerate() {
                 if s == 2 && k == 5 {
-                    assert_eq!(*y, StepMode::Drop);
+                    assert_eq!(*y, drop);
                 } else {
                     assert_eq!(x, y);
                 }
             }
         }
-        assert_eq!(bank.cycle_step(PatternSlot::C, 5), StepMode::FullWall);
-        assert_eq!(bank.cycle_step(PatternSlot::C, 5), StepMode::DeadSilence);
-        assert_eq!(bank.step(PatternSlot::C, 21), StepMode::DeadSilence); // 21 % 16
+        // Cycling changes the mode only.
+        assert_eq!(bank.cycle_step(PatternSlot::C, 5), StepMode::Swell);
+        assert_eq!(
+            bank.step(PatternSlot::C, 21), // 21 % 16
+            Step {
+                mode: StepMode::Swell,
+                ..drop
+            }
+        );
     }
 
     #[test]
     fn persists_through_nih_plug_serialization() {
         let bank = PatternBank::default();
-        bank.set_step(PatternSlot::D, 15, StepMode::Stutter);
-        bank.set_step(PatternSlot::A, 0, StepMode::DeadSilence);
+        bank.set_step(PatternSlot::D, 15, Step::at(StepMode::Smear, 20));
+        bank.set_mode(PatternSlot::A, 0, StepMode::DeadSilence);
         let json = PersistentField::map(&bank, serialize_field).unwrap();
 
-        let restored = PatternBank::from_patterns(&[[StepMode::FullWall; STEPS]; 4]);
-        PersistentField::set(&restored, deserialize_field::<[u32; 4]>(&json).unwrap());
+        let restored = PatternBank::from_patterns(&[[Step::FULL; STEPS]; 4]);
+        PersistentField::set(&restored, deserialize_field::<PatternBits>(&json).unwrap());
         assert_eq!(restored.load(), bank.load());
     }
 }

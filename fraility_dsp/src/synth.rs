@@ -1358,7 +1358,7 @@ mod tests {
             ..SynthParams::default()
         };
         let mut ep = EngineParams::default();
-        ep.chop.patterns[0] = [StepMode::Drop; STEPS];
+        ep.chop.patterns[0] = [crate::params::Step::of(StepMode::Drop); STEPS];
         ep.pocket = PocketParams::NEUTRAL;
         let n = 9_600;
         let block = 256;

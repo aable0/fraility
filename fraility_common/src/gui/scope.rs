@@ -55,9 +55,13 @@ pub fn merge_columns(cols: &[Column], display: usize, out: &mut Vec<Column>) {
 fn mode_rank(mode: StepMode) -> u8 {
     match mode {
         StepMode::FullWall => 0,
-        StepMode::Drop => 1,
-        StepMode::Stutter => 2,
-        StepMode::DeadSilence => 3,
+        StepMode::Swell => 1,
+        StepMode::Drop => 2,
+        StepMode::Smear => 3,
+        StepMode::Reverse => 4,
+        StepMode::TapeStop => 5,
+        StepMode::Stutter => 6,
+        StepMode::DeadSilence => 7,
     }
 }
 
@@ -70,8 +74,10 @@ fn snap(y: f32) -> f32 {
 pub fn fracture(col: &Column) -> f32 {
     let clip = f32::from(col.clip) / f32::from(CLIP_MAX);
     let mode = match col.mode {
-        StepMode::FullWall => 0.0,
+        StepMode::FullWall | StepMode::Swell => 0.0,
         StepMode::Drop => 0.35,
+        StepMode::Smear => 0.3,
+        StepMode::Reverse | StepMode::TapeStop => 0.4,
         StepMode::Stutter => 0.5,
         StepMode::DeadSilence => 0.25,
     };

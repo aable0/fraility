@@ -5,6 +5,7 @@
 //!   moves a little
 //! - the Sculpt EQ mid frequency moves up to an octave
 //! - 2–4 steps of the active pattern flip into Stutter, Drop or Dead Silence
+//!   (only the mode changes: level, division, ratchet and chance stay)
 //!
 //! Nothing else changes. [`apply_mutation`] writes the result to the live
 //! parameters through a [`ParamStore`] (GUI thread only).
@@ -140,13 +141,13 @@ pub fn mutate(state: &MutateState, seed: u32) -> MutateState {
         order.swap(i, j);
     }
     for &step in order.iter().take(flips) {
-        let Some(current) = out.pattern.get(step).copied() else {
+        let Some(current) = out.pattern.get(step).map(|s| s.mode) else {
             continue;
         };
         let silent = out
             .pattern
             .iter()
-            .filter(|m| **m == StepMode::DeadSilence)
+            .filter(|s| s.mode == StepMode::DeadSilence)
             .count();
         let allow_silence = silent < MAX_SILENT_STEPS;
         let mut choices = [StepMode::FullWall; 3];
@@ -163,7 +164,7 @@ pub fn mutate(state: &MutateState, seed: u32) -> MutateState {
             continue;
         }
         if let (Some(slot), Some(&mode)) = (out.pattern.get_mut(step), choices.get(rng.below(n))) {
-            *slot = mode;
+            slot.mode = mode;
         }
     }
     out
@@ -210,14 +211,14 @@ pub fn apply_mutation(wall: &WallParams, store: &impl ParamStore, seed: u32) {
 mod tests {
     use super::*;
     use crate::ab::tests::FakeStore;
-    use fraility_dsp::{EngineParams, DEFAULT_PATTERNS};
+    use fraility_dsp::{EngineParams, LEGACY_PATTERNS as DEFAULT_PATTERNS};
     use nih_plug::prelude::Params;
 
     fn states() -> Vec<MutateState> {
         let d = EngineParams::default();
         let mut busy = DEFAULT_PATTERNS[3];
         for s in busy.iter_mut().take(9) {
-            *s = StepMode::DeadSilence;
+            s.mode = StepMode::DeadSilence;
         }
         let edge = DirtParams {
             drive: 1.0,
@@ -266,10 +267,15 @@ mod tests {
                 assert!((2..=4).contains(&changed.len()), "seed {seed}: {changed:?}");
                 flip_counts[changed.len()] += 1;
                 for &i in &changed {
-                    assert_ne!(out.pattern[i], StepMode::FullWall);
+                    assert_ne!(out.pattern[i].mode, StepMode::FullWall);
+                    let (a, b) = (state.pattern[i], out.pattern[i]);
+                    assert_eq!(
+                        (a.level, a.division, a.ratchet, a.chance),
+                        (b.level, b.division, b.ratchet, b.chance)
+                    );
                 }
                 let silent =
-                    |p: &Pattern| p.iter().filter(|m| **m == StepMode::DeadSilence).count();
+                    |p: &Pattern| p.iter().filter(|m| m.mode == StepMode::DeadSilence).count();
                 assert!(silent(&out.pattern) <= silent(&state.pattern).max(MAX_SILENT_STEPS));
 
                 for (a, b) in state.dirt.iter().zip(out.dirt.iter()) {

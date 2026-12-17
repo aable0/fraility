@@ -143,6 +143,11 @@ pub enum ChopRate {
     #[default]
     Sixteenth,
     ThirtySecond,
+    // Appended in 0.2.0 (slow motion rates).
+    Quarter,
+    Half,
+    Bar,
+    TwoBars,
 }
 
 impl ChopRate {
@@ -151,8 +156,23 @@ impl ChopRate {
             Self::Eighth => 2.0,
             Self::Sixteenth => 4.0,
             Self::ThirtySecond => 8.0,
+            Self::Quarter => 1.0,
+            Self::Half => 0.5,
+            Self::Bar => 0.25,
+            Self::TwoBars => 0.125,
         }
     }
+}
+
+/// Where a gating step acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChopTail {
+    /// The gate hits the output (0.1.0 behaviour).
+    #[default]
+    Cut,
+    /// The gate closes the reverb input, so the tail rings through. Falls
+    /// back to Cut while the reverb is frozen.
+    Ring,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,10 +182,18 @@ pub enum StepMode {
     FullWall,
     /// Hard mute.
     DeadSilence,
-    /// Loops a micro-slice of the recent wall signal.
+    /// Captures the start of the step and loops it.
     Stutter,
     /// Exposes the raw drop tap, bypassing Dirt 1, Reverb, Sculpt EQ and Dirt 2.
     Drop,
+    /// The wall rises across the step.
+    Swell,
+    /// Plays the wall backwards from the step start.
+    Reverse,
+    /// The wall slows to a stop.
+    TapeStop,
+    /// A short grab of the wall held as overlapping grains.
+    Smear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,12 +218,19 @@ impl PatternSlot {
     }
 }
 
-pub type Pattern = [StepMode; STEPS];
-
 impl StepMode {
-    pub const ALL: [Self; 4] = [Self::FullWall, Self::DeadSilence, Self::Stutter, Self::Drop];
+    pub const ALL: [Self; 8] = [
+        Self::FullWall,
+        Self::DeadSilence,
+        Self::Stutter,
+        Self::Drop,
+        Self::Swell,
+        Self::Reverse,
+        Self::TapeStop,
+        Self::Smear,
+    ];
 
-    /// 2-bit code used for packed patterns.
+    /// 3-bit code; 0–3 are the 0.1.0 2-bit codes.
     #[inline]
     pub fn code(self) -> u32 {
         match self {
@@ -203,51 +238,161 @@ impl StepMode {
             Self::DeadSilence => 1,
             Self::Stutter => 2,
             Self::Drop => 3,
+            Self::Swell => 4,
+            Self::Reverse => 5,
+            Self::TapeStop => 6,
+            Self::Smear => 7,
         }
     }
 
     #[inline]
     pub fn from_code(code: u32) -> Self {
-        match code & 0b11 {
+        match code & 0b111 {
             0 => Self::FullWall,
             1 => Self::DeadSilence,
             2 => Self::Stutter,
-            _ => Self::Drop,
+            3 => Self::Drop,
+            4 => Self::Swell,
+            5 => Self::Reverse,
+            6 => Self::TapeStop,
+            _ => Self::Smear,
         }
     }
 
-    /// The next mode in UI cycling order (Full Wall -> Silence -> Stutter -> Drop).
+    /// The next mode in UI cycling order (code order, wrapping).
     pub fn next(self) -> Self {
         Self::from_code(self.code() + 1)
     }
+
+    /// Modes that play from the capture ring instead of the live wall.
+    pub fn uses_ring(self) -> bool {
+        matches!(
+            self,
+            Self::Stutter | Self::Reverse | Self::TapeStop | Self::Smear
+        )
+    }
 }
 
-/// Packs a pattern into 32 bits (2 bits per step, step 0 in the low bits),
-/// so it fits in one lock-free atomic.
-pub fn pack_pattern(pattern: &Pattern) -> u32 {
-    pattern
-        .iter()
-        .enumerate()
-        .fold(0, |acc, (i, m)| acc | (m.code() << (2 * i)))
+/// Stutter slice per step division index (the slice is `step / divisor`).
+/// Index 0 is the 0.1.0 slice.
+pub const STUTTER_DIVISORS: [u8; 8] = [4, 2, 3, 6, 8, 12, 16, 1];
+pub const MAX_RATCHET: u8 = 4;
+
+/// One sequencer step. Packed into a `u32` (see [`Step::pack`]) where the
+/// all-zero word is a plain Full Wall step, so a 0.1.0 2-bit mode code is
+/// already a valid packed step with the same meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    pub mode: StepMode,
+    /// Level, `0..=100` %.
+    pub level: u8,
+    /// Index into [`STUTTER_DIVISORS`].
+    pub division: u8,
+    /// Hits per step, `1..=4`.
+    pub ratchet: u8,
+    /// Chance that the step plays, `0..=100` %; otherwise it is Full Wall.
+    pub chance: u8,
 }
 
-/// Inverse of [`pack_pattern`]. Every `u32` is a valid pattern.
-pub fn unpack_pattern(bits: u32) -> Pattern {
-    std::array::from_fn(|i| StepMode::from_code(bits >> (2 * i)))
+impl Default for Step {
+    fn default() -> Self {
+        Self::FULL
+    }
 }
 
-/// Factory patterns for slots A–D.
-pub const DEFAULT_PATTERNS: [Pattern; PATTERN_SLOTS] = {
+impl Step {
+    pub const FULL: Self = Self::of(StepMode::FullWall);
+
+    pub const fn of(mode: StepMode) -> Self {
+        Self {
+            mode,
+            level: 100,
+            division: 0,
+            ratchet: 1,
+            chance: 100,
+        }
+    }
+
+    pub const fn at(mode: StepMode, level: u8) -> Self {
+        let mut s = Self::of(mode);
+        s.level = level;
+        s
+    }
+
+    /// Bits 0–3 mode, 4–10 `100 - level`, 11–13 division, 14–15
+    /// `ratchet - 1`, 16–22 `100 - chance`. Bits 23–31 are zero.
+    pub fn pack(self) -> u32 {
+        let level = 100 - u32::from(self.level.min(100));
+        let chance = 100 - u32::from(self.chance.min(100));
+        let ratchet = u32::from(self.ratchet.clamp(1, MAX_RATCHET) - 1);
+        self.mode.code()
+            | (level << 4)
+            | ((u32::from(self.division) & 0b111) << 11)
+            | (ratchet << 14)
+            | (chance << 16)
+    }
+
+    /// Inverse of [`Step::pack`]. Every `u32` decodes to a valid step.
+    pub fn unpack(bits: u32) -> Self {
+        Self {
+            mode: StepMode::from_code(bits & 0xF),
+            level: 100 - ((bits >> 4) & 0x7F).min(100) as u8,
+            division: ((bits >> 11) & 0b111) as u8,
+            ratchet: ((bits >> 14) & 0b11) as u8 + 1,
+            chance: 100 - ((bits >> 16) & 0x7F).min(100) as u8,
+        }
+    }
+
+    /// Level as a gain, `0..=1`.
+    #[inline]
+    pub fn gain(self) -> f32 {
+        f32::from(self.level.min(100)) * 0.01
+    }
+
+    pub fn divisor(self) -> u8 {
+        STUTTER_DIVISORS
+            .get(usize::from(self.division))
+            .copied()
+            .unwrap_or(4)
+    }
+}
+
+pub type Pattern = [Step; STEPS];
+/// Packed steps of all four slots: the persisted form.
+pub type PatternBits = [[u32; STEPS]; PATTERN_SLOTS];
+
+/// Converts a 0.1.0 packed pattern (2 bits per step, step 0 in the low bits).
+pub fn pattern_from_v1(bits: u32) -> Pattern {
+    std::array::from_fn(|i| Step::of(StepMode::from_code((bits >> (2 * i)) & 0b11)))
+}
+
+pub fn pack_pattern(pattern: &Pattern) -> [u32; STEPS] {
+    std::array::from_fn(|i| pattern.get(i).copied().unwrap_or_default().pack())
+}
+
+pub fn unpack_pattern(bits: &[u32; STEPS]) -> Pattern {
+    std::array::from_fn(|i| Step::unpack(bits.get(i).copied().unwrap_or(0)))
+}
+
+const fn modes(m: [StepMode; STEPS]) -> Pattern {
+    let mut p = [Step::FULL; STEPS];
+    let mut i = 0;
+    while i < STEPS {
+        p[i] = Step::of(m[i]);
+        i += 1;
+    }
+    p
+}
+
+/// The 0.1.0 factory patterns (A–D); old projects without saved patterns
+/// get these.
+pub const LEGACY_PATTERNS: [Pattern; PATTERN_SLOTS] = {
     use StepMode::{DeadSilence as S, Drop as D, FullWall as W, Stutter as T};
     [
-        // A: the full wall.
-        [W; STEPS],
-        // B: off-beat gate.
-        [W, W, S, W, W, W, S, W, W, W, S, W, W, W, S, S],
-        // C: stutter fill on the last beat.
-        [W, W, W, W, W, W, W, W, W, W, W, W, T, T, T, T],
-        // D: drop / wall alternation.
-        [W, W, D, D, W, W, D, D, W, W, D, D, W, S, D, D],
+        modes([W; STEPS]),
+        modes([W, W, S, W, W, W, S, W, W, W, S, W, W, W, S, S]),
+        modes([W, W, W, W, W, W, W, W, W, W, W, W, T, T, T, T]),
+        modes([W, W, D, D, W, W, D, D, W, W, D, D, W, S, D, D]),
     ]
 };
 
@@ -258,24 +403,44 @@ pub struct ChopParams {
     pub slot: PatternSlot,
     /// Click / Smooth edge control, `0` = hard clicks, `1` = micro-fades.
     pub smooth: f32,
+    /// Glide, `0..=1`: 0 = only Click / Smooth acts; up = gains and sources
+    /// crossfade over a growing part of the step, up to 4 steps.
+    pub glide: f32,
+    /// Depth, `0..=1`: blend from the untouched wall to the full pattern.
+    pub depth: f32,
+    /// Swing, `0..=0.75`: every odd step starts this fraction of a step late.
+    pub swing: f32,
+    pub tail: ChopTail,
 }
 
 impl ChopParams {
+    /// Transparent, with the 0.1.0 behaviour for the 0.2.0 controls (they are
+    /// also the legacy values old projects load with).
     pub const NEUTRAL: Self = Self {
         rate: ChopRate::Sixteenth,
-        patterns: [[StepMode::FullWall; STEPS]; PATTERN_SLOTS],
+        patterns: [[Step::FULL; STEPS]; PATTERN_SLOTS],
         slot: PatternSlot::A,
         smooth: 1.0,
+        glide: 0.0,
+        depth: 1.0,
+        swing: 0.0,
+        tail: ChopTail::Cut,
     };
 
-    /// The step mode at `step` in the active pattern.
+    /// The step at `step` in the active pattern.
     #[inline]
-    pub fn mode_at(&self, step: usize) -> StepMode {
+    pub fn step_at(&self, step: usize) -> Step {
         self.patterns
             .get(self.slot.index())
             .and_then(|p| p.get(step % STEPS))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// The step mode at `step` in the active pattern.
+    #[inline]
+    pub fn mode_at(&self, step: usize) -> StepMode {
+        self.step_at(step).mode
     }
 }
 
@@ -283,7 +448,9 @@ impl Default for ChopParams {
     fn default() -> Self {
         Self {
             smooth: 0.5,
-            patterns: DEFAULT_PATTERNS,
+            patterns: crate::presets::DEFAULT_PATTERNS,
+            glide: 0.35,
+            tail: ChopTail::Ring,
             ..Self::NEUTRAL
         }
     }
@@ -415,21 +582,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pattern_pack_round_trips() {
-        for p in DEFAULT_PATTERNS {
-            assert_eq!(unpack_pattern(pack_pattern(&p)), p);
+    fn step_pack_round_trips_and_zero_is_full_wall() {
+        assert_eq!(Step::unpack(0), Step::FULL);
+        assert_eq!(Step::FULL.pack(), 0);
+        for mode in StepMode::ALL {
+            for level in [0, 1, 37, 100] {
+                for division in 0..8 {
+                    for ratchet in 1..=MAX_RATCHET {
+                        for chance in [0, 50, 100] {
+                            let s = Step {
+                                mode,
+                                level,
+                                division,
+                                ratchet,
+                                chance,
+                            };
+                            assert_eq!(Step::unpack(s.pack()), s);
+                        }
+                    }
+                }
+            }
         }
+        // Every word decodes to an in-range step.
         let mut seed = 0x9E37_79B9_u32;
-        for _ in 0..1_000 {
+        for _ in 0..10_000 {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            assert_eq!(pack_pattern(&unpack_pattern(seed)), seed);
+            let s = Step::unpack(seed);
+            assert!(s.level <= 100 && s.chance <= 100 && (1..=4).contains(&s.ratchet));
+            assert_eq!(Step::unpack(s.pack()), s);
         }
-        assert_eq!(pack_pattern(&[StepMode::FullWall; STEPS]), 0);
-        let mut one = [StepMode::FullWall; STEPS];
-        one[15] = StepMode::Drop;
-        assert_eq!(pack_pattern(&one), 0b11 << 30);
+    }
+
+    /// 0.1.0 2-bit patterns keep their meaning: each old code is a full-level,
+    /// always-playing step of the same mode.
+    #[test]
+    fn old_two_bit_patterns_keep_their_meaning() {
+        let old = [0u32, 0x5555_5555, 0xAA00_0000, 0xF0F0_0F0F, 0x1234_5678];
+        for bits in old {
+            let p = pattern_from_v1(bits);
+            for (i, step) in p.iter().enumerate() {
+                let code = (bits >> (2 * i)) & 0b11;
+                assert_eq!(*step, Step::of(StepMode::from_code(code)));
+                assert_eq!(step.pack(), code);
+            }
+        }
+        assert_eq!(pattern_from_v1(1_343_229_968), LEGACY_PATTERNS[1]);
     }
 
     #[test]
@@ -441,16 +640,11 @@ mod tests {
     }
 
     #[test]
-    fn step_mode_cycles_through_all_four() {
+    fn step_mode_cycles_through_all_eight() {
         let mut m = StepMode::FullWall;
-        for expected in [
-            StepMode::DeadSilence,
-            StepMode::Stutter,
-            StepMode::Drop,
-            StepMode::FullWall,
-        ] {
+        for expected in StepMode::ALL.iter().cycle().skip(1).take(8) {
             m = m.next();
-            assert_eq!(m, expected);
+            assert_eq!(m, *expected);
         }
     }
 }

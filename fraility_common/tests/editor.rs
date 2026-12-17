@@ -205,7 +205,13 @@ fn step_painting_latches_the_pressed_mode() {
     let steps = rig.layout().steps();
     let w = steps.width() / STEPS as f32;
     let at = |i: usize| pos2(steps.left() + w * (i as f32 + 0.5), steps.center().y);
-    let bank = |rig: &Rig| rig.params.wall.patterns.pattern(PatternSlot::A);
+    let bank = |rig: &Rig| {
+        rig.params
+            .wall
+            .patterns
+            .pattern(PatternSlot::A)
+            .map(|s| s.mode)
+    };
     let before = bank(&rig);
     assert!(before.iter().all(|m| *m == StepMode::FullWall));
 
