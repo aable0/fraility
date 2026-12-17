@@ -526,11 +526,7 @@ impl WallParams {
     /// this. Not mapped: `master_mix`, `input_gain_db` and
     /// `pocket.sidechain` (plugin params) and the patterns (the bank).
     pub fn targets(&self, e: &EngineParams) -> Vec<(&'static str, f32)> {
-        fn dirt(
-            g: &DirtGroup,
-            d: &DirtParams,
-            ids: [&'static str; 6],
-        ) -> [(&'static str, f32); 6] {
+        fn dirt(g: &DirtGroup, d: &DirtParams, ids: [&'static str; 6]) -> [(&'static str, f32); 6] {
             let [analog, drive, digital, crush, mix, offset] = ids;
             [
                 (analog, g.analog.preview_normalized(d.analog_mode.into())),
@@ -546,20 +542,40 @@ impl WallParams {
         out.extend(dirt(
             &self.dirt1,
             &e.dirt1,
-            ["d1_analog", "d1_drive", "d1_digital", "d1_crush", "d1_mix", "d1_offset"],
+            [
+                "d1_analog",
+                "d1_drive",
+                "d1_digital",
+                "d1_crush",
+                "d1_mix",
+                "d1_offset",
+            ],
         ));
         out.extend(dirt(
             &self.dirt2,
             &e.dirt2,
-            ["d2_analog", "d2_drive", "d2_digital", "d2_crush", "d2_mix", "d2_offset"],
+            [
+                "d2_analog",
+                "d2_drive",
+                "d2_digital",
+                "d2_crush",
+                "d2_mix",
+                "d2_offset",
+            ],
         ));
         out.extend([
             ("rv_size", self.reverb_size.preview_normalized(rv.size)),
             ("rv_mix", self.reverb_mix.preview_normalized(rv.mix)),
             ("rv_tone", self.reverb_tone.preview_normalized(rv.tone)),
             ("rv_sway", self.reverb_sway.preview_normalized(rv.sway)),
-            ("rv_freeze", self.reverb_freeze.preview_normalized(rv.freeze)),
-            ("rv_shimmer", self.reverb_shimmer.preview_normalized(rv.shimmer)),
+            (
+                "rv_freeze",
+                self.reverb_freeze.preview_normalized(rv.freeze),
+            ),
+            (
+                "rv_shimmer",
+                self.reverb_shimmer.preview_normalized(rv.shimmer),
+            ),
             (
                 "rv_play_over",
                 self.reverb_play_over.preview_normalized(rv.play_over),
@@ -570,17 +586,35 @@ impl WallParams {
                 self.grain_size
                     .preview_normalized(grain_size_ms(tx.grain_size)),
             ),
-            ("tx_gdens", self.grain_density.preview_normalized(tx.grain_density)),
-            ("tx_gpitch", self.grain_pitch.preview_normalized(tx.grain_pitch)),
-            ("tx_grev", self.grain_reverse.preview_normalized(tx.grain_reverse)),
-            ("tx_gspread", self.grain_spread.preview_normalized(tx.grain_spread)),
+            (
+                "tx_gdens",
+                self.grain_density.preview_normalized(tx.grain_density),
+            ),
+            (
+                "tx_gpitch",
+                self.grain_pitch.preview_normalized(tx.grain_pitch),
+            ),
+            (
+                "tx_grev",
+                self.grain_reverse.preview_normalized(tx.grain_reverse),
+            ),
+            (
+                "tx_gspread",
+                self.grain_spread.preview_normalized(tx.grain_spread),
+            ),
             ("tx_wow", self.wow.preview_normalized(tx.wow)),
             ("tx_age", self.age.preview_normalized(tx.age)),
             ("tx_blur", self.blur.preview_normalized(tx.blur)),
             ("tx_noise", self.noise.preview_normalized(tx.noise)),
-            ("tx_bed", self.noise_bed.preview_normalized(tx.noise_bed.into())),
+            (
+                "tx_bed",
+                self.noise_bed.preview_normalized(tx.noise_bed.into()),
+            ),
             ("drift_amt", self.drift.preview_normalized(tx.drift)),
-            ("drift_rate", self.drift_speed.preview_normalized(tx.drift_speed)),
+            (
+                "drift_rate",
+                self.drift_speed.preview_normalized(tx.drift_speed),
+            ),
             ("eq_lo", self.low_cut.preview_normalized(eq.low_cut_hz)),
             ("eq_mid", self.mid_freq.preview_normalized(eq.mid_freq_hz)),
             ("eq_gain", self.mid_gain.preview_normalized(eq.mid_gain_db)),
@@ -592,10 +626,16 @@ impl WallParams {
             ("ch_depth", self.chop_depth.preview_normalized(ch.depth)),
             ("ch_swing", self.chop_swing.preview_normalized(ch.swing)),
             ("ch_tail", self.chop_tail.preview_normalized(ch.tail.into())),
-            ("mp_active", self.pocket_active.preview_normalized(mp.active)),
+            (
+                "mp_active",
+                self.pocket_active.preview_normalized(mp.active),
+            ),
             ("mp_scoop", self.pocket_scoop.preview_normalized(mp.scoop)),
             ("mp_width", self.pocket_width.preview_normalized(mp.width)),
-            ("drop_trim", self.drop_trim.preview_normalized(e.drop_trim_db)),
+            (
+                "drop_trim",
+                self.drop_trim.preview_normalized(e.drop_trim_db),
+            ),
         ]);
         out
     }
@@ -702,10 +742,7 @@ mod tests {
             .collect();
         let ids: BTreeSet<&str> = targets.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids.len(), targets.len(), "duplicate target ids");
-        assert_eq!(
-            ids,
-            map.keys().map(String::as_str).collect::<BTreeSet<_>>()
-        );
+        assert_eq!(ids, map.keys().map(String::as_str).collect::<BTreeSet<_>>());
         for (id, v) in targets {
             let default = unsafe { map[id].default_normalized_value() };
             assert!((v - default).abs() < 1e-5, "{id}: {v} vs {default}");

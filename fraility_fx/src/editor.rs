@@ -2,9 +2,10 @@
 //! drawn into the shared *Frailty* editor from `fraility_common::gui`.
 
 use crate::FrailityFxParams;
-use fraility_common::gui::theme::{AMBER, CYAN, RAILING_DIM};
-use fraility_common::gui::widgets::{caption, knob, readout, SWITCH_H};
-use fraility_common::gui::{self, EditorSpec, EditorState};
+use fraility_common::gui::theme::{AMBER, CYAN, RAILING, RAILING_DIM};
+use fraility_common::gui::widgets::{knob, plate, readout, Ctl, SWITCH_H};
+use fraility_common::gui::{self, EditorSpec, EditorState, EngineStatus};
+use fraility_common::presets::Voicing;
 use fraility_common::UiFeed;
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui::{vec2, Align, Context, Layout, Ui};
@@ -16,14 +17,21 @@ pub fn draw(
     state: &mut EditorState,
     params: &FrailityFxParams,
     feed: &UiFeed,
+    status: &EngineStatus,
 ) {
+    // Presets set only the wall on the FX.
+    let extra = |_: &Voicing| Vec::new();
     let spec = EditorSpec {
         title: "FRAILITY FX",
-        source_title: "AUDIO INPUT",
+        source_title: "AUDIO IN",
         source_width: gui::FX_SOURCE_W,
         params,
         wall: &params.wall,
         feed,
+        status,
+        scale: &params.ui_scale,
+        sidechain: Some(&params.sidechain_amount),
+        preset_extra: &extra,
     };
     gui::draw(
         ctx,
@@ -35,16 +43,34 @@ pub fn draw(
     );
 }
 
-/// Body of the `01 AUDIO INPUT` panel.
+/// Body of the `01 AUDIO IN` panel.
 pub fn source(ui: &mut Ui, setter: &ParamSetter, p: &FrailityFxParams) {
+    let w = ui.available_width();
     ui.with_layout(Layout::top_down(Align::Center), |ui| {
-        knob(ui, setter, &p.input_gain, "IN GAIN", AMBER)
-            .on_hover_text("Input Gain: drive into Dirt 1 (dry and Drop stay clean)");
+        knob(
+            ui,
+            setter,
+            &p.input_gain,
+            Ctl::new(
+                "IN GAIN",
+                AMBER,
+                "Input Gain: drive into Dirt 1 (the dry signal and Drop stay clean)",
+            ),
+        );
         ui.add_space(6.0);
-        knob(ui, setter, &p.dry_wet, "DRY/WET", CYAN);
+        knob(
+            ui,
+            setter,
+            &p.dry_wet,
+            Ctl::new(
+                "DRY/WET",
+                CYAN,
+                "Dry/Wet: 0 % is your input untouched, 100 % the whole wall",
+            ),
+        );
         ui.add_space(10.0);
-        caption(ui, "STEREO IN");
-        caption(ui, "→ DIRT 1");
+        plate(ui, "STEREO IN", Some(w), RAILING);
+        plate(ui, "→ DIRT 1", Some(w), RAILING_DIM);
     });
 }
 
@@ -54,7 +80,7 @@ pub fn drop_source(ui: &mut Ui) {
         ui,
         vec2(ui.available_width(), SWITCH_H),
         "DRY INPUT",
-        RAILING_DIM,
+        RAILING,
     )
-    .on_hover_text("Drop steps expose the clean Dry Input");
+    .on_hover_text("Drop steps reveal the clean input");
 }

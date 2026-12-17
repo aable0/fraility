@@ -54,7 +54,11 @@ fn main() -> std::process::ExitCode {
             eprintln!("{file}: {e}");
             return std::process::ExitCode::FAILURE;
         }
-        println!("{file:42} {:6.1} dB RMS  {}", 10.0 * ms.max(1e-12).log10(), p.note);
+        println!(
+            "{file:42} {:6.1} dB RMS  {}",
+            10.0 * ms.max(1e-12).log10(),
+            p.note
+        );
     }
     std::process::ExitCode::SUCCESS
 }

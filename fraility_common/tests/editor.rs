@@ -1,14 +1,17 @@
-//! Headless tests of the shared editor: layout fits, and knob, step-paint,
-//! A/B and Mutate interactions produce the expected host gestures and
-//! pattern changes.
+//! Headless tests of the shared editor: every scale and forced window size
+//! fits, every param is reachable with a tooltip, and knobs, the
+//! sequencer, A/B, Mutate, Undo and the preset menus do what they say.
 
 use fraility_common::ab::AbSlot;
+use fraility_common::gui::scale::{fit, SCALES};
 use fraility_common::gui::testing::{vertical_path, Gesture, Harness, RecordingContext};
-use fraility_common::gui::{self, EditorLayout, EditorSpec, EditorState};
+use fraility_common::gui::widgets::{reached, record_reach, Reach};
+use fraility_common::gui::{self, EditorLayout, EditorSpec, EditorState, EngineStatus, UiScale};
+use fraility_common::presets::Voicing;
 use fraility_common::{FeedWriter, UiFeed, WallParams};
 use fraility_dsp::{EngineReport, PatternSlot, StepMode, STEPS};
 use nih_plug::prelude::*;
-use nih_plug_egui::egui::{pos2, Context, PointerButton, Pos2};
+use nih_plug_egui::egui::{pos2, vec2, Context, Key, PointerButton, Pos2, Rect};
 use std::sync::Arc;
 
 #[derive(Params)]
@@ -20,6 +23,8 @@ struct TestParams {
 struct Rig {
     params: TestParams,
     feed: Arc<UiFeed>,
+    status: EngineStatus,
+    scale: UiScale,
     recorder: RecordingContext,
     state: EditorState,
     source_w: f32,
@@ -34,6 +39,8 @@ impl Rig {
                 wall: WallParams::default(),
             },
             feed: UiFeed::new(),
+            status: EngineStatus::default(),
+            scale: UiScale::default(),
             recorder: RecordingContext::default(),
             state: EditorState::default(),
             source_w,
@@ -41,15 +48,17 @@ impl Rig {
         }
     }
 
-    fn layout(&self) -> EditorLayout {
-        EditorLayout::new(self.source_w)
+    fn design(&self) -> (u32, u32) {
+        gui::window_size(self.source_w)
     }
 
     fn harness(&mut self) -> Harness {
         let state = &mut self.state;
-        Harness::new(gui::window_size(self.source_w), |ctx| {
+        let h = Harness::new(gui::window_size(self.source_w), |ctx| {
             gui::build(ctx, state)
-        })
+        });
+        record_reach(&h.ctx);
+        h
     }
 
     /// The per-frame editor closure.
@@ -57,6 +66,8 @@ impl Rig {
         let Self {
             params,
             feed,
+            status,
+            scale,
             recorder,
             state,
             source_w,
@@ -64,6 +75,7 @@ impl Rig {
         } = self;
         move |ctx| {
             let setter = ParamSetter::new(&*recorder);
+            let extra = |_: &Voicing| Vec::new();
             let spec = EditorSpec {
                 title: "FRAILITY TEST",
                 source_title: "SOURCE",
@@ -71,6 +83,10 @@ impl Rig {
                 params: &*params,
                 wall: &params.wall,
                 feed,
+                status,
+                scale,
+                sidechain: None,
+                preset_extra: &extra,
             };
             gui::draw(
                 ctx,
@@ -88,6 +104,17 @@ impl Rig {
                 },
             );
         }
+    }
+
+    /// Draws one frame and returns where everything is.
+    fn reach(&mut self, h: &mut Harness) -> Reach {
+        let mut ui = self.ui();
+        h.frame(&mut ui);
+        reached(&h.ctx)
+    }
+
+    fn pattern(&self) -> [fraility_dsp::Step; STEPS] {
+        self.params.wall.patterns.pattern(PatternSlot::A)
     }
 }
 
@@ -108,32 +135,68 @@ fn feed_everything(feed: &Arc<UiFeed>) {
     }
 }
 
-fn knob_center(cell_left: f32, row_top: f32) -> Pos2 {
-    pos2(cell_left + 28.0, row_top + 32.0)
+fn sets_of(log: &[Gesture], name: &str) -> Vec<f32> {
+    log.iter()
+        .filter_map(|g| match g {
+            Gesture::Set(n, v) if n == name => Some(*v),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
-fn renders_both_layouts_without_overflow() {
+fn every_scale_and_forced_size_fits() {
     for source_w in [gui::SYNTH_SOURCE_W, gui::FX_SOURCE_W] {
         let mut rig = Rig::new(source_w);
         feed_everything(&rig.feed);
-        let mut h = rig.harness();
-        let screen = h.screen();
-        let mut ui = rig.ui();
-        for _ in 0..4 {
-            h.frame(&mut ui);
+        let design = rig.design();
+        // The window the scaled editor opens: base x scale physical pixels
+        // at scale pixels per point, so egui still sees the design in points.
+        let mut cases: Vec<((u32, u32), f32)> = SCALES
+            .iter()
+            .map(|s| (gui::scale::scaled_size(design, *s), *s as f32 / 100.0))
+            .collect();
+        // Sizes a tiling window manager or host might force.
+        cases.extend([
+            ((900, 500), 1.0),
+            ((1920, 1080), 1.0),
+            ((design.0, 400), 1.0),
+        ]);
+        for (size, ppp) in cases {
+            let state = &mut rig.state;
+            let mut h = Harness::scaled(size, ppp, |ctx| gui::build(ctx, state));
+            let screen = h.screen();
+            let mut ui = rig.ui();
+            for _ in 0..3 {
+                h.frame(&mut ui);
+            }
+            drop(ui);
+            assert!(
+                rig.state.overflowing().is_empty(),
+                "{size:?} @ {ppp}: overflowing {:?}",
+                rig.state.overflowing()
+            );
+            // The content (design rect, through the fit transform) is
+            // inside the window, and filled at least one way.
+            let t = fit(screen, vec2(design.0 as f32, design.1 as f32));
+            let full = Rect::from_min_size(Pos2::ZERO, vec2(design.0 as f32, design.1 as f32));
+            let shown = t.mul_rect(full);
+            assert!(
+                screen.expand(0.5).contains_rect(shown),
+                "{size:?}: {shown:?}"
+            );
+            // A smaller window shrinks the content to fit one side; a
+            // larger one centres it at full size.
+            let fills = (shown.width() - screen.width()).abs() < 1.0
+                || (shown.height() - screen.height()).abs() < 1.0;
+            let centred = (shown.center() - screen.center()).length() < 1.0
+                && (shown.width() - full.width()).abs() < 1.0;
+            assert!(fills || centred, "{size:?}: {shown:?} in {screen:?}");
+            assert!(
+                rig.recorder.take().is_empty(),
+                "drawing alone sent gestures"
+            );
         }
-        drop(ui);
-        assert!(
-            rig.state.overflowing().is_empty(),
-            "overflowing panels at {source_w}: {:?}",
-            rig.state.overflowing()
-        );
-        assert!(screen.expand(0.5).contains_rect(h.ctx.used_rect()));
-        assert!(
-            rig.recorder.take().is_empty(),
-            "drawing alone sent gestures"
-        );
     }
 }
 
@@ -149,15 +212,33 @@ fn overflow_detection_catches_a_spilling_panel() {
 }
 
 #[test]
-fn knob_drag_is_one_gesture_and_double_click_resets() {
+fn every_wall_param_is_reachable_with_a_tooltip() {
     let mut rig = Rig::new(gui::FX_SOURCE_W);
-    let inner = EditorLayout::inner(rig.layout().stages[1]); // Dirt 1
-    let row_top = inner.top() + 11.0 + 2.0 + 18.0 + 2.0;
-    let drive = knob_center(inner.left(), row_top);
-    let mix = knob_center(inner.left() + 58.0, row_top);
     let mut h = rig.harness();
-    let mut ui = rig.ui();
+    let reach = rig.reach(&mut h);
+    let screen = h.screen();
+    for (_, ptr, _) in rig.params.param_map() {
+        let name = unsafe { ptr.name() };
+        let found = reach.seen.iter().find(|(n, ..)| n == name);
+        let Some((_, help, rect)) = found else {
+            panic!("{name} is not on screen");
+        };
+        assert!(help.len() > 12, "{name}: tooltip {help:?}");
+        assert!(screen.contains_rect(*rect), "{name} at {rect:?}");
+    }
+}
 
+#[test]
+fn knob_drag_wheel_reset_and_typed_entry() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let drive = reach.param("Dirt 1 Drive").expect("drive").center();
+    let mix = reach.param("Dirt 1 Mix").expect("mix").center();
+    let voices = reach.param("Reverb Size").expect("size").center();
+
+    // Drag: one gesture, rising.
+    let mut ui = rig.ui();
     h.drag(
         PointerButton::Primary,
         &vertical_path(drive, -8.0, 10),
@@ -167,24 +248,20 @@ fn knob_drag_is_one_gesture_and_double_click_resets() {
     let log = rig.recorder.take();
     assert_eq!(log.first(), Some(&Gesture::Begin("Dirt 1 Drive".into())));
     assert_eq!(log.last(), Some(&Gesture::End("Dirt 1 Drive".into())));
-    let sets: Vec<f32> = log
-        .iter()
-        .filter_map(|g| match g {
-            Gesture::Set(name, v) if name == "Dirt 1 Drive" => Some(*v),
-            _ => None,
-        })
-        .collect();
+    let sets = sets_of(&log, "Dirt 1 Drive");
     assert!(sets.len() >= 5, "{log:?}");
     assert!(
         sets.windows(2).all(|w| w[1] > w[0]),
         "drag up must raise: {sets:?}"
     );
-    let begins = log
-        .iter()
-        .filter(|g| matches!(g, Gesture::Begin(_)))
-        .count();
-    assert_eq!(begins, 1, "{log:?}");
+    assert_eq!(
+        log.iter()
+            .filter(|g| matches!(g, Gesture::Begin(_)))
+            .count(),
+        1
+    );
 
+    // Double-click resets.
     let mut ui = rig.ui();
     h.double_click(mix, &mut ui);
     drop(ui);
@@ -197,84 +274,269 @@ fn knob_drag_is_one_gesture_and_double_click_resets() {
             Gesture::End("Dirt 1 Mix".into()),
         ]
     );
+
+    // Wheel: one notch up raises by a coarse step, Shift by a fine one.
+    let now = rig.params.wall.reverb_size.unmodulated_normalized_value();
+    let mut ui = rig.ui();
+    h.wheel(voices, 1.0, &mut ui);
+    drop(ui);
+    let coarse = sets_of(&rig.recorder.take(), "Reverb Size");
+    assert_eq!(coarse.len(), 1);
+    assert!(coarse[0] > now);
+    h.modifiers.shift = true;
+    let mut ui = rig.ui();
+    h.wheel(voices, 1.0, &mut ui);
+    drop(ui);
+    h.modifiers.shift = false;
+    let fine = sets_of(&rig.recorder.take(), "Reverb Size");
+    assert_eq!(fine.len(), 1);
+    assert!(
+        fine[0] - now < coarse[0] - now,
+        "fine {fine:?} coarse {coarse:?}"
+    );
+
+    // Right-click, type, Enter.
+    let mut ui = rig.ui();
+    h.right_click(mix, &mut ui);
+    h.type_text("40", &mut ui);
+    h.key(Key::Enter, &mut ui);
+    drop(ui);
+    let want = rig
+        .params
+        .wall
+        .dirt1
+        .mix
+        .string_to_normalized_value("40")
+        .expect("parses");
+    assert_eq!(sets_of(&rig.recorder.take(), "Dirt 1 Mix"), vec![want]);
+
+    // Escape cancels.
+    let mut ui = rig.ui();
+    h.right_click(mix, &mut ui);
+    h.type_text("90", &mut ui);
+    h.key(Key::Escape, &mut ui);
+    drop(ui);
+    assert!(rig.recorder.take().is_empty());
 }
 
 #[test]
-fn step_painting_latches_the_pressed_mode() {
+fn brush_painting_level_drawing_and_the_step_editor() {
     let mut rig = Rig::new(gui::SYNTH_SOURCE_W);
-    let steps = rig.layout().steps();
-    let w = steps.width() / STEPS as f32;
-    let at = |i: usize| pos2(steps.left() + w * (i as f32 + 0.5), steps.center().y);
-    let bank = |rig: &Rig| {
-        rig.params
-            .wall
-            .patterns
-            .pattern(PatternSlot::A)
-            .map(|s| s.mode)
-    };
-    let before = bank(&rig);
-    assert!(before.iter().all(|m| *m == StepMode::FullWall));
-
+    let seq = EditorLayout::new(rig.source_w).seq();
     let mut h = rig.harness();
+    assert!(rig.pattern().iter().all(|s| s.mode == StepMode::FullWall));
+
+    // The default brush (Stutter) paints 3..=7 in one drag.
     let mut ui = rig.ui();
-    // Press on step 3 (Full Wall -> Dead Silence), drag through to 7,
-    // jumping over 5 in one frame.
-    h.drag(
-        PointerButton::Primary,
-        &[at(3), at(4), at(6), at(7)],
-        &mut ui,
-    );
+    let path: Vec<Pos2> = [3, 4, 6, 7]
+        .iter()
+        .map(|i| seq.cell_center(seq.modes, *i))
+        .collect();
+    h.drag(PointerButton::Primary, &path, &mut ui);
     drop(ui);
-    let after = bank(&rig);
-    for (i, m) in after.iter().enumerate() {
+    for (i, s) in rig.pattern().iter().enumerate() {
         let want = if (3..=7).contains(&i) {
-            StepMode::DeadSilence
+            StepMode::Stutter
         } else {
             StepMode::FullWall
         };
-        assert_eq!(*m, want, "step {i}");
+        assert_eq!(s.mode, want, "step {i}");
     }
 
-    // Right-drag erases back to Full Wall.
+    // Pick the Swell brush and click step 10; click again to clear it.
+    let reach = rig.reach(&mut h);
+    let swell = reach.button("BRUSH SWELL").expect("brush").center();
     let mut ui = rig.ui();
-    h.drag(PointerButton::Secondary, &[at(5), at(6)], &mut ui);
+    h.click(swell, &mut ui);
+    h.click(seq.cell_center(seq.modes, 10), &mut ui);
     drop(ui);
-    let erased = bank(&rig);
-    assert_eq!(erased[4], StepMode::DeadSilence);
-    assert_eq!(erased[5], StepMode::FullWall);
-    assert_eq!(erased[6], StepMode::FullWall);
-    assert_eq!(erased[7], StepMode::DeadSilence);
+    assert_eq!(rig.pattern()[10].mode, StepMode::Swell);
+    let mut ui = rig.ui();
+    h.click(seq.cell_center(seq.modes, 10), &mut ui);
+    drop(ui);
+    assert_eq!(rig.pattern()[10].mode, StepMode::FullWall);
+
+    // Right-drag erases.
+    let mut ui = rig.ui();
+    h.drag(
+        PointerButton::Secondary,
+        &[seq.cell_center(seq.modes, 5), seq.cell_center(seq.modes, 6)],
+        &mut ui,
+    );
+    drop(ui);
+    let p = rig.pattern();
+    assert_eq!(
+        (p[4].mode, p[5].mode, p[6].mode),
+        (StepMode::Stutter, StepMode::FullWall, StepMode::FullWall)
+    );
+
+    // Drag a level bar down, then draw across steps 0..=2 near the top.
+    let top = seq.levels.top() + 1.0;
+    let low = seq.levels.top() + seq.levels.height() * 0.75;
+    let mut ui = rig.ui();
+    h.drag(
+        PointerButton::Primary,
+        &[
+            pos2(seq.cell_center(seq.levels, 12).x, top),
+            pos2(seq.cell_center(seq.levels, 12).x, low),
+        ],
+        &mut ui,
+    );
+    drop(ui);
+    let l12 = rig.pattern()[12].level;
+    assert!((20..=30).contains(&l12), "level {l12}");
+    let mut ui = rig.ui();
+    let y = seq.levels.top() + seq.levels.height() * 0.5;
+    h.drag(
+        PointerButton::Primary,
+        &[
+            pos2(seq.cell_center(seq.levels, 0).x, y),
+            pos2(seq.cell_center(seq.levels, 2).x, y),
+        ],
+        &mut ui,
+    );
+    drop(ui);
+    let p = rig.pattern();
+    assert!(
+        p[..3].iter().all(|s| (45..=55).contains(&s.level)),
+        "{:?}",
+        p[..3].iter().map(|s| s.level).collect::<Vec<_>>()
+    );
+    assert_eq!(p[3].level, 100);
+
+    // Select step 4 (Stutter): ratchet 3, slices 1/8 (the 6th cell), chance down by wheel.
+    let mut ui = rig.ui();
+    h.click(seq.cell_center(seq.numbers, 4), &mut ui);
+    drop(ui);
+    let reach = rig.reach(&mut h);
+    let ratchet = reach.button("RATCHET").expect("ratchet");
+    let slices = reach.button("SLICES").expect("slices");
+    let chance = reach.button("CHANCE").expect("chance").center();
+    let cell = |r: Rect, i: usize, n: usize| {
+        pos2(
+            r.left() + r.width() * (i as f32 + 0.5) / n as f32,
+            r.center().y,
+        )
+    };
+    let mut ui = rig.ui();
+    h.click(cell(ratchet, 2, 4), &mut ui);
+    h.click(cell(slices, 5, 8), &mut ui);
+    h.wheel(chance, -3.0, &mut ui);
+    drop(ui);
+    let s = rig.pattern()[4];
+    assert_eq!(s.ratchet, 3);
+    assert_eq!(gui::chop::SLICES[5].1, s.division);
+    assert!(s.chance < 100 && s.chance >= 80, "chance {}", s.chance);
     assert!(rig.recorder.take().is_empty(), "steps are not params");
 }
 
 #[test]
-fn ab_toggle_and_mutate_buttons() {
+fn ab_mutate_undo_and_presets() {
     let mut rig = Rig::new(gui::FX_SOURCE_W);
-    let controls = rig.layout().controls();
-    let cells_y = controls.top() + 11.0 + 2.0 + 9.0;
-    let b_cell = pos2(controls.left() + 42.0, cells_y);
-    let mutate = pos2(controls.left() + 168.0, cells_y);
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let ab = reach.button("A|B").expect("A|B");
+    let b_cell = pos2(ab.left() + ab.width() * 0.75, ab.center().y);
+    let mutate = reach.button("MUTATE").expect("mutate").center();
+    let undo = reach.button("UNDO").expect("undo").center();
+    let presets = reach
+        .button("FACTORY PRESETS ▾")
+        .expect("preset menu")
+        .center();
     assert_eq!(rig.params.wall.ab.active(), AbSlot::A);
 
-    let mut h = rig.harness();
     let mut ui = rig.ui();
     h.click(b_cell, &mut ui);
     drop(ui);
     assert_eq!(rig.params.wall.ab.active(), AbSlot::B);
     rig.recorder.take();
 
+    // Mutate moves params as host gestures; Undo puts the pattern back.
     let before = rig.params.wall.patterns.bits();
     let mut ui = rig.ui();
     h.click(mutate, &mut ui);
     drop(ui);
     let gestures = rig.recorder.take();
-    let changed_steps = rig.params.wall.patterns.bits() != before;
-    assert!(changed_steps, "Mutate flips 2–4 steps");
-    assert!(
-        gestures.iter().all(|g| match g {
-            Gesture::Begin(n) | Gesture::End(n) | Gesture::Set(n, _) => !n.is_empty(),
-        }),
-        "{gestures:?}"
+    assert_ne!(
+        rig.params.wall.patterns.bits(),
+        before,
+        "Mutate flips steps"
     );
-    assert!(!gestures.is_empty(), "Mutate moves drives as host gestures");
+    assert!(!gestures.is_empty(), "Mutate moves params as host gestures");
+    assert_eq!(rig.state.history.len(), 1);
+    let reach = rig.reach(&mut h);
+    let undo_n = reach
+        .button("UNDO 1")
+        .expect("undo shows its depth")
+        .center();
+    assert_eq!(undo_n, undo);
+    let mut ui = rig.ui();
+    h.click(undo, &mut ui);
+    drop(ui);
+    assert_eq!(
+        rig.params.wall.patterns.bits(),
+        before,
+        "Undo restores the patterns"
+    );
+    assert!(rig.state.history.is_empty());
+
+    // A locked Chop section keeps the pattern.
+    let reach = rig.reach(&mut h);
+    let lock = reach.button("CH").expect("chop lock").center();
+    let mut ui = rig.ui();
+    h.click(lock, &mut ui);
+    for _ in 0..3 {
+        h.click(mutate, &mut ui);
+    }
+    drop(ui);
+    assert_eq!(rig.params.wall.patterns.bits(), before, "locked Chop");
+    assert_eq!(rig.state.history.len(), 3);
+
+    // The preset menu loads a preset (undoably) and closes.
+    rig.recorder.take();
+    let mut ui = rig.ui();
+    h.click(presets, &mut ui);
+    drop(ui);
+    let reach = rig.reach(&mut h);
+    let item = reach.button("Stutter Gate").expect("menu item").center();
+    let mut ui = rig.ui();
+    h.click(item, &mut ui);
+    drop(ui);
+    assert!(!rig.recorder.take().is_empty(), "the preset writes params");
+    assert_eq!(rig.state.preset, Some("Stutter Gate"));
+    assert_eq!(rig.state.menu, None);
+    assert_eq!(rig.state.history.len(), 4);
+
+    // Pattern presets go into the active pattern.
+    let reach = rig.reach(&mut h);
+    let menu = reach.button("PRESETS ▾").expect("pattern menu").center();
+    let mut ui = rig.ui();
+    h.click(menu, &mut ui);
+    drop(ui);
+    let reach = rig.reach(&mut h);
+    let gate = reach.button("PATTERN Gate").expect("gate item").center();
+    let mut ui = rig.ui();
+    h.click(gate, &mut ui);
+    drop(ui);
+    let slot = rig.params.wall.active_slot();
+    let want = fraility_dsp::PATTERN_PRESETS
+        .iter()
+        .find(|p| p.name == "Gate")
+        .expect("gate")
+        .steps;
+    assert_eq!(rig.params.wall.patterns.pattern(slot), want);
+}
+
+#[test]
+fn window_size_buttons_wait_for_a_reopen() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let cells = reach.button("75|100|125|150|200").expect("size cells");
+    let at_150 = pos2(cells.left() + cells.width() * 0.7, cells.center().y);
+    let mut ui = rig.ui();
+    h.click(at_150, &mut ui);
+    drop(ui);
+    assert_eq!(rig.scale.percent(), 150);
+    assert!(rig.scale.pending(), "applies on reopen");
 }

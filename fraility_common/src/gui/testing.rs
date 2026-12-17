@@ -2,9 +2,10 @@
 //! frame driver over a bare `egui::Context`, with synthetic pointer input.
 //! No window or GPU is involved.
 
-use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
+use nih_plug::prelude::{GuiContext, ParamPtr, Params, PluginApi, PluginState};
 use nih_plug_egui::egui::{
-    pos2, vec2, Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect,
+    pos2, vec2, Context, Event, FullOutput, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
+    RawInput, Rect, Vec2,
 };
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -74,7 +75,10 @@ impl GuiContext for RecordingContext {
 /// Drives an `egui::Context` frame by frame at 60 fps.
 pub struct Harness {
     pub ctx: Context,
+    /// Window size in physical pixels.
     size: (u32, u32),
+    /// Physical pixels per point (the window scale).
+    pub pixels_per_point: f32,
     time: f64,
     events: Vec<Event>,
     pub modifiers: Modifiers,
@@ -88,26 +92,47 @@ impl Harness {
         Self {
             ctx,
             size,
+            pixels_per_point: 1.0,
             time: 0.0,
             events: Vec::new(),
             modifiers: Modifiers::NONE,
         }
     }
 
+    /// A window of `size` physical pixels at `pixels_per_point`, like the
+    /// plugin window at a scale above 100 %.
+    pub fn scaled(size: (u32, u32), pixels_per_point: f32, build: impl FnOnce(&Context)) -> Self {
+        let mut h = Self::new(size, build);
+        h.pixels_per_point = pixels_per_point;
+        h
+    }
+
+    /// The window in points.
     pub fn screen(&self) -> Rect {
-        Rect::from_min_size(Pos2::ZERO, vec2(self.size.0 as f32, self.size.1 as f32))
+        Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(self.size.0 as f32, self.size.1 as f32) / self.pixels_per_point,
+        )
+    }
+
+    /// Resizes the window (a host or window manager forcing a size).
+    pub fn resize(&mut self, size: (u32, u32)) {
+        self.size = size;
     }
 
     /// Runs one frame with the queued input.
     pub fn frame(&mut self, mut ui: impl FnMut(&Context)) -> FullOutput {
         self.time += 1.0 / 60.0;
-        let input = RawInput {
+        let mut input = RawInput {
             screen_rect: Some(self.screen()),
             time: Some(self.time),
             modifiers: self.modifiers,
             events: std::mem::take(&mut self.events),
             ..RawInput::default()
         };
+        if let Some(v) = input.viewports.get_mut(&input.viewport_id) {
+            v.native_pixels_per_point = Some(self.pixels_per_point);
+        }
         self.ctx.run(input, |ctx| ui(ctx))
     }
 
@@ -145,6 +170,38 @@ impl Harness {
         self.frame(&mut ui);
     }
 
+    /// Scrolls `notches` wheel lines over `pos` (positive = up).
+    pub fn wheel(&mut self, pos: Pos2, notches: f32, mut ui: impl FnMut(&Context)) {
+        self.move_to(pos);
+        self.frame(&mut ui);
+        self.events.push(Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, notches),
+            modifiers: self.modifiers,
+        });
+        self.frame(&mut ui);
+    }
+
+    /// Presses and releases `key`.
+    pub fn key(&mut self, key: Key, mut ui: impl FnMut(&Context)) {
+        for pressed in [true, false] {
+            self.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: self.modifiers,
+            });
+            self.frame(&mut ui);
+        }
+    }
+
+    /// Types `text` into the focused field.
+    pub fn type_text(&mut self, text: &str, mut ui: impl FnMut(&Context)) {
+        self.events.push(Event::Text(text.to_owned()));
+        self.frame(&mut ui);
+    }
+
     /// A primary click (press and release on consecutive frames).
     pub fn click(&mut self, pos: Pos2, mut ui: impl FnMut(&Context)) {
         self.move_to(pos);
@@ -167,6 +224,17 @@ impl Harness {
         }
         self.frame(&mut ui);
     }
+
+    /// A secondary (right) click.
+    pub fn right_click(&mut self, pos: Pos2, mut ui: impl FnMut(&Context)) {
+        self.move_to(pos);
+        self.frame(&mut ui);
+        self.button(pos, PointerButton::Secondary, true);
+        self.frame(&mut ui);
+        self.button(pos, PointerButton::Secondary, false);
+        self.frame(&mut ui);
+        self.frame(&mut ui);
+    }
 }
 
 /// A vertical drag path of `steps` points from `start`, `dy` px apart.
@@ -174,4 +242,21 @@ pub fn vertical_path(start: Pos2, dy: f32, steps: usize) -> Vec<Pos2> {
     (0..=steps)
         .map(|i| pos2(start.x, start.y + dy * i as f32))
         .collect()
+}
+
+/// Panics unless every param in `params` was drawn (since
+/// [`super::widgets::record_reach`]) inside `screen` with a tooltip that
+/// says something.
+pub fn assert_every_param_reached(ctx: &Context, params: &dyn Params, screen: Rect) {
+    let reach = super::widgets::reached(ctx);
+    assert!(reach.on, "call record_reach first");
+    for (id, ptr, _) in params.param_map() {
+        // SAFETY: the params outlive this call.
+        let name = unsafe { ptr.name() };
+        let Some((_, help, rect)) = reach.seen.iter().find(|(n, ..)| n == name) else {
+            panic!("{id} ({name}) is not on screen");
+        };
+        assert!(help.len() > 12, "{id}: tooltip {help:?}");
+        assert!(screen.expand(0.5).contains_rect(*rect), "{id} at {rect:?}");
+    }
 }

@@ -56,17 +56,25 @@ mod tests {
         let mut h = History::default();
         h.record("first", &store);
         store.set("d1_drive", 0.6);
-        store.patterns().set_mode(PatternSlot::B, 2, StepMode::Stutter);
+        store
+            .patterns()
+            .set_mode(PatternSlot::B, 2, StepMode::Stutter);
         h.record("second", &store);
         store.set("d1_drive", 0.9);
         store.patterns().set_mode(PatternSlot::B, 2, StepMode::Drop);
 
         assert_eq!(h.undo(&store).as_deref(), Some("second"));
         assert_eq!(store.get("d1_drive"), 0.6);
-        assert_eq!(store.patterns().step(PatternSlot::B, 2).mode, StepMode::Stutter);
+        assert_eq!(
+            store.patterns().step(PatternSlot::B, 2).mode,
+            StepMode::Stutter
+        );
         assert_eq!(h.undo(&store).as_deref(), Some("first"));
         assert_eq!(store.get("d1_drive"), 0.3);
-        assert_eq!(store.patterns().step(PatternSlot::B, 2).mode, StepMode::FullWall);
+        assert_eq!(
+            store.patterns().step(PatternSlot::B, 2).mode,
+            StepMode::FullWall
+        );
         assert_eq!(h.undo(&store), None);
 
         for i in 0..UNDO_LEVELS + 5 {

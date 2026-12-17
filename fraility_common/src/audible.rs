@@ -40,9 +40,7 @@ pub fn audible(id: &str, e: &EngineParams) -> bool {
         "eq_mid" => e.sculpt.mid_gain_db > 0.0,
         "ch_rate" | "ch_smooth" | "ch_glide" | "ch_swing" | "ch_tail" => chop_on,
         "mp_scoop" | "mp_width" => e.pocket.active,
-        "drop_trim" | "drop_src" => {
-            chop_on && pattern.iter().any(|s| s.mode == StepMode::Drop)
-        }
+        "drop_trim" | "drop_src" => chop_on && pattern.iter().any(|s| s.mode == StepMode::Drop),
         _ => true,
     }
 }

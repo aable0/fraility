@@ -15,7 +15,7 @@ pub const GRAIN_SIZE: usize = 128;
 /// Number of baked shimmer frames per density level.
 pub const GRAIN_FRAMES: usize = 3;
 /// Dot densities (fraction of lit texels), from low to high drive.
-pub const GRAIN_DENSITIES: [f32; 3] = [0.04, 0.08, 0.14];
+pub const GRAIN_DENSITIES: [f32; 3] = [0.06, 0.10, 0.16];
 /// Screen pixels per texel (low-res "pixel" look).
 pub const GRAIN_PIXEL: f32 = 2.0;
 /// Seconds per grain frame.
@@ -108,7 +108,7 @@ pub fn grain_level(drive: f32) -> usize {
 
 /// Grain tint alpha (0..1) for an average Dirt drive (0..1).
 pub fn grain_alpha(drive: f32) -> f32 {
-    0.08 + 0.25 * drive.clamp(0.0, 1.0)
+    0.22 + 0.3 * drive.clamp(0.0, 1.0)
 }
 
 /// Which baked frame to show at `time` seconds.
@@ -180,7 +180,9 @@ mod tests {
         assert!(grain_alpha(0.0) < grain_alpha(0.5));
         assert!(grain_alpha(0.5) < grain_alpha(1.0));
         assert_eq!(grain_alpha(3.0), grain_alpha(1.0));
-        assert!(grain_alpha(1.0) <= 0.34);
+        assert!(grain_alpha(1.0) <= 0.55);
+        // Visible at the default drive (Dirt 1 30 %, Dirt 2 20 %).
+        assert!(grain_alpha(0.25) >= 0.25);
     }
 
     #[test]

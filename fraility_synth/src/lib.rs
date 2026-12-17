@@ -9,9 +9,7 @@
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 use fraility_common::formatters as fmt;
-use fraility_common::{
-    gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS,
-};
+use fraility_common::{gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS};
 use fraility_dsp::synth::{
     DropSource, NoiseMode, OscParams, SynthParams, SynthSource, Waveform, ATTACK_RANGE_MS,
     DECAY_RANGE_MS, DETUNE_RANGE_CENTS, MAX_UNISON, OCTAVE_RANGE, RELEASE_RANGE_MS,
@@ -83,6 +81,8 @@ pub struct FrailitySynth {
     engine: WallEngine,
     /// Scope, playhead and limiter feed for the editor.
     feed: FeedWriter,
+    /// Freeze armed / frozen for the editor.
+    status: Arc<gui::EngineStatus>,
     sample_rate: f32,
 }
 
@@ -90,6 +90,9 @@ pub struct FrailitySynth {
 pub struct FrailitySynthParams {
     #[persist = "editor-state"]
     editor_state: Arc<EguiState>,
+    /// Window scale, percent (75..200; applies when the editor reopens).
+    #[persist = "ui-scale"]
+    pub ui_scale: gui::UiScale,
 
     #[id = "osc1_wave"]
     pub osc1_wave: EnumParam<WaveChoice>,
@@ -181,6 +184,7 @@ impl Default for FrailitySynthParams {
                 let (w, h) = gui::window_size(gui::SYNTH_SOURCE_W);
                 EguiState::from_size(w, h)
             },
+            ui_scale: gui::UiScale::default(),
             osc1_wave: EnumParam::new("Osc 1 Wave", d.osc1.waveform.into()),
             osc1_octave: octave("Osc 1 Octave", d.osc1.octave),
             osc2_wave: EnumParam::new("Osc 2 Wave", d.osc2.waveform.into()),
@@ -253,23 +257,42 @@ impl FrailitySynthParams {
     /// preset's synth source and Drop Source.
     pub fn synth_targets(&self, s: &SynthParams, drop: DropSource) -> Vec<(&'static str, f32)> {
         vec![
-            ("osc1_wave", self.osc1_wave.preview_normalized(s.osc1.waveform.into())),
-            ("osc1_oct", self.osc1_octave.preview_normalized(s.osc1.octave)),
-            ("osc2_wave", self.osc2_wave.preview_normalized(s.osc2.waveform.into())),
-            ("osc2_oct", self.osc2_octave.preview_normalized(s.osc2.octave)),
+            (
+                "osc1_wave",
+                self.osc1_wave.preview_normalized(s.osc1.waveform.into()),
+            ),
+            (
+                "osc1_oct",
+                self.osc1_octave.preview_normalized(s.osc1.octave),
+            ),
+            (
+                "osc2_wave",
+                self.osc2_wave.preview_normalized(s.osc2.waveform.into()),
+            ),
+            (
+                "osc2_oct",
+                self.osc2_octave.preview_normalized(s.osc2.octave),
+            ),
             ("osc_mix", self.osc_mix.preview_normalized(s.osc_mix)),
             ("osc_lvl", self.osc_level.preview_normalized(s.osc_level)),
             (
                 "uni_voices",
-                self.unison_voices.preview_normalized(s.unison_voices as i32),
+                self.unison_voices
+                    .preview_normalized(s.unison_voices as i32),
             ),
             (
                 "uni_detune",
                 self.unison_detune.preview_normalized(s.unison_detune_cents),
             ),
             ("xmod", self.cross_mod.preview_normalized(s.cross_mod)),
-            ("noise_lvl", self.noise_level.preview_normalized(s.noise_level)),
-            ("noise_mode", self.noise_mode.preview_normalized(s.noise_mode.into())),
+            (
+                "noise_lvl",
+                self.noise_level.preview_normalized(s.noise_level),
+            ),
+            (
+                "noise_mode",
+                self.noise_mode.preview_normalized(s.noise_mode.into()),
+            ),
             ("env_a", self.attack.preview_normalized(s.attack_ms)),
             ("env_d", self.decay.preview_normalized(s.decay_ms)),
             ("env_s", self.sustain.preview_normalized(s.sustain)),
@@ -287,6 +310,7 @@ impl Default for FrailitySynth {
             source: SynthSource::new(),
             engine: WallEngine::new(),
             feed: FeedWriter::new(UiFeed::new()),
+            status: Arc::new(gui::EngineStatus::default()),
             sample_rate: SynthSource::DEFAULT_SAMPLE_RATE,
         }
     }
@@ -346,12 +370,19 @@ impl Plugin for FrailitySynth {
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let params = self.params.clone();
         let feed = self.feed.feed().clone();
-        create_egui_editor(
+        let status = self.status.clone();
+        let inner = create_egui_editor(
             self.params.editor_state.clone(),
             gui::EditorState::default(),
             gui::build,
-            move |ctx, setter, state| editor::draw(ctx, setter, state, &params, &feed),
-        )
+            move |ctx, setter, state| editor::draw(ctx, setter, state, &params, &feed, &status),
+        )?;
+        Some(Box::new(gui::ScaledEditor::new(
+            inner,
+            self.params.editor_state.clone(),
+            self.params.ui_scale.clone(),
+            gui::window_size(gui::SYNTH_SOURCE_W),
+        )))
     }
 
     fn initialize(
@@ -442,6 +473,7 @@ impl Plugin for FrailitySynth {
             );
             if editor_open {
                 self.feed.push(l, r, &report);
+                self.status.publish(&report);
             }
             start = end;
         }
@@ -534,7 +566,10 @@ mod tests {
         ] {
             assert!(ids.iter().any(|i| i == id), "{id}");
         }
-        assert!(!ids.iter().any(|i| i == "sc_amount"), "the sidechain is FX-only");
+        assert!(
+            !ids.iter().any(|i| i == "sc_amount"),
+            "the sidechain is FX-only"
+        );
         let mut unique = ids.clone();
         unique.sort();
         unique.dedup();
@@ -548,8 +583,11 @@ mod tests {
         let p = FrailitySynthParams::default();
         let mut targets = p.synth_targets(&SynthParams::default(), DropSource::DrySynth);
         targets.extend(p.wall.targets(&p.wall.engine_params()));
-        let map: std::collections::BTreeMap<String, ParamPtr> =
-            p.param_map().into_iter().map(|(id, ptr, _)| (id, ptr)).collect();
+        let map: std::collections::BTreeMap<String, ParamPtr> = p
+            .param_map()
+            .into_iter()
+            .map(|(id, ptr, _)| (id, ptr))
+            .collect();
         assert_eq!(targets.len(), map.len());
         for (id, v) in targets {
             let default = unsafe { map[id].default_normalized_value() };
@@ -568,28 +606,39 @@ mod tests {
     }
 
     #[test]
-    fn editor_renders_full_layout_without_overflow() {
-        use fraility_common::gui::testing::{Harness, RecordingContext};
+    fn editor_fits_every_scale_and_reaches_every_param() {
+        use fraility_common::gui::scale::{scaled_size, SCALES};
+        use fraility_common::gui::testing::{
+            assert_every_param_reached, Harness, RecordingContext,
+        };
+        use fraility_common::gui::widgets::record_reach;
         let params = FrailitySynthParams::default();
         let size = gui::window_size(gui::SYNTH_SOURCE_W);
         assert_eq!(params.editor_state.size(), size);
         let feed = fraility_common::UiFeed::new();
         let recorder = RecordingContext::default();
-        let mut state = gui::EditorState::default();
-        let mut h = Harness::new(size, |ctx| gui::build(ctx, &mut state));
-        for _ in 0..3 {
-            h.frame(|ctx| {
-                let setter = ParamSetter::new(&recorder);
-                editor::draw(ctx, &setter, &mut state, &params, &feed);
+        let status = gui::EngineStatus::default();
+        for scale in SCALES {
+            let mut state = gui::EditorState::default();
+            let ppp = scale as f32 / 100.0;
+            let mut h = Harness::scaled(scaled_size(size, scale), ppp, |ctx| {
+                gui::build(ctx, &mut state)
             });
+            record_reach(&h.ctx);
+            for _ in 0..3 {
+                h.frame(|ctx| {
+                    let setter = ParamSetter::new(&recorder);
+                    editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
+                });
+            }
+            assert!(
+                state.overflowing().is_empty(),
+                "{scale} %: overflowing {:?}",
+                state.overflowing()
+            );
+            assert_every_param_reached(&h.ctx, &params, h.screen());
+            assert!(recorder.take().is_empty());
         }
-        assert!(
-            state.overflowing().is_empty(),
-            "overflowing: {:?}",
-            state.overflowing()
-        );
-        assert!(h.screen().expand(0.5).contains_rect(h.ctx.used_rect()));
-        assert!(recorder.take().is_empty());
     }
 
     #[test]
@@ -620,7 +669,7 @@ mod tests {
             .ab
             .switch_to(AbSlot::B, &Store(&saved.wall.patterns));
         let fields = saved.serialize_fields();
-        for key in ["steps", "ab", "editor-state"] {
+        for key in ["steps", "ab", "editor-state", "ui-scale"] {
             assert!(fields.contains_key(key), "{key} missing from saved state");
         }
 

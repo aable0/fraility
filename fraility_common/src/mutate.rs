@@ -310,8 +310,8 @@ pub fn mutate(e: &EngineParams, opts: &MutateOptions, seed: u32) -> EngineParams
         eq.low_cut_hz =
             (finite(eq.low_cut_hz, 80.0) * octaves(&mut rng, 0.5).exp2()).clamp(lo_min, lo_max);
         let (hi_min, hi_max) = SculptParams::HIGH_CUT_RANGE;
-        eq.high_cut_hz =
-            (finite(eq.high_cut_hz, 20_000.0) * octaves(&mut rng, 0.5).exp2()).clamp(hi_min, hi_max);
+        eq.high_cut_hz = (finite(eq.high_cut_hz, 20_000.0) * octaves(&mut rng, 0.5).exp2())
+            .clamp(hi_min, hi_max);
         if eq.mid_gain_db > 0.0 {
             let (min, max) = SculptParams::MID_FREQ_RANGE;
             let mid = finite(eq.mid_freq_hz, 1_000.0).clamp(min, max);
@@ -382,12 +382,7 @@ fn flip_steps(pattern: &mut Pattern, flips: usize, rng: &mut Rng) {
 
 /// Reads the live state, mutates it and writes the result back: changed
 /// params through `store`, the active pattern straight into the bank.
-pub fn apply_mutation(
-    wall: &WallParams,
-    store: &impl ParamStore,
-    opts: &MutateOptions,
-    seed: u32,
-) {
+pub fn apply_mutation(wall: &WallParams, store: &impl ParamStore, opts: &MutateOptions, seed: u32) {
     let mut before = wall.engine_params();
     before.chop.patterns = store.patterns().load();
     let after = mutate(&before, opts, seed);
@@ -479,11 +474,8 @@ mod tests {
                         (y.level, y.division, y.ratchet, y.chance)
                     );
                 }
-                let silent = |p: &Pattern| {
-                    p.iter()
-                        .filter(|m| m.mode == StepMode::DeadSilence)
-                        .count()
-                };
+                let silent =
+                    |p: &Pattern| p.iter().filter(|m| m.mode == StepMode::DeadSilence).count();
                 assert!(silent(&b[slot]) <= silent(&a[slot]).max(MAX_SILENT_STEPS));
 
                 for (x, y) in [(state.dirt1, out.dirt1), (state.dirt2, out.dirt2)] {
@@ -517,7 +509,10 @@ mod tests {
                 );
             }
         }
-        assert!(flip_counts[2..=4].iter().all(|c| *c > 500), "{flip_counts:?}");
+        assert!(
+            flip_counts[2..=4].iter().all(|c| *c > 500),
+            "{flip_counts:?}"
+        );
         let rate = analog_changes as f32 / driving as f32;
         assert!((rate - ANALOG_FLIP_P).abs() < 0.03, "{rate}");
     }
@@ -621,11 +616,17 @@ mod tests {
         let mut e = wall.engine_params();
         e.chop.patterns = before;
         for id in &writes {
-            assert!(audible(id, &e) || id.starts_with("tx_") || id == "drift_amt", "{id}");
+            assert!(
+                audible(id, &e) || id.starts_with("tx_") || id == "drift_amt",
+                "{id}"
+            );
         }
         let drive = wall.dirt1.drive.preview_plain(store.get("d1_drive"));
         assert!((drive - 0.3).abs() <= 0.2 + 1e-4 && drive <= 0.9);
-        assert!(!writes.contains(&"eq_mid".to_string()), "mid at 0 dB is inaudible");
+        assert!(
+            !writes.contains(&"eq_mid".to_string()),
+            "mid at 0 dB is inaudible"
+        );
         assert!(!writes.contains(&"ch_rate".to_string()));
 
         // Slot A (the default active slot) changed; B–D did not.

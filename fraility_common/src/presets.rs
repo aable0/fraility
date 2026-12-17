@@ -68,7 +68,11 @@ pub fn load_preset(
     extra: &[(&'static str, f32)],
 ) {
     let v = (preset.voicing)();
-    for (id, value) in wall.targets(&v.engine).into_iter().chain(extra.iter().copied()) {
+    for (id, value) in wall
+        .targets(&v.engine)
+        .into_iter()
+        .chain(extra.iter().copied())
+    {
         store.write_param(id, value);
     }
     for (slot, pattern) in PatternSlot::ALL.iter().zip(v.engine.chop.patterns) {
@@ -596,4 +600,3 @@ pub fn render(v: &Voicing, seconds: f32, chord_s: f32, sample_rate: f32) -> (Vec
     }
     (out_l, out_r)
 }
-

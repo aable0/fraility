@@ -24,12 +24,17 @@ pub struct FrailityFx {
     engine: WallEngine,
     /// Scope, playhead and limiter feed for the editor.
     feed: FeedWriter,
+    /// Freeze armed / frozen for the editor.
+    status: Arc<gui::EngineStatus>,
 }
 
 #[derive(Params)]
 pub struct FrailityFxParams {
     #[persist = "editor-state"]
     editor_state: Arc<EguiState>,
+    /// Window scale, percent (75..200; applies when the editor reopens).
+    #[persist = "ui-scale"]
+    pub ui_scale: gui::UiScale,
 
     /// Input Gain into Dirt 1, `-24..=24` dB.
     #[id = "in_gain"]
@@ -54,6 +59,7 @@ impl Default for FrailityFxParams {
                 let (w, h) = gui::window_size(gui::FX_SOURCE_W);
                 EguiState::from_size(w, h)
             },
+            ui_scale: gui::UiScale::default(),
             input_gain: FloatParam::new("Input Gain", 0.0, FloatRange::Linear { min, max })
                 .with_unit(" dB")
                 .with_step_size(0.1),
@@ -87,6 +93,7 @@ impl Default for FrailityFx {
             params: Arc::new(FrailityFxParams::default()),
             engine: WallEngine::new(),
             feed: FeedWriter::new(UiFeed::new()),
+            status: Arc::new(gui::EngineStatus::default()),
         }
     }
 }
@@ -134,12 +141,19 @@ impl Plugin for FrailityFx {
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let params = self.params.clone();
         let feed = self.feed.feed().clone();
-        create_egui_editor(
+        let status = self.status.clone();
+        let inner = create_egui_editor(
             self.params.editor_state.clone(),
             gui::EditorState::default(),
             gui::build,
-            move |ctx, setter, state| editor::draw(ctx, setter, state, &params, &feed),
-        )
+            move |ctx, setter, state| editor::draw(ctx, setter, state, &params, &feed, &status),
+        )?;
+        Some(Box::new(gui::ScaledEditor::new(
+            inner,
+            self.params.editor_state.clone(),
+            self.params.ui_scale.clone(),
+            gui::window_size(gui::FX_SOURCE_W),
+        )))
     }
 
     fn initialize(
@@ -180,6 +194,7 @@ impl Plugin for FrailityFx {
                     .process_block_with(left, right, &inputs, &engine_params, &transport);
             if self.params.editor_state.is_open() {
                 self.feed.push(left, right, &report);
+                self.status.publish(&report);
             }
         }
         PROCESS_STATUS
@@ -246,28 +261,39 @@ mod tests {
     }
 
     #[test]
-    fn editor_renders_full_layout_without_overflow() {
-        use fraility_common::gui::testing::{Harness, RecordingContext};
+    fn editor_fits_every_scale_and_reaches_every_param() {
+        use fraility_common::gui::scale::{scaled_size, SCALES};
+        use fraility_common::gui::testing::{
+            assert_every_param_reached, Harness, RecordingContext,
+        };
+        use fraility_common::gui::widgets::record_reach;
         let params = FrailityFxParams::default();
         let size = gui::window_size(gui::FX_SOURCE_W);
         assert_eq!(params.editor_state.size(), size);
         let feed = fraility_common::UiFeed::new();
         let recorder = RecordingContext::default();
-        let mut state = gui::EditorState::default();
-        let mut h = Harness::new(size, |ctx| gui::build(ctx, &mut state));
-        for _ in 0..3 {
-            h.frame(|ctx| {
-                let setter = ParamSetter::new(&recorder);
-                editor::draw(ctx, &setter, &mut state, &params, &feed);
+        let status = gui::EngineStatus::default();
+        for scale in SCALES {
+            let mut state = gui::EditorState::default();
+            let ppp = scale as f32 / 100.0;
+            let mut h = Harness::scaled(scaled_size(size, scale), ppp, |ctx| {
+                gui::build(ctx, &mut state)
             });
+            record_reach(&h.ctx);
+            for _ in 0..3 {
+                h.frame(|ctx| {
+                    let setter = ParamSetter::new(&recorder);
+                    editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
+                });
+            }
+            assert!(
+                state.overflowing().is_empty(),
+                "{scale} %: overflowing {:?}",
+                state.overflowing()
+            );
+            assert_every_param_reached(&h.ctx, &params, h.screen());
+            assert!(recorder.take().is_empty());
         }
-        assert!(
-            state.overflowing().is_empty(),
-            "overflowing: {:?}",
-            state.overflowing()
-        );
-        assert!(h.screen().expand(0.5).contains_rect(h.ctx.used_rect()));
-        assert!(recorder.take().is_empty());
     }
 
     #[test]
@@ -298,7 +324,7 @@ mod tests {
             .ab
             .switch_to(AbSlot::B, &Store(&saved.wall.patterns));
         let fields = saved.serialize_fields();
-        for key in ["steps", "ab", "editor-state"] {
+        for key in ["steps", "ab", "editor-state", "ui-scale"] {
             assert!(fields.contains_key(key), "{key} missing from saved state");
         }
 

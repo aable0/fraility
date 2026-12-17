@@ -1,29 +1,40 @@
-//! The 16-step Chop Sequencer strip: colour-coded steps, click/drag
-//! painting and the live playhead.
+//! The 16-step Chop Sequencer: brush picker, mode row, level bars, step
+//! numbers and the per-step editor, with the live playhead.
 //!
-//! Painting: a primary press on a step advances it to the next mode and
-//! latches that mode; dragging paints the latched mode onto every step the
-//! pointer crosses. A secondary (right) press/drag paints Full Wall.
-//! Painting changes the mode only; a step's level shows as the height of
-//! its block.
+//! - **Mode row:** a press paints the selected brush (pressing a step that
+//!   already has it turns it back to Full Wall) and dragging paints every
+//!   step crossed. A right press/drag erases to Full Wall.
+//! - **Level bars:** press and drag up/down to set a level; drag sideways to
+//!   draw levels across steps.
+//! - **Numbers:** a click selects the step for the step editor (level,
+//!   chance, ratchet, stutter slices).
+//!
+//! Full Wall steps are quiet, dithered sage, so the events stand out.
 
-use super::theme::{self, mono, ACID, AMBER, CYAN, MAGENTA, RAILING, RAILING_DIM, WELL};
-use super::widgets::cell_at;
+use super::texture::hash;
+use super::theme::{
+    self, lit_fill, mono, ACID, AMBER, CYAN, MAGENTA, RAILING, RAILING_DIM, SAGE, SAGE_DEEP, WELL,
+};
+use super::widgets::{cell_at, drag_number, mark, paint_cells, paint_plate, CAPTION_H, SWITCH_H};
 use crate::patterns::PatternBank;
-use fraility_dsp::{PatternSlot, StepMode, STEPS};
-use nih_plug_egui::egui::{pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui};
+use fraility_dsp::{PatternSlot, Step, StepMode, MAX_RATCHET, STEPS};
+use nih_plug_egui::egui::{
+    pos2, vec2, Align2, Color32, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
+};
 
-/// Fill colour of a step mode.
+/// Fill colour of a step mode (Full Wall is the quiet one).
 pub fn step_color(mode: StepMode) -> Color32 {
     match mode {
-        StepMode::FullWall => ACID,
+        StepMode::FullWall => SAGE_DEEP,
         StepMode::DeadSilence => WELL,
-        StepMode::Stutter => MAGENTA,
+        StepMode::Stutter => theme::MAGENTA_LIT,
         StepMode::Drop => CYAN,
-        StepMode::Swell => ACID.lerp_to_gamma(RAILING, 0.45),
+        StepMode::Swell => ACID,
         StepMode::Reverse => AMBER,
-        StepMode::TapeStop => AMBER.lerp_to_gamma(WELL, 0.4),
-        StepMode::Smear => MAGENTA.lerp_to_gamma(CYAN, 0.5),
+        StepMode::TapeStop => AMBER.lerp_to_gamma(RAILING, 0.55),
+        StepMode::Smear => MAGENTA
+            .lerp_to_gamma(CYAN, 0.5)
+            .lerp_to_gamma(RAILING, 0.35),
     }
 }
 
@@ -54,7 +65,7 @@ pub fn step_name(mode: StepMode) -> &'static str {
     }
 }
 
-/// A short name for the legend.
+/// A short name for the brush cells.
 pub fn step_short_name(mode: StepMode) -> &'static str {
     match mode {
         StepMode::FullWall => "WALL",
@@ -64,7 +75,52 @@ pub fn step_short_name(mode: StepMode) -> &'static str {
     }
 }
 
-/// The paint state latched by a press on the strip.
+/// What a step mode does, for the brush tooltips.
+pub fn step_help(mode: StepMode) -> &'static str {
+    match mode {
+        StepMode::FullWall => "Full Wall: the wall plays at the step's level",
+        StepMode::DeadSilence => {
+            "Dead Silence: the wall cuts out (with Ring, the reverb tail rings on)"
+        }
+        StepMode::Stutter => "Stutter: the start of the step repeats in slices (set SLICES)",
+        StepMode::Drop => "Drop: the wall drops away to the raw Drop Source",
+        StepMode::Swell => "Swell: the wall fades in across the step",
+        StepMode::Reverse => "Reverse: the wall plays backwards",
+        StepMode::TapeStop => "Tape Stop: the wall slows down to a halt",
+        StepMode::Smear => "Smear: a grab of the wall held as soft grains",
+    }
+}
+
+/// Stutter slice cells, slowest first: (label, index into
+/// [`STUTTER_DIVISORS`]).
+pub const SLICES: [(&str, u8); 8] = [
+    ("1", 7),
+    ("2", 1),
+    ("3", 2),
+    ("4", 0),
+    ("6", 3),
+    ("8", 4),
+    ("12", 5),
+    ("16", 6),
+];
+
+/// GUI-only sequencer state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqState {
+    pub brush: StepMode,
+    pub selected: usize,
+}
+
+impl Default for SeqState {
+    fn default() -> Self {
+        Self {
+            brush: StepMode::Stutter,
+            selected: 0,
+        }
+    }
+}
+
+/// The paint state latched by a press on the mode row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaintLatch {
     pub mode: StepMode,
@@ -72,11 +128,12 @@ pub struct PaintLatch {
 }
 
 impl PaintLatch {
-    /// Starts painting at `step`, whose current mode is `current`. Primary
-    /// presses advance the step; secondary presses erase to Full Wall.
-    pub fn begin(step: usize, current: StepMode, primary: bool) -> Self {
-        let mode = if primary {
-            current.next()
+    /// Starts painting at `step`, whose current mode is `current`. A
+    /// primary press paints `brush`, or Full Wall if the step already has
+    /// it; a secondary press erases to Full Wall.
+    pub fn begin(step: usize, current: StepMode, brush: StepMode, primary: bool) -> Self {
+        let mode = if primary && current != brush {
+            brush
         } else {
             StepMode::FullWall
         };
@@ -99,20 +156,150 @@ impl PaintLatch {
     }
 }
 
-/// Handles painting input over the step `rect` and draws the steps.
-/// `playhead` is the step to highlight while audio is running.
-pub fn step_strip(
+/// Level (0..=100) for a pointer at `y` over a bar area `top..bottom`.
+pub fn level_at(y: f32, top: f32, bottom: f32) -> u8 {
+    let h = (bottom - top).max(1.0);
+    ((1.0 - (y - top) / h).clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+/// Sub-areas of the sequencer.
+#[derive(Debug, Clone, Copy)]
+pub struct SeqLayout {
+    pub brushes: Rect,
+    pub modes: Rect,
+    pub levels: Rect,
+    pub numbers: Rect,
+    pub editor: Rect,
+}
+
+impl SeqLayout {
+    pub const BRUSH_LABEL_W: f32 = 50.0;
+
+    pub fn new(area: Rect) -> Self {
+        let row =
+            |y: f32, h: f32| Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + h));
+        let brushes = row(area.top(), SWITCH_H);
+        let modes = row(brushes.bottom() + 6.0, 20.0);
+        let editor = row(area.bottom() - SWITCH_H, SWITCH_H);
+        let numbers = row(editor.top() - 6.0 - 14.0, 14.0);
+        let levels = Rect::from_min_max(
+            pos2(area.left(), modes.bottom() + 2.0),
+            pos2(
+                area.right(),
+                (numbers.top() - 2.0).max(modes.bottom() + 32.0),
+            ),
+        );
+        Self {
+            brushes,
+            modes,
+            levels,
+            numbers,
+            editor,
+        }
+    }
+
+    pub fn step_w(&self) -> f32 {
+        self.modes.width() / STEPS as f32
+    }
+
+    /// Centre of step `i`'s cell in `row`.
+    pub fn cell_center(&self, row: Rect, i: usize) -> Pos2 {
+        pos2(
+            row.left() + self.step_w() * (i as f32 + 0.5),
+            row.center().y,
+        )
+    }
+}
+
+/// Handles input on and draws the whole sequencer in `area`.
+pub fn sequencer(
     ui: &mut Ui,
-    rect: Rect,
+    area: Rect,
     bank: &PatternBank,
     slot: PatternSlot,
     playhead: Option<usize>,
+    seq: &mut SeqState,
 ) {
-    let response = ui.interact(
-        rect,
-        Id::new("fraility-chop-steps"),
-        Sense::click_and_drag(),
+    let l = SeqLayout::new(area);
+    brush_picker(ui, l.brushes, seq);
+    mode_row(ui, &l, bank, slot, seq.brush);
+    level_bars(ui, &l, bank, slot);
+    numbers(ui, &l, seq);
+    step_editor(ui, l.editor, bank, slot, seq);
+    paint_steps(ui, &l, bank, slot, playhead, seq);
+}
+
+fn brush_picker(ui: &mut Ui, rect: Rect, seq: &mut SeqState) {
+    paint_plate(
+        ui,
+        pos2(rect.left(), rect.top() + (rect.height() - CAPTION_H) / 2.0),
+        "BRUSH",
+        AMBER,
     );
+    let cells = Rect::from_min_max(
+        pos2(rect.left() + SeqLayout::BRUSH_LABEL_W, rect.top()),
+        rect.max,
+    );
+    let n = StepMode::ALL.len();
+    let w = cells.width() / n as f32;
+    for (i, mode) in StepMode::ALL.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            pos2(cells.left() + w * i as f32, cells.top()),
+            vec2(w, cells.height()),
+        );
+        mark(ui, &format!("BRUSH {}", step_name(*mode)), cell);
+        let r = ui
+            .interact(cell, Id::new(("fraility-brush", i)), Sense::click())
+            .on_hover_text(step_help(*mode));
+        if r.clicked() {
+            seq.brush = *mode;
+        }
+        let painter = ui.painter();
+        let on = seq.brush == *mode;
+        painter.rect_filled(cell, 0.0, if on { RAILING } else { WELL });
+        let sw = Rect::from_min_size(cell.left_top() + vec2(3.0, 4.0), vec2(10.0, 10.0));
+        painter.rect_filled(sw, 0.0, step_color(*mode));
+        painter.rect_stroke(
+            sw,
+            0.0,
+            Stroke::new(1.0_f32, RAILING_DIM),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            pos2(sw.right() + 4.0, cell.center().y),
+            Align2::LEFT_CENTER,
+            step_short_name(*mode),
+            mono(theme::TEXT_CAPTION),
+            if on { WELL } else { RAILING },
+        );
+        let stroke = if r.hovered() { AMBER } else { RAILING_DIM };
+        painter.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+    }
+}
+
+fn step_under(rect: Rect, pos: Option<Pos2>) -> Option<usize> {
+    pos.filter(|p| p.y >= rect.top() && p.y < rect.bottom())
+        .and_then(|p| cell_at(p.x, rect.left(), rect.width(), STEPS))
+}
+
+fn step_clamped(rect: Rect, pos: Option<Pos2>) -> Option<usize> {
+    pos.and_then(|p| {
+        cell_at(
+            p.x.clamp(rect.left(), rect.right() - 0.01),
+            rect.left(),
+            rect.width(),
+            STEPS,
+        )
+    })
+}
+
+fn mode_row(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot, brush: StepMode) {
+    let rect = l.modes;
+    let response = ui
+        .interact(rect, Id::new("fraility-chop-modes"), Sense::click_and_drag())
+        .on_hover_text(
+            "Click paints the brush (again: back to Full Wall), drag paints across, right-click erases",
+        );
     let latch_id = response.id.with("latch");
     let (p_pressed, s_pressed, any_down, pos) = ui.input(|i| {
         (
@@ -122,29 +309,17 @@ pub fn step_strip(
             i.pointer.interact_pos(),
         )
     });
-    let step_under = |pos: Option<nih_plug_egui::egui::Pos2>| {
-        pos.filter(|p| p.y >= rect.top() && p.y < rect.bottom())
-            .and_then(|p| cell_at(p.x, rect.left(), rect.width(), STEPS))
-    };
-    let drag_step = pos.and_then(|p| {
-        cell_at(
-            p.x.clamp(rect.left(), rect.right() - 0.01),
-            rect.left(),
-            rect.width(),
-            STEPS,
-        )
-    });
-
     if p_pressed || s_pressed {
-        if let Some(step) = step_under(pos) {
-            let latch = PaintLatch::begin(step, bank.step(slot, step).mode, p_pressed);
+        if let Some(step) = step_under(rect, pos) {
+            let latch = PaintLatch::begin(step, bank.step(slot, step).mode, brush, p_pressed);
             bank.set_mode(slot, step, latch.mode);
             ui.data_mut(|d| d.insert_temp(latch_id, latch));
         }
     } else if any_down {
-        if let (Some(mut latch), Some(step)) =
-            (ui.data(|d| d.get_temp::<PaintLatch>(latch_id)), drag_step)
-        {
+        if let (Some(mut latch), Some(step)) = (
+            ui.data(|d| d.get_temp::<PaintLatch>(latch_id)),
+            step_clamped(rect, pos),
+        ) {
             if let Some(range) = latch.drag_to(step) {
                 for s in range {
                     bank.set_mode(slot, s, latch.mode);
@@ -155,91 +330,397 @@ pub fn step_strip(
     } else {
         ui.data_mut(|d| d.remove::<PaintLatch>(latch_id));
     }
+}
 
-    if !ui.is_rect_visible(rect) {
-        return;
+/// The level-draw latch: the last step written.
+#[derive(Debug, Clone, Copy)]
+struct LevelLatch(usize);
+
+fn level_bars(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot) {
+    let rect = l.levels;
+    let response = ui
+        .interact(
+            rect,
+            Id::new("fraility-chop-levels"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_text("Step levels: drag up or down to set, drag sideways to draw across steps");
+    let latch_id = response.id.with("latch");
+    let (pressed, down, pos) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let set = |s: usize, y: f32| {
+        let mut st = bank.step(slot, s);
+        st.level = level_at(y, rect.top(), rect.bottom());
+        bank.set_step(slot, s, st);
+    };
+    if pressed {
+        if let (Some(step), Some(p)) = (step_under(rect, pos), pos) {
+            set(step, p.y);
+            ui.data_mut(|d| d.insert_temp(latch_id, LevelLatch(step)));
+        }
+    } else if down {
+        if let (Some(LevelLatch(last)), Some(step), Some(p)) = (
+            ui.data(|d| d.get_temp::<LevelLatch>(latch_id)),
+            step_clamped(rect, pos),
+            pos,
+        ) {
+            let (a, b) = (last.min(step), last.max(step));
+            for s in a..=b {
+                set(s, p.y);
+            }
+            ui.data_mut(|d| d.insert_temp(latch_id, LevelLatch(step)));
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<LevelLatch>(latch_id));
     }
-    let painter = ui.painter();
-    let w = rect.width() / STEPS as f32;
-    let pattern = bank.pattern(slot);
-    let hovered = response.hover_pos().and_then(|p| step_under(Some(p)));
-    for (i, step) in pattern.iter().enumerate() {
-        let mode = &step.mode;
-        let cell = Rect::from_min_size(
-            pos2(rect.left() + w * i as f32, rect.top()),
-            vec2(w, rect.height()),
+}
+
+fn numbers(ui: &mut Ui, l: &SeqLayout, seq: &mut SeqState) {
+    let rect = l.numbers;
+    let response = ui
+        .interact(rect, Id::new("fraility-chop-numbers"), Sense::click())
+        .on_hover_text("Click a step number to edit its chance, ratchet and slices below");
+    if response.clicked() {
+        if let Some(step) = step_under(rect, response.interact_pointer_pos()) {
+            seq.selected = step;
+        }
+    }
+}
+
+fn step_editor(ui: &mut Ui, rect: Rect, bank: &PatternBank, slot: PatternSlot, seq: &SeqState) {
+    let i = seq.selected % STEPS;
+    let step = bank.step(slot, i);
+    let painter_y = rect.top() + (rect.height() - CAPTION_H) / 2.0;
+    let title = format!("STEP {:>2} · {}", i + 1, step_name(step.mode));
+    let t = paint_plate(ui, pos2(rect.left(), painter_y), &title, AMBER);
+    let mut x = t.right().max(rect.left() + 150.0) + 10.0;
+    let write = |s: Step| bank.set_step(slot, i, s);
+
+    // Level and chance fields.
+    for (label, value, default, help, dim, kind) in [
+        (
+            "LEVEL",
+            step.level,
+            100,
+            "How loud this step plays the wall",
+            step.mode == StepMode::DeadSilence,
+            0,
+        ),
+        (
+            "CHANCE",
+            step.chance,
+            100,
+            "How often the step's event plays; otherwise it is Full Wall",
+            step.mode == StepMode::FullWall,
+            1,
+        ),
+    ] {
+        let cap = paint_plate(
+            ui,
+            pos2(x, painter_y),
+            label,
+            if dim { RAILING_DIM } else { RAILING },
         );
-        let block = cell.shrink2(vec2(2.0, 0.0));
+        let field = Rect::from_min_size(
+            pos2(cap.right() + 2.0, rect.top()),
+            vec2(54.0, rect.height()),
+        );
+        mark(ui, label, field);
+        let mut child = ui.new_child(nih_plug_egui::egui::UiBuilder::new().max_rect(field));
+        let (r, v) = drag_number(
+            &mut child,
+            Id::new(("fraility-step-field", kind)),
+            field.size(),
+            value,
+            (0, 100),
+            default,
+            &format!("{value}%"),
+        );
+        r.on_hover_text(help);
+        if let Some(v) = v {
+            let mut s = step;
+            if kind == 0 {
+                s.level = v;
+            } else {
+                s.chance = v;
+            }
+            write(s);
+        }
+        x = field.right() + 10.0;
+    }
+
+    // Ratchet and slices cells.
+    let ratchets: Vec<String> = (1..=MAX_RATCHET).map(|r| r.to_string()).collect();
+    let ratchet_labels: Vec<&str> = ratchets.iter().map(String::as_str).collect();
+    let slice_labels: Vec<&str> = SLICES.iter().map(|(l, _)| *l).collect();
+    let slices_dim = step.mode != StepMode::Stutter;
+    for (label, labels, selected, w, help, dim, kind) in [
+        (
+            "RATCHET",
+            ratchet_labels.as_slice(),
+            usize::from(step.ratchet.clamp(1, MAX_RATCHET) - 1),
+            96.0,
+            "Hits per step: the step's event re-triggers (Full Wall and Drop pulse)",
+            false,
+            0,
+        ),
+        (
+            "SLICES",
+            slice_labels.as_slice(),
+            SLICES
+                .iter()
+                .position(|(_, d)| *d == step.division)
+                .unwrap_or(3),
+            176.0,
+            "Stutter slices per step: how short the repeated grab is",
+            slices_dim,
+            1,
+        ),
+    ] {
+        if x + 60.0 + w > rect.right() {
+            break;
+        }
+        let cap = paint_plate(
+            ui,
+            pos2(x, painter_y),
+            label,
+            if dim { RAILING_DIM } else { RAILING },
+        );
+        let cells =
+            Rect::from_min_size(pos2(cap.right() + 2.0, rect.top()), vec2(w, rect.height()));
+        mark(ui, label, cells);
+        let r = ui
+            .interact(
+                cells,
+                Id::new(("fraility-step-cells", kind)),
+                Sense::click(),
+            )
+            .on_hover_text(help);
+        paint_cells(ui, cells, labels, Some(selected), AMBER, dim);
+        if r.clicked() {
+            if let Some(c) = r
+                .interact_pointer_pos()
+                .and_then(|p| cell_at(p.x, cells.left(), cells.width(), labels.len()))
+            {
+                let mut s = step;
+                if kind == 0 {
+                    s.ratchet = c as u8 + 1;
+                } else if let Some((_, d)) = SLICES.get(c) {
+                    s.division = *d;
+                }
+                write(s);
+            }
+        }
+        x = cells.right() + 10.0;
+    }
+}
+
+/// Sparse dither dots over a Full Wall block (quiet texture).
+fn dither(painter: &Painter, rect: Rect, seed: u32, color: Color32) {
+    let mut shapes = Vec::new();
+    let cols = (rect.width() / 3.0) as u32;
+    let rows = (rect.height() / 3.0) as u32;
+    for y in 0..rows {
+        for x in 0..cols {
+            if hash(seed ^ (y * 977 + x * 131)).is_multiple_of(7) {
+                let p = rect.left_top() + vec2(x as f32 * 3.0 + 1.0, y as f32 * 3.0 + 1.0);
+                shapes.push(Shape::rect_filled(
+                    Rect::from_min_size(p, vec2(1.0, 1.0)),
+                    0.0,
+                    color,
+                ));
+            }
+        }
+    }
+    painter.extend(shapes);
+}
+
+fn paint_steps(
+    ui: &Ui,
+    l: &SeqLayout,
+    bank: &PatternBank,
+    slot: PatternSlot,
+    playhead: Option<usize>,
+    seq: &SeqState,
+) {
+    let painter = ui.painter();
+    let w = l.step_w();
+    let pattern = bank.pattern(slot);
+    let hover = ui.input(|i| i.pointer.hover_pos());
+    let hovered_mode = step_under(l.modes, hover);
+    let hovered_level = step_under(l.levels, hover);
+    // Level area background and 25 % guides.
+    painter.rect_filled(l.levels, 0.0, WELL);
+    for q in [0.25, 0.5, 0.75] {
+        let y = l.levels.bottom() - l.levels.height() * q;
+        painter.line_segment(
+            [pos2(l.levels.left(), y), pos2(l.levels.right(), y)],
+            Stroke::new(1.0_f32, Color32::from_gray(0x33)),
+        );
+    }
+    for (i, step) in pattern.iter().enumerate() {
+        let x = l.modes.left() + w * i as f32;
+        let cell = |row: Rect| {
+            Rect::from_min_max(pos2(x + 1.5, row.top()), pos2(x + w - 1.5, row.bottom()))
+        };
+        let mode_cell = cell(l.modes);
+        let level_cell = cell(l.levels);
         let lit = playhead == Some(i);
-        let mut fill = step_color(*mode);
-        if lit && *mode != StepMode::DeadSilence {
-            fill = fill.lerp_to_gamma(RAILING, 0.45);
+        let event = step.mode != StepMode::FullWall;
+
+        // Mode block.
+        painter.rect_filled(mode_cell, 0.0, step_color(step.mode));
+        if !event {
+            dither(painter, mode_cell, i as u32 * 31 + 7, SAGE);
         }
-        if *mode != StepMode::DeadSilence && step.level < 100 {
-            // Level: the block fills from the bottom.
-            painter.rect_filled(block, 0.0, WELL);
-            let h = block.height() * step.gain().max(0.06);
-            let bar = Rect::from_min_max(pos2(block.left(), block.bottom() - h), block.max);
-            painter.rect_filled(bar, 0.0, fill);
-        } else {
-            painter.rect_filled(block, 0.0, fill);
-        }
-        if *mode == StepMode::DeadSilence {
+        if step.mode == StepMode::DeadSilence {
             painter.rect_stroke(
-                block,
+                mode_cell,
                 0.0,
                 Stroke::new(1.0_f32, RAILING_DIM),
                 StrokeKind::Inside,
             );
         }
-        if lit {
-            painter.rect_stroke(
-                block.expand(1.0),
-                0.0,
-                Stroke::new(2.0_f32, RAILING),
-                StrokeKind::Outside,
+        // Events carry their letter; Full Wall stays a quiet texture.
+        if event {
+            let glyph_color = if step.mode == StepMode::DeadSilence {
+                RAILING
+            } else {
+                WELL
+            };
+            painter.text(
+                mode_cell.center(),
+                Align2::CENTER_CENTER,
+                step_glyph(step.mode),
+                mono(theme::TEXT_HEADER),
+                glyph_color,
             );
-        } else if hovered == Some(i) {
+        }
+        // Ratchet ticks in the top-right corner.
+        for k in 0..step.ratchet.saturating_sub(1) {
+            let p = pos2(
+                mode_cell.right() - 4.0 - f32::from(k) * 4.0,
+                mode_cell.top() + 2.0,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(p, vec2(2.0, 3.0)),
+                0.0,
+                if event { WELL } else { RAILING },
+            );
+        }
+
+        // Level bar.
+        if step.mode != StepMode::DeadSilence {
+            let h = level_cell.height() * step.gain().max(0.03);
+            let bar = Rect::from_min_max(
+                pos2(level_cell.left(), level_cell.bottom() - h),
+                level_cell.max,
+            );
+            let fill = if event { step_color(step.mode) } else { SAGE };
+            painter.rect_filled(bar, 0.0, fill);
+            if !event {
+                dither(painter, bar, i as u32 * 17 + 3, SAGE_DEEP);
+            }
+            painter.line_segment(
+                [bar.left_top(), bar.right_top()],
+                Stroke::new(2.0_f32, if event { RAILING } else { RAILING_DIM }),
+            );
+        } else {
+            painter.text(
+                level_cell.center(),
+                Align2::CENTER_CENTER,
+                "—",
+                mono(theme::TEXT_CAPTION),
+                RAILING_DIM,
+            );
+        }
+        if step.mode == StepMode::Stutter {
+            let label = SLICES
+                .iter()
+                .find(|(_, d)| *d == step.division)
+                .map_or("", |(l, _)| *l);
+            let tag = Rect::from_min_size(
+                pos2(level_cell.left() + 2.0, level_cell.top() + 2.0),
+                vec2(20.0, CAPTION_H),
+            );
+            painter.rect_filled(tag, 0.0, WELL);
+            painter.text(
+                tag.center(),
+                Align2::CENTER_CENTER,
+                format!("/{label}"),
+                mono(theme::TEXT_CAPTION),
+                theme::MAGENTA_LIT,
+            );
+        }
+
+        // Hover, then the playhead on top.
+        if hovered_mode == Some(i) {
             painter.rect_stroke(
-                block,
+                mode_cell,
                 0.0,
                 Stroke::new(1.0_f32, RAILING),
                 StrokeKind::Inside,
             );
         }
-        let text = if *mode == StepMode::DeadSilence || lit {
-            RAILING
-        } else {
-            WELL
-        };
-        let text = if lit && *mode != StepMode::DeadSilence {
-            WELL
-        } else {
-            text
-        };
-        painter.text(
-            block.center(),
-            Align2::CENTER_CENTER,
-            step_glyph(*mode),
-            mono(theme::TEXT_HEADER),
-            text,
-        );
-        // Step number below, heavier on each beat.
+        if hovered_level == Some(i) {
+            painter.rect_stroke(
+                level_cell,
+                0.0,
+                Stroke::new(1.0_f32, AMBER),
+                StrokeKind::Inside,
+            );
+        }
+        if lit {
+            let column = Rect::from_min_max(mode_cell.left_top(), level_cell.right_bottom());
+            painter.rect_stroke(
+                column.expand(1.5),
+                0.0,
+                Stroke::new(2.0_f32, RAILING),
+                StrokeKind::Outside,
+            );
+            let top = mode_cell.top() - 3.0;
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(column.center().x - 5.0, top - 5.0),
+                    pos2(column.center().x + 5.0, top - 5.0),
+                    pos2(column.center().x, top),
+                ],
+                RAILING,
+                Stroke::NONE,
+            ));
+        }
+
+        // Number plate: the selected step is lit; chance under 100 % shows.
+        let num = cell(l.numbers);
+        let selected = seq.selected == i;
         let beat = i % 4 == 0;
+        painter.rect_filled(num, 0.0, if selected { lit_fill(AMBER) } else { WELL });
+        let text = if step.chance < 100 && event {
+            format!("{} {}%", i + 1, step.chance)
+        } else {
+            format!("{}", i + 1)
+        };
+        let color = match (selected, beat) {
+            (true, _) => WELL,
+            (false, true) => RAILING,
+            (false, false) => RAILING_DIM,
+        };
         painter.text(
-            pos2(block.center().x, rect.bottom() + 7.0),
+            num.center(),
             Align2::CENTER_CENTER,
-            format!("{}", i + 1),
+            text,
             mono(theme::TEXT_CAPTION),
-            if beat { RAILING } else { RAILING_DIM },
+            color,
         );
         if beat {
             painter.line_segment(
-                [
-                    pos2(cell.left(), rect.top() - 4.0),
-                    pos2(cell.left(), rect.top() - 1.0),
-                ],
-                Stroke::new(2.0_f32, RAILING),
+                [pos2(x, l.modes.top() - 4.0), pos2(x, l.numbers.bottom())],
+                Stroke::new(1.0_f32, RAILING_DIM.gamma_multiply(0.5)),
             );
         }
     }
@@ -248,20 +729,23 @@ pub fn step_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fraility_dsp::STUTTER_DIVISORS;
 
     #[test]
-    fn primary_press_advances_and_secondary_erases() {
-        let l = PaintLatch::begin(3, StepMode::FullWall, true);
-        assert_eq!(l.mode, StepMode::DeadSilence);
-        let l = PaintLatch::begin(3, StepMode::Smear, true);
+    fn press_paints_the_brush_toggles_back_and_secondary_erases() {
+        let l = PaintLatch::begin(3, StepMode::FullWall, StepMode::Stutter, true);
+        assert_eq!(l.mode, StepMode::Stutter);
+        let l = PaintLatch::begin(3, StepMode::Stutter, StepMode::Stutter, true);
         assert_eq!(l.mode, StepMode::FullWall);
-        let l = PaintLatch::begin(3, StepMode::Stutter, false);
+        let l = PaintLatch::begin(3, StepMode::Drop, StepMode::Stutter, true);
+        assert_eq!(l.mode, StepMode::Stutter);
+        let l = PaintLatch::begin(3, StepMode::Stutter, StepMode::Drop, false);
         assert_eq!(l.mode, StepMode::FullWall);
     }
 
     #[test]
     fn drag_paints_every_crossed_step_once() {
-        let mut l = PaintLatch::begin(3, StepMode::FullWall, true);
+        let mut l = PaintLatch::begin(3, StepMode::FullWall, StepMode::Drop, true);
         assert_eq!(l.drag_to(3), None);
         assert_eq!(l.drag_to(4), Some(4..=4));
         assert_eq!(l.drag_to(8), Some(5..=8));
@@ -272,7 +756,15 @@ mod tests {
     }
 
     #[test]
-    fn modes_have_distinct_colors_and_glyphs() {
+    fn level_follows_the_pointer_height() {
+        assert_eq!(level_at(0.0, 0.0, 100.0), 100);
+        assert_eq!(level_at(100.0, 0.0, 100.0), 0);
+        assert_eq!(level_at(40.0, 0.0, 100.0), 60);
+        assert_eq!(level_at(-30.0, 0.0, 100.0), 100);
+    }
+
+    #[test]
+    fn modes_have_distinct_colors_and_glyphs_and_slices_cover_every_division() {
         for a in StepMode::ALL {
             for b in StepMode::ALL {
                 if a != b {
@@ -281,5 +773,22 @@ mod tests {
                 }
             }
         }
+        let mut seen: Vec<u8> = SLICES.iter().map(|(_, d)| *d).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..STUTTER_DIVISORS.len() as u8).collect::<Vec<_>>());
+        for (label, d) in SLICES {
+            assert_eq!(label, STUTTER_DIVISORS[usize::from(d)].to_string());
+        }
+    }
+
+    #[test]
+    fn event_glyphs_are_legible() {
+        for m in StepMode::ALL {
+            let bg = step_color(m);
+            if !matches!(m, StepMode::FullWall | StepMode::DeadSilence) {
+                assert!(theme::contrast(WELL, bg) >= 4.5, "{m:?}");
+            }
+        }
+        assert!(theme::contrast(RAILING, WELL) >= 4.5);
     }
 }

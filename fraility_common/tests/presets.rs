@@ -105,7 +105,11 @@ fn factory_presets_are_alike_in_level_clean_distinct_and_freeze_from_a_fresh_loa
     let median = sorted[sorted.len() / 2];
     for ((p, ..), db) in all.iter().zip(&levels) {
         println!("{:22} {db:6.1} dB", p.name);
-        assert!((db - median).abs() <= 1.75, "{}: {db:.1} dB vs median {median:.1}", p.name);
+        assert!(
+            (db - median).abs() <= 1.75,
+            "{}: {db:.1} dB vs median {median:.1}",
+            p.name
+        );
     }
 
     // Distinct: every pair differs in spectrum, motion or width.
@@ -135,8 +139,19 @@ fn factory_presets_are_alike_in_level_clean_distinct_and_freeze_from_a_fresh_loa
         still.engine.reverb.freeze = false;
         let (tl, tr) = render(&still, SECONDS, CHORD_S, SR);
         let decayed = rms_db(span(&tl, 9.0, SECONDS), span(&tr, 9.0, SECONDS));
-        println!("{:22} held {held:.1} frozen tail {tail:.1} unfrozen {decayed:.1}", p.name);
-        assert!(tail > held - 12.0, "{}: frozen tail {tail:.1} vs held {held:.1}", p.name);
-        assert!(tail > decayed + 6.0, "{}: {tail:.1} vs unfrozen {decayed:.1}", p.name);
+        println!(
+            "{:22} held {held:.1} frozen tail {tail:.1} unfrozen {decayed:.1}",
+            p.name
+        );
+        assert!(
+            tail > held - 12.0,
+            "{}: frozen tail {tail:.1} vs held {held:.1}",
+            p.name
+        );
+        assert!(
+            tail > decayed + 6.0,
+            "{}: {tail:.1} vs unfrozen {decayed:.1}",
+            p.name
+        );
     }
 }
