@@ -315,6 +315,43 @@ mod tests {
         assert_eq!(b.steps, want);
     }
 
+    /// A snapshot saved by the 0.2.0 motion-sequencer build (version 1, no
+    /// Texture params) keeps its values and gets the Texture legacy rows.
+    #[test]
+    fn version_1_snapshots_get_the_texture_rows() {
+        use crate::ab::Snapshot;
+        let w = WallParams::default();
+        let rate = w.chop_rate.preview_normalized(RateChoice::Quarter);
+        let snap = Snapshot {
+            version: 1,
+            params: [
+                (ids::CH_RATE.to_owned(), rate),
+                (ids::CH_GLIDE.to_owned(), 0.4),
+            ]
+            .into_iter()
+            .collect(),
+            steps: Default::default(),
+        };
+        let slots = AbSlots {
+            active: AbSlot::B,
+            stored: [Some(snap), None],
+        };
+        let mut state: PluginState = serde_json::from_str(STATE_010).unwrap();
+        state.version = "0.2.0".into();
+        state.fields = w.serialize_fields();
+        state
+            .fields
+            .insert(AB_KEY.into(), serde_json::to_string(&slots).unwrap());
+        migrate_state(&mut state, &WallParams::default());
+        let a = load(&state).ab.slots().stored[0].clone().unwrap();
+        assert_eq!(a.version, SNAPSHOT_VERSION);
+        assert_eq!(a.params[ids::CH_RATE], rate);
+        assert_eq!(a.params[ids::CH_GLIDE], 0.4);
+        assert_eq!(a.params[ids::TX_GRAIN], 0.0);
+        assert_eq!(a.params[ids::DRIFT_AMT], 0.0);
+        assert!(a.params.contains_key(ids::TX_GSIZE) && a.params.contains_key(ids::TX_BED));
+    }
+
     #[test]
     fn new_state_is_left_unchanged() {
         let w = WallParams::default();

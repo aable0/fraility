@@ -462,7 +462,7 @@ fn wow_bends_pitch_audibly_and_keeps_level() {
     let w3 = wobble_cents(&with(|p| p.wow = 0.3));
     let w1 = wobble_cents(&with(|p| p.wow = 1.0));
     assert!(
-        base < 1.0 && w3 > 12.0 && w1 > 2.0 * w3,
+        base < 1.0 && w3 > 20.0 && w1 > 1.6 * w3,
         "wow {base} {w3} {w1}"
     );
     let m = measure(&with(|p| p.wow = 1.0), &frozen());
@@ -809,4 +809,139 @@ fn hostile_values_stay_finite() {
         .iter()
         .chain(&out.1)
         .all(|v| v.is_finite() && v.abs() < 1.0e4));
+}
+
+/// Largest second difference (a click shows as a spike).
+fn max_d2(x: &[f32]) -> f32 {
+    x.windows(3)
+        .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+/// Turning any amount up from 0 and back down in small blocks (as host
+/// automation does) is as smooth as holding it.
+#[test]
+fn moving_amounts_do_not_click() {
+    let n = 3 * SR as usize;
+    let s = crate::test_util::sine(220.0, 0.4, n);
+    let src = (s.clone(), s);
+    let set: [fn(&mut TextureParams, f32); 5] = [
+        |p, v| p.grain = v,
+        |p, v| p.wow = v,
+        |p, v| p.age = v,
+        |p, v| p.blur = v,
+        |p, v| p.drift = v,
+    ];
+    for (k, f) in set.iter().enumerate() {
+        let held = {
+            let mut p = TextureParams::OFF;
+            f(&mut p, 1.0);
+            p.drift_speed = 1.0;
+            render(&p, &HeldNotes::NONE, &src, 64)
+        };
+        let mut t = TextureStage::new();
+        t.initialize(SR);
+        let (mut l, mut r) = src.clone();
+        for (i, (cl, cr)) in l.chunks_mut(64).zip(r.chunks_mut(64)).enumerate() {
+            // 0 -> 1 over the first second, back to 0 over the second.
+            let x = i as f32 * 64.0 / SR;
+            let v = if x < 1.0 { x } else { (2.0 - x).max(0.0) };
+            let mut p = TextureParams::OFF;
+            f(&mut p, v);
+            p.drift_speed = 1.0;
+            t.set_params(&p);
+            t.process_block(cl, cr);
+        }
+        let (moving, still) = (max_d2(&l), max_d2(&held.0[SR as usize / 2..]));
+        assert!(
+            moving < 1.5 * still + 2e-3,
+            "amount {k}: moving {moving} vs held {still}"
+        );
+    }
+}
+
+/// Size and Density each change the cloud on their own.
+#[test]
+fn grain_size_and_density_each_change_the_cloud() {
+    let src = frozen();
+    let size = |x: f32| {
+        measure(
+            &with(|p| {
+                p.grain = 1.0;
+                p.grain_size = x;
+            }),
+            &src,
+        )
+    };
+    let (small, large) = (size(0.1), size(1.0));
+    assert!(
+        small.flux > 1.5 * large.flux,
+        "size flux {} {}",
+        small.flux,
+        large.flux
+    );
+    let dens = |x: f32| {
+        measure(
+            &with(|p| {
+                p.grain = 1.0;
+                p.grain_density = x;
+            }),
+            &src,
+        )
+    };
+    let (thin, thick) = (dens(0.2), dens(1.0));
+    assert!(
+        thin.env_std > thick.env_std + 3.0,
+        "density swing {} {}",
+        thin.env_std,
+        thick.env_std
+    );
+    assert!(thick.level_db.abs() < 3.0);
+}
+
+/// Share of 10 ms frames at least 3 dB under the median level (dropouts).
+fn dip_share(x: &[f32]) -> f32 {
+    let hop = (SR * 0.01) as usize;
+    let mut lv: Vec<f32> = x
+        .chunks(hop)
+        .map(|c| 10.0 * (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32 + 1e-12).log10())
+        .collect();
+    let all = lv.clone();
+    lv.sort_by(f32::total_cmp);
+    let median = lv[lv.len() / 2];
+    all.iter().filter(|v| **v < median - 3.0).count() as f32 / all.len() as f32
+}
+
+#[test]
+fn age_is_audible_by_half_way() {
+    let src = frozen();
+    let dips = |a: f32| {
+        dip_share(&render(&with(|p| p.age = a), &HeldNotes::NONE, &src, 512).0[SR as usize..])
+    };
+    let (off, half, full) = (dips(0.0), dips(0.5), dips(1.0));
+    assert!(
+        off == 0.0 && half > 0.02 && full > half,
+        "dropout share {off} {half} {full}"
+    );
+}
+
+/// A non-finite sample reaching the stage directly does not poison the
+/// feedback paths (grain ring, blur allpasses, filters).
+#[test]
+fn a_nan_sample_does_not_stick() {
+    let n = SR as usize;
+    let (mut l, mut r) = chord(n, 0.3);
+    l[1_000] = f32::NAN;
+    r[2_000] = f32::INFINITY;
+    let all = TextureParams {
+        grain: 1.0,
+        wow: 1.0,
+        age: 1.0,
+        blur: 1.0,
+        noise: 1.0,
+        drift: 1.0,
+        ..TextureParams::OFF
+    };
+    let out = render(&all, &HeldNotes::NONE, &(l, r), 512);
+    assert!(out.0.iter().chain(&out.1).all(|v| v.is_finite()));
 }

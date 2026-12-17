@@ -221,13 +221,13 @@ New Stage 4 between Lush Reverb and Sculpt EQ (`fraility_dsp::texture`: `grain.r
 
 **Measured** (stage alone, 6 s frozen A-minor chord unless noted; "flux" = mean frame-to-frame spectral change):
 - **Grain 0 / 0.5 / 1:** flux 0.031 / 0.158 / 0.247, level within ±0.3 dB.
-  - Sparse (density 0, 33 ms): 8.8 onsets/s, 33 dB level swing, -10.7 dB RMS (fragments at wall level).
+  - Sparse (density 0, 33 ms): 8.8 onsets/s, 34 dB level swing, -8.7 dB RMS (each fragment at up to 2x the wall's level).
   - Fog (density 1, 800 ms): flux 0.11, 0.6 onsets/s.
   - Pitch 0 / 0.5 / 1: new-pitch energy share 0.07 / 0.28 / 0.81.
   - Spread 0 / 1: L/R correlation 1.00 / 0.64.
   - Reverse 0 / 1 on hits: level-step skew +4.4 / -3.9 (swells that stop).
-- **Wow 0.1 / 0.3 / 0.6 / 1:** 15 / 30 / 47 / 65 cents peak-to-peak on a 440 Hz sine, level unchanged.
-- **Age 0.25 / 0.5 / 1:** energy above 2 kHz on noise -2 / -5 / -11 dB; dropouts lift the chord's level swing from 0.9 to 4–5 dB; level within ±0.5 dB on the chord.
+- **Wow 0.3 / 1:** 33 / 65 cents peak-to-peak on a 440 Hz sine, level unchanged. The depth follows the per-sample smoothed amount, so automation glides.
+- **Age 0.25 / 0.5 / 1:** energy above 2 kHz on noise -2 / -5 / -11 dB. Dropouts (3 dB or more under the median) take 4.6 % of the time at 50 % and more at 100 %. Level is within ±0.5 dB on the chord.
 - **Blur 0.5 / 1:** L/R correlation 0.57 / 0.04, level ±0.5 dB, the level swing of 4 hits/s drops 11.3 -> 5.7 dB, and 99.4 % of an impulse's energy is within 400 ms (a haze, not a tail).
 - **Drift 0 / 0.3 / 1 / 1 fast** (30 s): spread over time of the share of energy above 1.5 kHz 0.5 / 1.4 / 2.2 / 4.1 dB, level within ±2.5 dB.
 - **Noise beds** (bed alone at 100 %, relative to the chord):
@@ -286,9 +286,13 @@ All rows are in `LEGACY_PARAMS`. `ab::SNAPSHOT_VERSION` is now 2, so A/B snapsho
 - `param_ids_are_stable` lists the 13 new IDs.
 - The engine's `extreme()` turns every texture on, so the NaN/garbage, block-size and reset tests cover the stage.
 - `no_alloc` covers every bed, drift, grains and synth notes through `process_block_with`.
+- New tests:
+  - `moving_amounts_do_not_click`: each amount automated 0 -> 1 -> 0 in 64-sample blocks is as smooth as held.
+  - `version_1_snapshots_get_the_texture_rows`.
+  - The NaN and dropout tests.
 
 **Known limitations (3a):**
-- Sparse grain settings are about 10 dB quieter on average (each fragment plays at about the wall's level).
+- Sparse grain settings (density near 0) are up to 8.7 dB quieter in RMS. Each fragment plays at up to 2x the wall's level; louder fragments would hit the limiter.
 - Vinyl and Rain are about 2 dB lower in RMS than the steady beds, so their peaks stay moderate.
 - Drift colours the wall after the reverb (a tilt and a wandering peak) rather than moving the reverb's own Tone. Moving Tone would need per-block reverb params, which breaks block-size independence.
 - No GUI controls yet (host-only params).

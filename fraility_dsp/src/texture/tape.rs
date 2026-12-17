@@ -114,19 +114,19 @@ impl Tape {
         }
     }
 
-    /// Wow and flutter at amount `w` (smoothed). Exact identity at `w == 0`.
+    /// Wow and flutter at depth `c` (per-sample smoothed). Exact identity at
+    /// `c == 0`.
     #[inline]
-    pub fn wow(&mut self, l: f32, r: f32, w: f32) -> (f32, f32) {
+    pub fn wow(&mut self, l: f32, r: f32, c: f32) -> (f32, f32) {
         let [ll, lr] = &mut self.line;
         ll.push(l);
         lr.push(r);
         let s = self.wow.tick();
         let f0 = self.flutter[0].tick();
         let f1 = self.flutter[1].tick();
-        if w <= 0.0 {
+        if c <= 0.0 {
             return (l, r);
         }
-        let c = w.powf(0.8);
         let m = 0.65 * s + 0.35 * self.wander.value();
         let d = c * (self.wow_depth * (1.0 + m) + self.flutter_depth * (1.3 + 0.8 * f0 + 0.3 * f1));
         (ll.tap_linear(d), lr.tap_linear(d))
@@ -145,11 +145,11 @@ impl Tape {
             self.drop_wait -= 1;
         } else {
             let rng = &mut self.rng;
-            let rate = 0.05 + 1.8 * a * a; // per second
+            let rate = 0.4 + 1.6 * a; // per second
             self.drop_wait = (self.sr / rate * (0.3 + 1.4 * rng.unit())) as u32;
-            if rng.unit() < a {
+            if rng.unit() < 0.3 + a {
                 self.drop_left = (self.sr * (0.03 + 0.2 * rng.unit())) as u32;
-                self.drop_target = 1.0 - a * (0.35 + 0.55 * rng.unit());
+                self.drop_target = 1.0 - a.sqrt() * (0.4 + 0.5 * rng.unit());
             }
         }
         self.drop_gain =

@@ -15,7 +15,7 @@ const OVERLAP: (f32, f32) = (0.12, 14.0);
 /// overlapping grains of one source partly cancel.
 const HANN_MS: f32 = 0.3;
 /// Largest per-grain gain (sparse settings).
-const MAX_NORM: f32 = 1.6;
+const MAX_NORM: f32 = 2.0;
 /// Musical intervals for scattered grains (semitones) and their weights.
 const INTERVALS: [(f32, f32); 6] = [
     (12.0, 0.32),

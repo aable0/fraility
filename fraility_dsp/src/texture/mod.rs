@@ -11,8 +11,9 @@ mod grain;
 mod tape;
 
 use crate::biquad::{Biquad, Coeffs};
+use crate::engine::INPUT_LIMIT;
 use crate::params::{HeldNotes, TextureParams};
-use crate::util::{flush_denormal, Smoother};
+use crate::util::{flush_denormal, sanitize, Smoother};
 use beds::Beds;
 use grain::{GrainCloud, GrainShape};
 use tape::{Blur, Tape};
@@ -163,7 +164,6 @@ fn ep(t: f32) -> f32 {
 }
 
 /// Indices into the smoothed amounts.
-const WOW: usize = 1;
 const AGE: usize = 2;
 const BLUR: usize = 3;
 const DRIFT: usize = 5;
@@ -192,7 +192,8 @@ pub struct TextureStage {
     tilt_coef: f32,
     tilt_gain: (f32, f32),
     peak: [Biquad; 2],
-    wow_curve: f32,
+    /// Drift tilt gains: current (ramped per sample) and per-sample step.
+    tilt_step: (f32, f32),
 }
 
 impl Default for TextureStage {
@@ -224,7 +225,7 @@ impl TextureStage {
             tilt_coef: 0.0,
             tilt_gain: (1.0, 1.0),
             peak: [Biquad::new(); 2],
-            wow_curve: 0.0,
+            tilt_step: (0.0, 0.0),
         };
         s.initialize(44_100.0);
         s
@@ -263,7 +264,7 @@ impl TextureStage {
         self.drift_mul = [1.0; AMTS];
         self.tilt = [0.0; 2];
         self.tilt_gain = (1.0, 1.0);
-        self.wow_curve = 0.0;
+        self.tilt_step = (0.0, 0.0);
         for p in &mut self.peak {
             *p = Biquad::new();
         }
@@ -326,13 +327,20 @@ impl TextureStage {
         }
         let r = self.drift.map(|r| r.value());
         if d > 0.0 {
-            let depth = d.sqrt();
+            // Slope 2 at 0, so the first control step after switching on is
+            // small; the tilt gains ramp per sample to the new values.
+            let depth = d * (2.0 - d.min(1.0));
             let tilt = DRIFT_TILT_DB * depth * r[0];
             let peak_db = DRIFT_PEAK_DB * depth * (0.6 + 0.4 * r[5]);
             // A third of the peak comes off the broadband level (fixed curve).
             let g = 10.0_f32.powf(tilt / 40.0);
             let comp = 10.0_f32.powf(-0.35 * peak_db / 20.0);
-            self.tilt_gain = (comp / g, comp * g);
+            let target = (comp / g, comp * g);
+            let k = 1.0 / CONTROL as f32;
+            self.tilt_step = (
+                (target.0 - self.tilt_gain.0) * k,
+                (target.1 - self.tilt_gain.1) * k,
+            );
             let hz = 1_000.0 * 3.5_f32.powf(r[1]);
             let c = Coeffs::peak(hz, 1.2, peak_db, self.sr);
             for p in &mut self.peak {
@@ -348,6 +356,8 @@ impl TextureStage {
             ];
         } else {
             self.drift_mul = [1.0; AMTS];
+            self.tilt_gain = (1.0, 1.0);
+            self.tilt_step = (0.0, 0.0);
         }
         let size_mul = (0.9 * d * r[4]).exp2();
         let density_mul = (0.8 * d * r[2]).exp2();
@@ -359,8 +369,6 @@ impl TextureStage {
         let blur = (amt(self, BLUR) * self.drift_mul[BLUR]).min(1.0);
         self.blur.update(blur);
         self.beds.control();
-        let w = (amt(self, WOW) * self.drift_mul[WOW]).min(1.0);
-        self.wow_curve = if w > 0.0 { w.powf(0.8) } else { 0.0 };
     }
 
     /// Processes one stereo block in place.
@@ -369,7 +377,8 @@ impl TextureStage {
         if !self.active && self.params.is_off() && self.settled_off() {
             // Bypass: only the grain ring records, and the grid advances.
             for (l, r) in left.iter().zip(right.iter()).take(n) {
-                self.grain.record(*l, *r);
+                self.grain
+                    .record(sanitize(*l, INPUT_LIMIT), sanitize(*r, INPUT_LIMIT));
             }
             self.counter = (self.counter + n as u32) % CONTROL;
             return;
@@ -394,8 +403,8 @@ impl TextureStage {
             {
                 *v = (s.tick() * m).min(1.0);
             }
-            let [g, _, age, b, noise, d] = a;
-            let (in_l, in_r) = (*l, *r);
+            let [g, wow, age, b, noise, d] = a;
+            let (in_l, in_r) = (sanitize(*l, INPUT_LIMIT), sanitize(*r, INPUT_LIMIT));
             let (mut xl, mut xr) = (in_l, in_r);
 
             // Playing level (stage input), exactly zero in silence.
@@ -411,6 +420,8 @@ impl TextureStage {
             }
 
             if d > 0.0 {
+                self.tilt_gain.0 += self.tilt_step.0;
+                self.tilt_gain.1 += self.tilt_step.1;
                 let (lo, hi) = self.tilt_gain;
                 for (x, (z, p)) in [&mut xl, &mut xr]
                     .into_iter()
@@ -443,7 +454,8 @@ impl TextureStage {
                 self.blur_on = false;
             }
 
-            (xl, xr) = self.tape.wow(xl, xr, self.wow_curve);
+            // Per-sample depth (concave: audible early), so the delay glides.
+            (xl, xr) = self.tape.wow(xl, xr, wow * (2.0 - wow));
             if age > 0.0 {
                 (xl, xr) = self.tape.age(xl, xr, age);
             }

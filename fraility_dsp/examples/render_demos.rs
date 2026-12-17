@@ -169,7 +169,7 @@ fn clips() -> Vec<Clip> {
             chords: held(3.0),
         },
         Clip {
-            name: "10_drone_tide_with_smear",
+            name: "10_drone_tide_blur_air",
             note: "frozen chord + Tide at 1/2, glide 80 %, Blur 30 %, Air bed",
             seconds: 15.0,
             params: Box::new(|t| {
@@ -344,6 +344,15 @@ fn main() -> std::process::ExitCode {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/demos");
     if let Err(e) = fs::create_dir_all(&dir) {
         eprintln!("cannot create {}: {e}", dir.display());
+        return std::process::ExitCode::FAILURE;
+    }
+    // The click check must fire on a lone step in a smooth signal.
+    let mut probe: Vec<f32> = (0..48_000).map(|i| 0.3 * (i as f32 * 0.02).sin()).collect();
+    for v in probe.iter_mut().skip(24_000) {
+        *v += 0.1;
+    }
+    if check(&probe, &probe).max_step < 0.05 {
+        eprintln!("click detector does not fire");
         return std::process::ExitCode::FAILURE;
     }
     let mut ok = true;
