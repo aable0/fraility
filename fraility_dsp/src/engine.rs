@@ -86,6 +86,9 @@ pub struct WallEngine {
     /// The sub, delayed by `wall_latency`, and the step level it follows.
     sub_delay: DelayLine,
     sub_levels: Vec<f32>,
+    /// Zero sub samples pushed in a row (at least; the line is silent at
+    /// every tap up to `lat` once this passes it).
+    sub_silent: usize,
     master_mix: Smoother,
     /// Linear input gain into Dirt 1 (applied after the dry capture).
     input_gain: Smoother,
@@ -124,6 +127,7 @@ impl WallEngine {
             wall_latency: 0,
             sub_delay: DelayLine::new(),
             sub_levels: Vec::new(),
+            sub_silent: usize::MAX,
             master_mix: Smoother::new(1.0),
             input_gain: Smoother::new(1.0),
             drop_trim: Smoother::new(1.0),
@@ -189,6 +193,7 @@ impl WallEngine {
             line.clear();
         }
         self.sub_delay.clear();
+        self.sub_silent = usize::MAX;
         self.sidechain.reset();
         self.needs_snap = true;
     }
@@ -388,7 +393,24 @@ impl WallEngine {
         } else {
             (dry_l, dry_r)
         };
-        let levels = match (inputs.sub, self.sub_levels.get_mut(..len)) {
+        // The sub is heard while its chunk or its latency line has signal
+        // (a synth with the sub off sends zeros: skip the step levels then).
+        // Skipped chunks are zeros into a line whose last `lat + 1` pushes
+        // were zeros already: nothing would be heard, nothing changes.
+        let sub = inputs.sub.filter(|sub| {
+            let chunk = sub.get(start..).unwrap_or(&[]);
+            let chunk = chunk.get(..len).unwrap_or(chunk);
+            if chunk.iter().any(|v| *v != 0.0) {
+                self.sub_silent = 0;
+                true
+            } else if self.sub_silent > lat {
+                false
+            } else {
+                self.sub_silent = self.sub_silent.saturating_add(len);
+                true
+            }
+        });
+        let levels = match (sub, self.sub_levels.get_mut(..len)) {
             (Some(_), Some(levels)) => levels,
             _ => &mut [],
         };
@@ -432,7 +454,8 @@ impl WallEngine {
         }
 
         // Sub: past every wall stage, at the step level, before the limiter.
-        if let Some(sub) = inputs.sub {
+        // (Once silent, its latency line holds only zeros.)
+        if let Some(sub) = sub {
             let line = &mut self.sub_delay;
             for (i, ((l, r), g)) in left
                 .iter_mut()

@@ -250,6 +250,8 @@ pub struct ChopSequencer {
     input_gain: Follower,
     /// The step level alone (Ring tail ignored), for the synth's sub.
     level: Follower,
+    /// The step-level follower skipped blocks (no sub): snap it on resume.
+    level_stale: bool,
     depth: Smoother,
     ring_tail: Ramp,
     reverb_frozen: bool,
@@ -295,6 +297,7 @@ impl ChopSequencer {
             gains: [Follower::new(1.0), Follower::new(0.0), Follower::new(0.0)],
             input_gain: Follower::new(1.0),
             level: Follower::new(1.0),
+            level_stale: true,
             depth: Smoother::new(1.0),
             ring_tail: Ramp::new(0.0),
             reverb_frozen: false,
@@ -865,9 +868,15 @@ impl ChopSequencer {
                 }
             }
 
-            let lv = self.level.tick(step_level(&pl), &motion);
             if let Some(o) = levels.get_mut(i) {
-                *o = 1.0 - depth + depth * lv;
+                let target = step_level(&pl);
+                if self.level_stale {
+                    self.level_stale = false;
+                    self.level = Follower::new(target);
+                }
+                *o = 1.0 - depth + depth * self.level.tick(target, &motion);
+            } else {
+                self.level_stale = true;
             }
             let gw = self.gains[WALL].tick(t.out[WALL], &motion);
             let gd = self.gains[DROP].tick(t.out[DROP], &motion);

@@ -429,6 +429,8 @@ pub struct LushReverb {
     freeze_len: u32,
     layer_len: u32,
     last_size: f32,
+    /// The room (delays, gains) is at rest: skip its per-sample update.
+    room_quiet: bool,
     last_tone: f32,
     damp_coeff: f32,
     /// Tone's high boost (Tone above 70 %) and its lowpass state.
@@ -481,6 +483,7 @@ impl LushReverb {
             freeze_len: 1,
             layer_len: 1,
             last_size: f32::NAN,
+            room_quiet: false,
             last_tone: f32::NAN,
             damp_coeff: 0.0,
             bright: 0.0,
@@ -623,11 +626,14 @@ impl LushReverb {
     }
 
     fn lock(&mut self) {
+        self.room_quiet = false;
         self.freeze.set_target(1.0, self.freeze_len);
         self.tanks[0].latch();
     }
 
     pub fn set_params(&mut self, p: &ReverbParams) {
+        // Targets may move (Size, the latch): one full room pass.
+        self.room_quiet = false;
         self.size.set_target(param01(p.size));
         self.mix.set_target(param01(p.mix));
         self.tone.set_target(param01(p.tone));
@@ -698,6 +704,11 @@ impl LushReverb {
     /// Size, room delays and decay gains for this sample.
     #[inline]
     fn update_room(&mut self) {
+        // (The grid counter runs on, so the grid never depends on blocks.)
+        self.count = self.count.wrapping_add(1);
+        if self.room_quiet && self.size.is_settled() {
+            return;
+        }
         let size = self.size.tick();
         let scale = room_scale(size);
         let step = self.room_step;
@@ -711,7 +722,6 @@ impl LushReverb {
                 moved |= tank.follow(&self.base, scale, step);
             }
         }
-        self.count = self.count.wrapping_add(1);
         let grid = self.count.is_multiple_of(ROOM_UPDATE);
         let settle = !moved && self.tanks.iter().any(|t| t.stale);
         if size != self.last_size || settle || (moved && grid) {
@@ -724,6 +734,7 @@ impl LushReverb {
             }
             self.last_size = size;
         }
+        self.room_quiet = !moved && size == self.last_size && !self.tanks.iter().any(|t| t.stale);
     }
 
     #[inline]
@@ -776,6 +787,7 @@ impl LushReverb {
             self.b_on = true;
             self.b_quiet = 0;
             let b = &mut self.tanks[1];
+            self.room_quiet = false;
             b.snap(&self.base, room_scale(self.size.value()));
             b.update_gains(rt60_for_size(self.size.value()), self.sample_rate, self.damp_coeff);
         }
