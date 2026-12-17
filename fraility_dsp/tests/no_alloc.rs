@@ -217,6 +217,13 @@ fn main() {
             if round % 10 == 9 && i == 0 {
                 synth.all_notes_off();
             }
+            // Pedal, bend, wheel and All Sound Off churn.
+            synth.set_sustain((round + i) % 4 < 2);
+            synth.pitch_bend(((round * 3 + i) % 11) as f32 / 10.0);
+            synth.set_mod_wheel(((round + i) % 5) as f32 / 4.0);
+            if round % 13 == 12 && i == 1 {
+                synth.all_sound_off();
+            }
             synth.set_params(sp);
             let n = block_sizes[(round + i) % block_sizes.len()].min(MAX_BLOCK);
             synth.render(0, n / 2);
@@ -228,11 +235,13 @@ fn main() {
                 drop_tap: Some(tap),
                 notes: HeldNotes::from_notes(synth.sounding_notes(), sp.osc1.octave),
             };
+            let mut params = param_sets[i];
+            params.texture = params.texture.with_mod_wheel(synth.mod_wheel());
             let report = engine.process_block_with(
                 &mut left[..n],
                 &mut right[..n],
                 &inputs,
-                &param_sets[i],
+                &params,
                 &Transport::playing_at(128.0, pos),
             );
             feed_writer.push(&left[..n], &right[..n], &report);

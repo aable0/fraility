@@ -262,6 +262,14 @@ impl FrailitySynth {
             NoteEvent::NoteOn { note, velocity, .. } => self.source.note_on(note, velocity),
             NoteEvent::NoteOff { note, .. } => self.source.note_off(note),
             NoteEvent::Choke { note, .. } => self.source.choke(note),
+            NoteEvent::MidiPitchBend { value, .. } => self.source.pitch_bend(value),
+            NoteEvent::MidiCC { cc, value, .. } => match cc {
+                1 => self.source.set_mod_wheel(value),
+                64 => self.source.set_sustain(value >= 0.5),
+                120 => self.source.all_sound_off(),
+                123 => self.source.all_notes_off(),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -280,7 +288,9 @@ impl Plugin for FrailitySynth {
         ..AudioIOLayout::const_default()
     }];
 
-    const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
+    // CCs: sustain (64), mod wheel (1), All Sound / Notes Off (120 / 123),
+    // and pitch bend.
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
     type SysExMessage = ();
@@ -378,11 +388,14 @@ impl Plugin for FrailitySynth {
                     synth_params.osc1.octave,
                 ),
             };
+            // The mod wheel adds Grain and Blur (nothing at rest).
+            let mut params = engine_params;
+            params.texture = params.texture.with_mod_wheel(self.source.mod_wheel());
             let report = self.engine.process_block_with(
                 l,
                 r,
                 &inputs,
-                &engine_params,
+                &params,
                 &transport.advanced_by(start, self.sample_rate),
             );
             if editor_open {

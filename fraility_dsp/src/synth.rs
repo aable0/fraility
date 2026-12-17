@@ -45,6 +45,10 @@ const CRACKLE_DECAY_MS: f32 = 0.4;
 const HISS_HP_HZ: f32 = 3_000.0;
 /// Cross-mod oscillator input is clamped to this before modulating.
 const XMOD_LIMIT: f32 = 4.0;
+/// Pitch bend range (each way) and its smoothing.
+pub const BEND_RANGE_ST: f32 = 2.0;
+const BEND_SMOOTH_MS: f32 = 15.0;
+const WHEEL_SMOOTH_MS: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Waveform {
@@ -297,6 +301,8 @@ struct Frame {
     xmod: [f32; FRAME],
     osc_level: [f32; FRAME],
     noise_level: [f32; FRAME],
+    /// Pitch bend as a frequency ratio for this frame.
+    bend: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -316,6 +322,10 @@ struct Voice {
     pending: Option<(u8, f32, u64)>,
     /// The pending note was released before it could start.
     pending_off: bool,
+    /// Key released while the sustain pedal is down: keeps sounding until
+    /// the pedal comes up (the same for a pending note).
+    sustained: bool,
+    pending_sustain: bool,
     rng: Rng,
     noise: [NoiseGen; 2],
 }
@@ -334,6 +344,8 @@ impl Voice {
             stealing: false,
             pending: None,
             pending_off: false,
+            sustained: false,
+            pending_sustain: false,
             rng: Rng::new(seed),
             noise: [
                 NoiseGen::new(seed ^ 0x1234_5678),
@@ -359,6 +371,7 @@ impl Voice {
         }
         self.steal_gain = 1.0;
         self.stealing = false;
+        self.sustained = false;
     }
 
     /// Same note again: continue from the current output level, no phase
@@ -384,6 +397,7 @@ impl Voice {
         self.stealing = true;
         self.pending = Some((note, velocity, age));
         self.pending_off = false;
+        self.pending_sustain = false;
     }
 
     fn release(&mut self) {
@@ -399,18 +413,24 @@ impl Voice {
         self.steal_gain = 1.0;
         self.pending = None;
         self.pending_off = false;
+        self.sustained = false;
+        self.pending_sustain = false;
     }
 
     /// Called when the steal fade reaches zero.
     fn finish_steal(&mut self) {
         let pending_off = self.pending_off;
+        let pending_sustain = self.pending_sustain;
         match self.pending.take() {
             Some((note, velocity, age)) => {
                 self.start(note, velocity, age);
                 if pending_off {
                     self.release();
+                } else {
+                    self.sustained = pending_sustain;
                 }
                 self.pending_off = false;
+                self.pending_sustain = false;
             }
             None => self.free(),
         }
@@ -431,7 +451,7 @@ impl Voice {
             return;
         };
         let [osc_l, osc_r, noise_l, noise_r] = out;
-        let base = 440.0 * ((note as f32 - 69.0) / 12.0).exp2();
+        let base = 440.0 * ((note as f32 - 69.0) / 12.0).exp2() * f.bend;
         let oct = |o: &OscParams| {
             let (lo, hi) = OCTAVE_RANGE;
             (o.octave.clamp(lo, hi) as f32).exp2()
@@ -647,6 +667,11 @@ pub struct SynthSource {
     detune: Smoother,
     cross_mod: Smoother,
     noise_level: Smoother,
+    /// Pitch bend in semitones and mod wheel `0..=1`, smoothed.
+    bend: Smoother,
+    wheel: Smoother,
+    /// Sustain pedal (CC64) down.
+    pedal: bool,
     needs_snap: bool,
     unison: UnisonFade,
     /// `[osc L, osc R, noise L, noise R]`, each `max_block` long.
@@ -683,6 +708,9 @@ impl SynthSource {
             detune: Smoother::new(0.0),
             cross_mod: Smoother::new(0.0),
             noise_level: Smoother::new(0.0),
+            bend: Smoother::new(0.0),
+            wheel: Smoother::new(0.0),
+            pedal: false,
             needs_snap: true,
             unison: UnisonFade::default(),
             buses: Default::default(),
@@ -712,6 +740,8 @@ impl SynthSource {
         ] {
             s.set_time(SMOOTH_MS, sr);
         }
+        self.bend.set_time(BEND_SMOOTH_MS, sr);
+        self.wheel.set_time(WHEEL_SMOOTH_MS, sr);
         self.noise = NoiseCoefs {
             crackle_prob: CRACKLE_RATE_HZ / sr,
             crackle_decay: (-1.0 / (CRACKLE_DECAY_MS * 0.001 * sr)).exp(),
@@ -723,10 +753,14 @@ impl SynthSource {
         self.reset();
     }
 
-    /// Kills every voice and clears all state.
+    /// Kills every voice and clears all state (the pedal comes up; bend and
+    /// mod wheel keep their positions, as the controller has not moved).
     pub fn reset(&mut self) {
         self.voices = std::array::from_fn(Voice::new);
         self.next_age = 0;
+        self.pedal = false;
+        self.bend.snap_to_target();
+        self.wheel.snap_to_target();
         self.unison.snap = true;
         for bus in self.buses.iter_mut() {
             bus.fill(0.0);
@@ -779,7 +813,9 @@ impl SynthSource {
             .iter_mut()
             .find(|v| v.note == Some(note) && !v.stealing)
         {
+            // A re-strike (also of a note the pedal holds) is held by the key.
             v.retrigger(velocity, age);
+            v.sustained = false;
             return;
         }
         // 2. A free voice.
@@ -787,35 +823,102 @@ impl SynthSource {
             v.start(note, velocity, age);
             return;
         }
-        // 3. Steal the oldest releasing voice, else the oldest voice, else
-        //    replace the pending note of the oldest voice already fading out.
-        let oldest = |want_release: bool, want_stealing: bool| {
+        // 3. Steal the oldest releasing voice, else the oldest one the pedal
+        //    holds, else the oldest voice, else replace the pending note of
+        //    the oldest voice already fading out.
+        let oldest = |keep: fn(&Voice) -> bool, want_stealing: bool| {
             self.voices
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| {
-                    v.stealing == want_stealing && (!want_release || v.env.stage == Stage::Release)
-                })
+                .filter(|(_, v)| v.stealing == want_stealing && keep(v))
                 .min_by_key(|(_, v)| v.age)
                 .map(|(i, _)| i)
         };
-        let victim = oldest(true, false)
-            .or_else(|| oldest(false, false))
-            .or_else(|| oldest(false, true));
+        let victim = oldest(|v| v.env.stage == Stage::Release, false)
+            .or_else(|| oldest(|v| v.sustained, false))
+            .or_else(|| oldest(|_| true, false))
+            .or_else(|| oldest(|_| true, true));
         if let Some(v) = victim.and_then(|i| self.voices.get_mut(i)) {
             v.steal(note, velocity, age);
         }
     }
 
+    /// Key up. With the sustain pedal down the note keeps sounding until
+    /// the pedal comes up.
     pub fn note_off(&mut self, note: u8) {
+        let pedal = self.pedal;
         for v in self.voices.iter_mut() {
             if v.stealing {
                 if matches!(v.pending, Some((n, _, _)) if n == note) {
-                    v.pending_off = true;
+                    if pedal {
+                        v.pending_sustain = true;
+                    } else {
+                        v.pending_off = true;
+                    }
                 }
             } else if v.note == Some(note) {
+                if pedal && v.env.stage != Stage::Release {
+                    v.sustained = true;
+                } else {
+                    v.release();
+                }
+            }
+        }
+    }
+
+    /// Sustain pedal (CC64). Pedal up releases every note it was holding.
+    pub fn set_sustain(&mut self, down: bool) {
+        if down == self.pedal {
+            return;
+        }
+        self.pedal = down;
+        if down {
+            return;
+        }
+        for v in self.voices.iter_mut() {
+            if v.sustained && !v.stealing {
+                v.sustained = false;
                 v.release();
             }
+            if v.stealing && v.pending_sustain {
+                v.pending_sustain = false;
+                v.pending_off = true;
+            }
+        }
+    }
+
+    pub fn sustain(&self) -> bool {
+        self.pedal
+    }
+
+    /// Pitch bend, `0..=1` with 0.5 at rest (nih-plug's normalized value):
+    /// ±2 semitones, smoothed.
+    pub fn pitch_bend(&mut self, value: f32) {
+        if value.is_finite() {
+            self.bend
+                .set_target((value.clamp(0.0, 1.0) - 0.5) * 2.0 * BEND_RANGE_ST);
+        }
+    }
+
+    /// Mod wheel (CC1), `0..=1`.
+    pub fn set_mod_wheel(&mut self, value: f32) {
+        self.wheel.set_target(param01(value));
+    }
+
+    /// The smoothed mod wheel position (exactly 0 at rest).
+    pub fn mod_wheel(&self) -> f32 {
+        self.wheel.value()
+    }
+
+    /// All Sound Off (CC120): every voice fades out within the 3 ms steal
+    /// fade, held and pending notes included.
+    pub fn all_sound_off(&mut self) {
+        for v in self.voices.iter_mut().filter(|v| !v.is_free()) {
+            v.stealing = true;
+            v.pending = None;
+            v.pending_off = false;
+            v.pending_sustain = false;
+            v.sustained = false;
         }
     }
 
@@ -830,10 +933,13 @@ impl SynthSource {
         }
     }
 
-    /// Releases every voice.
+    /// Releases every voice (All Notes Off, CC123), also the ones the pedal
+    /// holds.
     pub fn all_notes_off(&mut self) {
         for v in self.voices.iter_mut() {
+            v.sustained = false;
             if v.stealing {
+                v.pending_sustain = false;
                 v.pending_off = true;
             } else {
                 v.release();
@@ -902,6 +1008,7 @@ impl SynthSource {
                 xmod: [0.0; FRAME],
                 osc_level: [0.0; FRAME],
                 noise_level: [0.0; FRAME],
+                bend: 1.0,
             };
             self.unison.frame(unison, detune, len, &mut frame);
             for j in 0..len {
@@ -912,6 +1019,13 @@ impl SynthSource {
                 frame.osc_level[j] = self.osc_level.tick();
                 frame.noise_level[j] = self.noise_level.tick();
                 self.detune.tick();
+                self.wheel.tick();
+            }
+            // The bend moves once per frame (about 0.3 ms): smooth enough.
+            let st = self.bend.value();
+            frame.bend = if st == 0.0 { 1.0 } else { (st / 12.0).exp2() };
+            for _ in 0..len {
+                self.bend.tick();
             }
 
             for v in self.voices.iter_mut() {
@@ -1014,6 +1128,136 @@ mod tests {
             sustain: 1.0,
             ..SynthParams::default()
         }
+    }
+
+    fn quick_release() -> SynthParams {
+        SynthParams {
+            release_ms: 20.0,
+            ..sine_pad()
+        }
+    }
+
+    /// RMS of the osc bus over the next `seconds`.
+    fn level(s: &mut SynthSource, p: &SynthParams, seconds: f32) -> f32 {
+        rms(&render(s, p, (seconds * SR) as usize, 64)[0])
+    }
+
+    /// CC64: released keys ring on until the pedal comes up; a re-strike
+    /// reuses the voice; pedal up releases everything it held.
+    #[test]
+    fn sustain_pedal_holds_released_keys() {
+        let p = quick_release();
+        let mut s = source(256, &p);
+        s.set_sustain(true);
+        s.note_on(60, 0.8);
+        s.note_on(64, 0.8);
+        level(&mut s, &p, 0.1);
+        s.note_off(60);
+        s.note_off(64);
+        assert!(level(&mut s, &p, 0.5) > 0.05, "pedal did not hold");
+        for _ in 0..3 {
+            s.note_on(60, 0.8);
+            level(&mut s, &p, 0.05);
+            s.note_off(60);
+        }
+        assert_eq!(s.active_voices(), 2, "re-strikes stack voices");
+        s.set_sustain(false);
+        level(&mut s, &p, 0.3);
+        assert_eq!(s.active_voices(), 0, "pedal up did not release");
+        // A key still down when the pedal comes up keeps sounding.
+        s.set_sustain(true);
+        s.note_on(67, 0.8);
+        s.set_sustain(false);
+        assert!(level(&mut s, &p, 0.3) > 0.05);
+    }
+
+    /// Stealing takes pedal-held notes before keys that are down, and a
+    /// stolen voice's pending note released under the pedal still sustains.
+    #[test]
+    fn stealing_prefers_pedal_held_notes() {
+        let p = quick_release();
+        let mut s = source(256, &p);
+        s.set_sustain(true);
+        for n in 40..48 {
+            s.note_on(n, 0.8);
+            s.note_off(n); // held by the pedal
+        }
+        for n in 60..68 {
+            s.note_on(n, 0.8); // keys down
+        }
+        level(&mut s, &p, 0.05);
+        s.note_on(80, 0.8);
+        s.note_off(80); // released while its steal fade runs
+        level(&mut s, &p, 0.2);
+        let notes: Vec<u8> = s.sounding_notes().collect();
+        assert!((60..68).all(|n| notes.contains(&n)), "{notes:?}");
+        assert!(!notes.contains(&40) && notes.contains(&80), "{notes:?}");
+        s.set_sustain(false);
+        level(&mut s, &p, 0.3);
+        let mut left: Vec<u8> = s.sounding_notes().collect();
+        left.sort_unstable();
+        assert_eq!(left, (60..68).collect::<Vec<u8>>());
+    }
+
+    /// Frequency (Hz) from the zero crossings of `y`.
+    fn freq(y: &[f32]) -> f32 {
+        let ups: Vec<usize> = (1..y.len()).filter(|&i| y[i - 1] < 0.0 && y[i] >= 0.0).collect();
+        let (a, b) = (ups[0], ups[ups.len() - 1]);
+        (ups.len() - 1) as f32 * SR / (b - a) as f32
+    }
+
+    /// Pitch bend: ±2 semitones, gliding over about 15 ms.
+    #[test]
+    fn pitch_bend_is_two_semitones_and_smoothed() {
+        let p = sine_pad();
+        let mut s = source(64, &p);
+        s.note_on(69, 0.8);
+        render(&mut s, &p, 4_800, 64);
+        s.pitch_bend(1.0);
+        let y = render(&mut s, &p, 24_000, 64)[0].clone();
+        let early = freq(&y[..240]);
+        let late = freq(&y[12_000..]);
+        let want = 440.0 * 2.0_f32.powf(2.0 / 12.0);
+        assert!((late / want - 1.0).abs() < 0.002, "{late} Hz");
+        assert!(early < want - 5.0, "bend jumped: {early} Hz");
+        s.pitch_bend(0.0);
+        let y = render(&mut s, &p, 24_000, 64)[0].clone();
+        let down = freq(&y[12_000..]);
+        assert!((down / (440.0 * 2.0_f32.powf(-2.0 / 12.0)) - 1.0).abs() < 0.002);
+    }
+
+    /// CC120 silences within a few ms; CC123 releases, also pedal-held notes;
+    /// the mod wheel glides and rests at exactly 0.
+    #[test]
+    fn all_sound_off_all_notes_off_and_mod_wheel() {
+        let p = quick_release();
+        let mut s = source(64, &p);
+        s.set_sustain(true);
+        for n in [48, 52, 55] {
+            s.note_on(n, 0.8);
+        }
+        s.note_off(48);
+        level(&mut s, &p, 0.05);
+        s.all_notes_off();
+        level(&mut s, &p, 0.3);
+        assert_eq!(s.active_voices(), 0);
+        for n in [48, 52, 55] {
+            s.note_on(n, 0.8);
+        }
+        level(&mut s, &p, 0.05);
+        s.all_sound_off();
+        level(&mut s, &p, 0.005);
+        assert_eq!(s.active_voices(), 0);
+
+        s.set_mod_wheel(1.0);
+        render(&mut s, &p, 64, 64);
+        let w = s.mod_wheel();
+        assert!(w > 0.0 && w < 0.2, "{w}");
+        render(&mut s, &p, 24_000, 64);
+        assert!(s.mod_wheel() > 0.999);
+        s.set_mod_wheel(0.0);
+        render(&mut s, &p, 24_000, 64);
+        assert_eq!(s.mod_wheel(), 0.0);
     }
 
     /// Fault 6: changing the unison count on a held note crossfades.

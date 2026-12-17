@@ -261,6 +261,22 @@ impl TextureParams {
         drift_speed: 0.5,
     };
 
+    /// Grain added by the mod wheel at full travel (on top of the knob).
+    pub const WHEEL_GRAIN: f32 = 0.6;
+    /// Blur added by the mod wheel at full travel.
+    pub const WHEEL_BLUR: f32 = 0.5;
+
+    /// The synth's mod wheel `0..=1` adds Grain and Blur on top of the
+    /// knobs (capped at 100 %). Wheel at 0 changes nothing.
+    pub fn with_mod_wheel(mut self, wheel: f32) -> Self {
+        let w = crate::util::param01(wheel);
+        if w > 0.0 {
+            self.grain = (crate::util::param01(self.grain) + Self::WHEEL_GRAIN * w).min(1.0);
+            self.blur = (crate::util::param01(self.blur) + Self::WHEEL_BLUR * w).min(1.0);
+        }
+        self
+    }
+
     /// Whether every amount is zero.
     pub fn is_off(&self) -> bool {
         [
@@ -732,6 +748,21 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mod_wheel_adds_grain_and_blur_and_nothing_at_rest() {
+        let t = TextureParams {
+            grain: 0.5,
+            blur: 0.1,
+            ..TextureParams::OFF
+        };
+        assert_eq!(t.with_mod_wheel(0.0), t);
+        let full = t.with_mod_wheel(1.0);
+        assert_eq!((full.grain, full.blur), (1.0, 0.6));
+        let half = TextureParams::OFF.with_mod_wheel(0.5);
+        assert_eq!((half.grain, half.blur), (0.3, 0.25));
+        assert_eq!(half.wow, 0.0);
+    }
 
     #[test]
     fn step_pack_round_trips_and_zero_is_full_wall() {
