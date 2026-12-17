@@ -19,6 +19,9 @@ use crate::util::{db_to_gain, param01, param_range, sanitize, Smoother};
 pub const INPUT_LIMIT: f32 = 64.0;
 const MASTER_SMOOTH_MS: f32 = 20.0;
 const INPUT_GAIN_SMOOTH_MS: f32 = 20.0;
+/// At master mixes from 0 up to this, the dry right channel's Stereo Offset
+/// alignment delay fades in from zero (bit-exact dry at 0 %).
+const OFFSET_ALIGN_MIX: f32 = 0.05;
 /// Input Gain range (FX Stage 1B), in dB.
 pub const INPUT_GAIN_RANGE_DB: (f32, f32) = (-24.0, 24.0);
 
@@ -120,6 +123,10 @@ impl WallEngine {
         for line in self.dry_delay.iter_mut().chain(self.drop_delay.iter_mut()) {
             line.allocate(self.wall_latency + 2);
         }
+        // The dry right channel is also read behind the whole chunk, by up to
+        // both slots' Stereo Offset delay (see the master mix).
+        let offset_max = self.dirt1.max_right_delay() + self.dirt2.max_right_delay();
+        self.dry_delay[1].allocate(self.wall_latency + self.max_block + offset_max.ceil() as usize + 4);
         self.master_mix.set_time(MASTER_SMOOTH_MS, sr);
         self.input_gain.set_time(INPUT_GAIN_SMOOTH_MS, sr);
         self.reset();
@@ -284,14 +291,32 @@ impl WallEngine {
 
         // Master dry/wet (FX Stage 1B), after Mix Pocket's stereo stage so 0 %
         // is the clean input, and before the limiter so the ceiling holds.
-        for (((l, r), dl), dr) in left
+        // Stereo Offset delays the wall's right channel; the dry right channel
+        // takes the same delay so a partial mix does not comb. It fades in
+        // over the first few percent of mix, so 0 % stays bit-exact.
+        let offset = self.dirt1.right_delay() + self.dirt2.right_delay();
+        let line_r = &self.dry_delay[1];
+        for (i, (((l, r), dl), dr)) in left
             .iter_mut()
             .zip(right.iter_mut())
             .zip(dry_l.iter())
             .zip(dry_r.iter())
+            .enumerate()
         {
             let m = self.master_mix.tick();
             if m < 1.0 {
+                let extra = offset * (m * (1.0 / OFFSET_ALIGN_MIX)).min(1.0);
+                let dr = if extra > 0.0 {
+                    // Integer and fractional parts kept apart, so the result
+                    // does not depend on where the chunk boundaries fall.
+                    let whole = extra.floor();
+                    let frac = extra - whole;
+                    let d = lat + len - 1 - i + whole as usize;
+                    let a = line_r.tap(d);
+                    a + frac * (line_r.tap(d + 1) - a)
+                } else {
+                    *dr
+                };
                 *l = dl + m * (*l - dl);
                 *r = dr + m * (*r - dr);
             }
@@ -569,6 +594,77 @@ mod tests {
             let g = 20.0 * (rms(&l[12_000..]) / rms(&src[12_000..])).log10();
             assert!(g.abs() < 0.1, "{freq} Hz: {g:.2} dB");
         }
+    }
+
+    /// Stereo Offset delays the wall's right channel; at a partial master mix
+    /// the dry right channel follows, so there is no comb (was -25 dB at
+    /// 1428 Hz at 50 %).
+    #[test]
+    fn partial_master_mix_with_stereo_offset_does_not_comb() {
+        let mut p = EngineParams::neutral();
+        p.dirt1 = DirtParams {
+            drive: 1.0,
+            mix: 0.0,
+            stereo_offset: true,
+            ..DirtParams::NEUTRAL
+        };
+        p.dirt2 = p.dirt1;
+        // The wall's own right channel loses some highs to the offset's
+        // linear interpolation (-3.3 dB at 12 kHz); a partial mix lands
+        // between that and the dry level instead of notching.
+        for freq in [1_428.0, 5_000.0, 12_000.0] {
+            let gains = |mix: f32| {
+                let mut p = p;
+                p.master_mix = mix;
+                let src = sine(freq, 0.25, SR as usize / 2);
+                let mut e = engine(512);
+                let (mut l, mut r) = (src.clone(), src.clone());
+                run(&mut e, &mut l, &mut r, None, &p, 512);
+                let db = |x: &[f32]| 20.0 * (rms(&x[12_000..]) / rms(&src[12_000..])).log10();
+                (db(&l), db(&r))
+            };
+            let (_, wall_r) = gains(1.0);
+            for mix in [0.1, 0.25, 0.5, 0.75] {
+                let (gl, gr) = gains(mix);
+                assert!(gl.abs() < 0.2, "{mix} mix, {freq} Hz: L {gl:.2} dB");
+                assert!(
+                    gr <= 0.2 && gr >= wall_r - 0.5,
+                    "{mix} mix, {freq} Hz: R {gr:.2} dB (wall {wall_r:.2})"
+                );
+            }
+        }
+    }
+
+    /// Hosts re-initialize on every activation: at the same sample rate a
+    /// frozen wall survives, at a new one Freeze re-arms.
+    #[test]
+    fn reactivation_keeps_a_frozen_wall_at_the_same_rate() {
+        let mut p = EngineParams::neutral();
+        p.reverb.mix = 1.0;
+        let mut e = engine(512);
+        let mut noise = Noise::new(9);
+        let (mut l, mut r) = (noise.block(SR as usize, 0.3), noise.block(SR as usize, 0.3));
+        run(&mut e, &mut l, &mut r, None, &p, 512);
+        p.reverb.freeze = true;
+        let block = |e: &mut WallEngine| {
+            let (mut l, mut r) = (vec![0.0; 9_600], vec![0.0; 9_600]);
+            let mut report = EngineReport::default();
+            for (cl, cr) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+                report = e.process_block(cl, cr, None, &p, &Transport::default());
+            }
+            (rms(&l), report)
+        };
+        block(&mut e);
+        let (before, _) = block(&mut e);
+        e.initialize(SR, 1_024);
+        e.reset();
+        let (after, report) = block(&mut e);
+        assert!(report.frozen && !report.freeze_armed);
+        assert!(before > 1e-2 && (20.0 * (after / before).log10()).abs() < 0.5);
+        e.initialize(SR * 2.0, 512);
+        e.reset();
+        let (out, report) = block(&mut e);
+        assert!(report.freeze_armed && out == 0.0);
     }
 
     #[test]

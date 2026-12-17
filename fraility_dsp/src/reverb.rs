@@ -7,9 +7,10 @@
 //! lossless. While frozen, Sway moves to the output taps so the wall keeps
 //! its warble without decaying.
 //!
-//! Freeze on an empty tank (a project loaded with Freeze on, or Freeze
-//! pressed over silence) is *armed*: the reverb runs normally until it has
-//! heard `ARM_FILL_MS` of signal, then it locks. A host `reset()` while fully
+//! Freeze on a tank that is not clearly audible (a project loaded with
+//! Freeze on, or Freeze pressed over silence or an inaudible tail) is
+//! *armed*: the reverb runs normally until the tank has stayed above
+//! `AUDIBLE_TANK` for `ARM_FILL_MS`, then it locks. A host `reset()` while fully
 //! frozen keeps the tank, so a transport restart does not lose the wall.
 
 use crate::params::ReverbParams;
@@ -40,9 +41,12 @@ const OUTPUT_SCALE: f32 = 0.45;
 /// Freeze stays lossless.
 const TANK_KNEE: f32 = 6.0;
 const TANK_LIMIT: f32 = 16.0;
-/// An armed Freeze locks after this much input above the signal floor.
+/// An armed Freeze locks once the tank has stayed audible this long.
 const ARM_FILL_MS: f32 = 1_500.0;
-const ARM_SIGNAL_FLOOR: f32 = 1.0e-4;
+/// Mean-square tank level (-65 dB) that counts as clearly audible: a
+/// -50 dBFS passage fills the tank to about -52 dB, hum or a noise floor at
+/// -80 dBFS to about -82 dB. Freeze locks only onto a tank above this.
+const AUDIBLE_TANK: f32 = 3.162_277_7e-7;
 /// Mean-square tank level below which the tank counts as empty (-100 dB).
 const TANK_EMPTY: f32 = 1.0e-10;
 const TANK_LEVEL_MS: f32 = 50.0;
@@ -179,7 +183,14 @@ impl LushReverb {
     }
 
     /// Allocates every tank and diffuser line. Not real-time safe.
+    ///
+    /// Hosts re-initialize on every activation: at an unchanged sample rate
+    /// the lines are kept and this is a `reset()`, so a locked tank survives.
     pub fn initialize(&mut self, sample_rate: f32) {
+        if sample_rate == self.sample_rate && self.lines.iter().all(|l| l.capacity() > 4) {
+            self.reset();
+            return;
+        }
         self.sample_rate = sample_rate;
         let scale = sample_rate / 48_000.0;
         self.max_depth = MAX_SWAY_48K * scale;
@@ -284,7 +295,7 @@ impl LushReverb {
             self.armed = false;
             self.freeze.set_target(0.0, self.freeze_len);
         } else if !self.freeze_param {
-            if self.tank_level > TANK_EMPTY {
+            if self.tank_level > AUDIBLE_TANK {
                 self.freeze.set_target(1.0, self.freeze_len);
             } else {
                 self.arm();
@@ -363,8 +374,12 @@ impl LushReverb {
         let mix = self.mix.tick();
         let sway = self.sway.tick();
         if self.armed {
-            if dry_l.abs().max(dry_r.abs()) > ARM_SIGNAL_FLOOR {
+            // The tank must stay audible for the whole fill time: any dip
+            // below the threshold starts the count over.
+            if self.tank_level > AUDIBLE_TANK {
                 self.arm_count += 1;
+            } else {
+                self.arm_count = 0;
             }
             if self.arm_count >= self.arm_need {
                 self.armed = false;
@@ -820,5 +835,57 @@ mod fault_tests {
         run(&mut r, &mut at, 0.2, None);
         r.set_params(&frozen);
         assert_eq!(r.freeze_state(), (true, false));
+    }
+
+    /// Runs `seconds` of the chord scaled to `level_db` (its peak is about
+    /// -6 dBFS at 0 dB).
+    fn run_at(r: &mut LushReverb, at: &mut usize, seconds: f32, level_db: f32) {
+        let n = (seconds * SR) as usize;
+        let g = 10.0_f32.powf(level_db / 20.0);
+        let src: Vec<f32> = fuzzed_chord(n, 8.0, *at).iter().map(|v| v * g).collect();
+        *at += n;
+        let (mut l, mut rr) = (src.clone(), src);
+        for (cl, cr) in l.chunks_mut(512).zip(rr.chunks_mut(512)) {
+            r.process_block(cl, cr);
+        }
+    }
+
+    /// An armed Freeze locks only onto a clearly audible tank: a quiet
+    /// -50 dBFS passage locks at any Size, hum at -80 dBFS never does, the
+    /// count starts over when the tank drops, and Freeze pressed over an
+    /// inaudible tail arms instead of locking.
+    #[test]
+    fn armed_freeze_locks_only_onto_an_audible_tank() {
+        let frozen = |size| ReverbParams {
+            freeze: true,
+            ..wet(size)
+        };
+        let chord_rms_db = 20.0 * rms(&fuzzed_chord(48_000, 8.0, 0)).log10();
+        for size in [0.0, 1.0] {
+            let mut r = reverb(frozen(size));
+            let mut at = 0;
+            run_at(&mut r, &mut at, 2.5, -50.0 - chord_rms_db);
+            assert_eq!(r.freeze_state(), (false, true), "size {size}: quiet chord");
+
+            let mut r = reverb(frozen(size));
+            run_at(&mut r, &mut at, 6.0, -80.0 - chord_rms_db);
+            assert_eq!(r.freeze_state(), (true, false), "size {size}: hum locked");
+        }
+
+        // Audible bursts shorter than the fill time never add up to a lock.
+        let mut r = reverb(frozen(0.0));
+        let mut at = 0;
+        for _ in 0..4 {
+            run_at(&mut r, &mut at, 0.6, 0.0);
+            run(&mut r, &mut at, 1.5, None);
+        }
+        assert_eq!(r.freeze_state(), (true, false), "bursts locked it");
+
+        // Freeze pressed over a tail that decayed below audibility arms.
+        let mut r = reverb(wet(0.3));
+        run_at(&mut r, &mut at, 1.0, 0.0);
+        run(&mut r, &mut at, 6.0, None);
+        r.set_params(&frozen(0.3));
+        assert_eq!(r.freeze_state(), (true, false), "inaudible tail locked");
     }
 }

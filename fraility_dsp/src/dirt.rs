@@ -182,6 +182,8 @@ pub struct Dirt {
     mode_fade_len: u32,
     offset_fade_len: u32,
     offset_max_delay: f32,
+    /// Stereo Offset delay of the right channel at the last sample (samples).
+    r_delay_now: f32,
     needs_snap: bool,
 }
 
@@ -212,6 +214,7 @@ impl Dirt {
             mode_fade_len: 0,
             offset_fade_len: 0,
             offset_max_delay: 0.0,
+            r_delay_now: 0.0,
             needs_snap: true,
         };
         d.initialize(44_100.0);
@@ -239,6 +242,7 @@ impl Dirt {
     pub fn reset(&mut self) {
         self.ch = [ChannelState::default(); 2];
         self.r_delay.clear();
+        self.r_delay_now = 0.0;
         for line in &mut self.dry_delay {
             line.clear();
         }
@@ -248,6 +252,17 @@ impl Dirt {
     /// Constant latency of the slot (the analog oversampler), in samples.
     pub fn latency(&self) -> usize {
         LATENCY
+    }
+
+    /// The right channel's current Stereo Offset delay (samples), applied to
+    /// the whole slot output (dry and wet).
+    pub fn right_delay(&self) -> f32 {
+        self.r_delay_now
+    }
+
+    /// Largest possible [`Self::right_delay`] at this sample rate.
+    pub fn max_right_delay(&self) -> f32 {
+        self.offset_max_delay
     }
 
     /// Sets new targets; called once per block.
@@ -315,6 +330,7 @@ impl Dirt {
         let fa = (drive * FADE_IN_SCALE).min(1.0);
         let fc = (crush * FADE_IN_SCALE).min(1.0);
         let delay = offset * self.offset_max_delay * fa.max(fc);
+        self.r_delay_now = delay;
         let in_r = if delay > 0.0 {
             self.r_delay.tap_linear(delay)
         } else {
