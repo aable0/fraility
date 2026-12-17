@@ -1536,4 +1536,24 @@ mod tests {
         let small = duck(&m2, &dry_mid, 0.29);
         assert!((-0.6..-0.05).contains(&small), "2 %: {small:.2} dB");
     }
+
+    /// The sub sleeps while silent and resumes exactly: through a neutral
+    /// wall the output is the sub, latency-delayed, across the gaps.
+    #[test]
+    fn silent_sub_sleeps_and_resumes_exactly() {
+        let n = SR as usize;
+        let sub: Vec<f32> = sine(70.0, 0.3, n)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| if (12_000..30_000).contains(&i) || i < 500 { 0.0 } else { v })
+            .collect();
+        let mut e = engine(512);
+        let lat = e.latency_samples() as usize;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        let blocks = &mut [37, 512, 100, 700].into_iter().cycle();
+        run_with(&mut e, &mut l, &mut r, None, Some(&sub), None, &EngineParams::neutral(), blocks);
+        for i in lat..n {
+            assert!((l[i] - sub[i - lat]).abs() < 1e-6, "at {i}: {} vs {}", l[i], sub[i - lat]);
+        }
+    }
 }

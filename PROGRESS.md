@@ -297,6 +297,67 @@ All rows are in `LEGACY_PARAMS`. `ab::SNAPSHOT_VERSION` is now 2, so A/B snapsho
 - Drift colours the wall after the reverb (a tilt and a wandering peak) rather than moving the reverb's own Tone. Moving Tone would need per-block reverb params, which breaks block-size independence.
 - No GUI controls yet (host-only params).
 
+## Done — Phase 5 parts 3b and 4: dirt circuits, reverb rooms / Shimmer / Play Over, synth MIDI, Sub, Drop Trim, sidechain (same design doc)
+- **Dirt circuits** `Wavefold` (`fold`) and `Octave Fuzz` (`octave`) are appended to both analog switches. Both are 4x oversampled and loudness-matched.
+  - Aliasing for a 1245 Hz -12 dBFS sine at 100 %: Fold -62.2 dB, Octave -57.4 dB (OD -55.3, Fuzz -62.3, Sag -72.8).
+  - A test checks that the five circuits have distinct harmonic profiles.
+  - A/B snapshots are now version 3, so v2 snapshots keep their circuit.
+- **Reverb rooms:** Size < 0.4 shrinks the lines and diffusers down to 0.15x. The delays glide, so a Size sweep does not click. Size >= 0.4 is pinned bit-exact to the old output.
+- **Shimmer:** an octave-up shifter in the input path, guarded by the tank level, so it blooms and stays bounded (+1.8 dB). Freeze holds the bloom losslessly (drift < 0.1 dB over 24 s).
+- **Play Over:** while frozen, input feeds a second tank. Leaving Freeze steps by -0.08 dB. The second tank sleeps (cleared, no CPU) once unfed and silent. Reset keeps the frozen layer and clears Play Over.
+- **Synth MIDI** (`MidiConfig::MidiCCs`):
+  - CC64 sustain: re-strike, stealing prefers pedal-held notes, pedal up releases them.
+  - Pitch bend ±2 st, 15 ms smoothing.
+  - Mod wheel adds Grain +60 % and Blur +50 % on top of the knobs, 30 ms smoothing, nothing at 0.
+  - CC120 (3 ms fade) and CC123.
+- **Sub:** a sine one octave below the lowest held note (Osc 1 octave, pitch bend). It glides over 40 ms and folds up below 25 Hz. It skips every wall stage, follows the sequencer's step level (gate shape, glide, Depth; Ring counts as the step), and is added before the limiter. It is latency-aligned and costs nothing while silent.
+- **Drop Trim:** applies to the Drop tap only; the master dry stays clean. The default patch's Dry Synth drop was 5.9 dB over the default wall; with -6 dB it is -0.1 dB.
+- **Sidechain:** both plugins list a stereo "Sidechain" aux layout first and the 0.1 layout second.
+  - The envelope (instant peak, 20 ms release) maps -50..-12 dBFS to a depth. The depth uses 5 ms attack and 110 ms release.
+  - At full depth: the 1 kHz mid band -12 dB, the whole mid -2.5 dB, sides untouched.
+  - The sidechain is delayed by the wall latency (-3 dB 2 ms after a kick).
+  - No sidechain, a silent one, or 0 % is bit-exact. It works with Mix Pocket bypassed.
+
+| ID | Range | Default (new) | Legacy (old projects) |
+| --- | --- | --- | --- |
+| `d1_analog` / `d2_analog` | + `fold`, `octave` | Overdrive (unchanged) | unchanged |
+| `rv_shimmer` | 0..100 % | 0 | 0 |
+| `rv_play_over` | on / off | on | off |
+| `sub_lvl` (synth) | 0..100 % | 0 | 0 |
+| `drop_trim` | -12..+24 dB | -6 dB | 0 dB |
+| `sc_amount` | 0..100 % | 50 % | 0 |
+
+**Behaviour change:** projects saved with Size < 0.4 now sound like rooms (shorter lines), not short-decay halls.
+
+**CPU** (release, stereo 48 kHz, 512 blocks, scratch probe without LTO; noisy ±0.2 %):
+
+| Setting | CPU |
+| --- | --- |
+| Engine neutral / default | 1.6 % / 3.6 % (3b baseline 1.4 / 3.4 %) |
+| Default + live sidechain + sub | 3.7 % |
+| Default, frozen, Play Over fed (two tanks) | 4.7 % |
+| Default, Size sweeping 0..0.4 | 4.9 % |
+| Worst case: Octave Fuzz + Wavefold, Shimmer, Play Over, Size sweep, every texture max, sidechain, sub | 8.2 % |
+| Synth default patch, 5 notes, + engine default (typical) | 5.8–6.1 % |
+
+**Demos:** 13–17 were added (Wavefold / Octave Fuzz, shimmer bloom into Freeze, Play Over over a breathing frozen chord, Size sweep, sub plus a sidechain kick).
+
+**Tests changed:**
+- The engine `extreme()` turns on Shimmer, Play Over, Drop Trim +24 and sidechain 100 %.
+- The block-size test now feeds a sub and a sidechain, including one block larger than `max_block`. The reset test and the NaN/garbage test do the same.
+- `no_alloc` churns sustain, bend, the mod wheel, All Sound Off, the sub and the sidechain.
+- `old_ab_snapshots_are_converted` skips rows for the other plugin's params (`sub_lvl`).
+- Drop tests that expect the raw tap set Drop Trim to 0 dB.
+
+**Known limitations:**
+- **nih-plug (pinned de42101):** VST3 `setBusArrangements` (`src/wrapper/vst3/wrapper.rs` line 744) uses `aux_input_start_idx = if has_main_input { 0 } else { 1 }`, which is inverted.
+  - The synth (no main input, one aux): a host's arrangement call reads `inputs[1]`, past the host's array.
+  - The FX: the aux's own channel count is never checked.
+  - Upstream fix: `{ 1 } else { 0 }`.
+  - The process loops guard aux indices with `> num_outputs` (VST3 line 1269) and `> audio_inputs_count` (CLAP line 2083), which should be `>=` on the input count. This is harmless when hosts pass every bus.
+  - Not yet tried in a real host.
+- No GUI controls yet for the new params (host-only).
+
 ## Commands
 ```sh
 cargo check --workspace
@@ -315,14 +376,14 @@ Note: bundling several packages needs `-p` before each one.
 - The download cache at `~/.xwin-cache` (~1.1 GB) is safe to delete.
 - To reinstall the toolchain: `sudo pacman -S --needed rustup && rustup default stable && rustup target add x86_64-pc-windows-msvc && cargo install --locked xwin && xwin --accept-license splat --output ~/.xwin`
 
-## Next — Phase 5 part 3b (dirt circuits, reverb Shimmer / rooms / Play Over), parts 4–5, then host audition and voicing
+## Next — Phase 5 part 5, GUI for the new params, then host audition and voicing
 - Load the native bundles in REAPER and the Windows VST3 in Ableton (or Wine). Check:
   - editor DPI and scaling
   - the playhead with transport running
   - A/B and Mutate in host undo
   - automation of `ch_slot`
 - Tune the first-pass voicings: drive ranges, reverb wet level and tank headroom at max size, stutter slice, the 1 kHz scoop, synth gain staging (`VOICE_GAIN` / `NOISE_GAIN`), and the scope fracture thresholds on real material.
+- Check the sidechain in REAPER and Ableton (synth VST3: see the nih-plug note above).
 - Optional:
-  - sustain pedal (CC64, needs `MidiConfig::MidiCCs`)
   - a host-dirty nudge for pattern edits
   - an EQ response curve in the Sculpt panel

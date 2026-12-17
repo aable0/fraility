@@ -30,6 +30,12 @@ Polyphonic chord-focused synthesizer + noise generator:
 - **Cross-Mod (FM):** Frequency/phase modulation between Osc 1 and Osc 2 to push clean chords into metallic, broken chaos.
 - **Noise Generator:** Independent level control + mode selector (`White Noise`, `Static Crackle`, `Harsh Hiss`) so pure noise textures can be generated with oscillators turned down.
 - **Amp Envelope:** Standard `Attack`, `Decay`, `Sustain`, `Release` (supporting instant hits and slow swells).
+- **Sub:** `0%`–`100%` clean sine one octave below the lowest held note. It glides when that note changes, skips every wall stage, follows the Chop Sequencer's step level, and enters before the limiter.
+- **MIDI:**
+  - CC64 sustain pedal
+  - pitch bend `±2` semitones
+  - mod wheel adds Texture Grain and Blur
+  - CC120 / CC123 (All Sound / Notes Off)
 - *Internal Tap:* Outputs both the combined pre-dirt signal and isolated `Dry Synth` and `Raw Noise` taps to Stage 7 for Drop steps. It also tells the engine which notes are sounding (for the Tuned noise bed).
 
 ### Stage 1B: Audio Input (`fraility_fx` only)
@@ -39,10 +45,12 @@ Polyphonic chord-focused synthesizer + noise generator:
 
 ### Stage 2 & Stage 6: Dirt 1 & Dirt 2 (Identical Controls)
 Both distortion slots share the exact same control set, allowing analog-into-digital or digital-into-analog chains:
-- **Analog Drive:** `0%` to `100%` drive knob + 3-way circuit switch:
+- **Analog Drive:** `0%` to `100%` drive knob + 5-way circuit switch:
   1. `Overdrive` (warm, mid-focused tube/tape saturation)
   2. `Shoegaze Fuzz` (thick, dense, high-gain wall fuzz)
   3. `Amp Sag` (starved, spongy, blown-out speaker collapse)
+  4. `Wavefold` (sine folding, glassy upper harmonics)
+  5. `Octave Fuzz` (rectified octave-up fuzz)
 - **Digital Crush:** `0%` to `100%` intensity knob + 3-way algorithm switch:
   1. `Hard Clip` (razor-sharp digital ceiling clipping)
   2. `Bitcrush` (bit-depth reduction from 16-bit down to 2-bit)
@@ -53,11 +61,13 @@ Both distortion slots share the exact same control set, allowing analog-into-dig
 
 ### Stage 3: Lush Reverb
 Massive, dense algorithmic hall designed to smear chords and noise into a continuous sky:
-- **Size / Decay:** Very short room up to near-infinite decay.
+- **Size / Decay:** Very short room up to near-infinite decay. Below `0.4` the tank itself shrinks into a real room (sweeps glide, click-free).
 - **Dry/Wet Mix:** `0%` to `100%`.
 - **Tone / Damping:** Dark, velvety low-pass damping vs. bright, metallic shimmer.
 - **Sway / Drift:** `0%` to `100%` internal tank pitch modulation (chorus-like tape/shoegaze warble).
 - **Freeze:** Automatable toggle button that locks the current reverb buffer infinitely and mutes new input into the tank, allowing downstream stages (Texture, Sculpt EQ, Dirt 2, Chop Sequencer) to sculpt the frozen wall.
+- **Shimmer:** `0%`–`100%` octave-up feedback bloom (bounded; Freeze holds it).
+- **Play Over:** while frozen, new input rings in a second live reverb layer over the frozen one (it costs CPU only while in use).
 
 ### Stage 4: Texture
 Turns the wall (often a frozen chord) into many kinds of texture. Zero latency; every amount at `0%` is an exact bypass. The level stays within about 3 dB as amounts rise, so a texture changes character and not loudness.
@@ -91,6 +101,7 @@ BPM-synced motion and glitch engine sitting at the end of the wet chain:
 - **Drop Source Switch:**
   - On `fraility_synth`: toggles whether `Drop` steps expose `Dry Synth` or `Raw Noise`.
   - On `fraility_fx`: automatically exposes `Dry Input`.
+- **Drop Trim:** `-12 dB` to `+24 dB` level of the Drop tap (new instances `-6 dB`, so drops sit near the wall).
 - **Click / Smooth:** `0%` to `100%` envelope edge control (`0%` = hard mid-waveform digital clicks; `100%` = tight micro-fade to prevent pops).
 - **Glide:** `0%` = only Click / Smooth acts; up = levels and sources crossfade over a growing part of the step, up to about 4 steps, on a smooth curve.
 - **Depth:** `0%` (untouched wall) to `100%` (the full pattern).
@@ -100,6 +111,7 @@ BPM-synced motion and glitch engine sitting at the end of the wet chain:
 Master output spatializer and safety stage with an explicit **Active / Bypass** toggle:
 - **Center Scoop:** `0%` to `100%` mid-channel EQ dip (carves a clean pocket in the stereo center for pianos, guitars, or vocals).
 - **Stereo Width:** `0%` (mono) to `200%` (extra-wide side boost).
+- **Sidechain:** `0%`–`100%`. A stereo sidechain input (kick, vocal) opens the centre pocket: a deeper 1 kHz mid scoop plus a slight mid duck, time-aligned with the wall. It works with the stage bypassed and has no effect without a signal.
 - **Safety Limiter:** Transparent brickwall lookahead/peak limiter fixed at `-0.3 dBFS` so stacked distortions and frozen reverb never clip the DAW master bus.
 
 ---
