@@ -322,8 +322,10 @@ impl Dirt {
         };
 
         let ctl_l = self.controls(drive, crush);
+        // The right channel runs a little cooler (never hotter than the
+        // knob's 100 %, which is what the oversampling is sized for).
         let ctl_r = if offset > 0.0 {
-            self.controls((drive * (1.0 + 0.15 * offset)).min(1.15), crush)
+            self.controls(drive * (1.0 - 0.13 * offset), crush)
         } else {
             ctl_l
         };
@@ -805,9 +807,18 @@ mod fault_tests {
     fn analog_circuits_alias_below_minus_50_db() {
         let sine = sine(1_245.0, 0.2512, (1.25 * SR) as usize);
         for mode in ANALOG {
-            let out = measure::run(analog_at(mode, 1.0), &sine);
-            let db = measure::inharmonic_db(&out, 1_245);
-            assert!(db <= -50.0, "{mode:?}: {db:.1} dB");
+            for stereo_offset in [false, true] {
+                let mut d = dirt(DirtParams {
+                    stereo_offset,
+                    ..analog_at(mode, 1.0)
+                });
+                let (mut l, mut r) = (sine.clone(), sine.clone());
+                d.process_block(&mut l, &mut r);
+                for out in [l, r] {
+                    let db = measure::inharmonic_db(&out, 1_245);
+                    assert!(db <= -50.0, "{mode:?} offset {stereo_offset}: {db:.1} dB");
+                }
+            }
         }
     }
 

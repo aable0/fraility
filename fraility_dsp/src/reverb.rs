@@ -320,7 +320,8 @@ impl LushReverb {
         energy /= (COMP_FREQS.len() * N) as f32;
         // The full `1/sqrt(energy)` over-corrects real material: in-loop
         // interpolation (Sway) and Tone shed extra highs at long sizes.
-        // Tuned on a fuzzed chord and pink noise (see the level test).
+        // Tuned on a fuzzed chord (see the level test). Bright broadband
+        // material (white noise) comes out 2..7.6 dB low at long sizes.
         let comp = if energy.is_finite() && energy > 1.0 {
             energy.powf(-0.5 * COMP_EXPONENT)
         } else {

@@ -555,6 +555,22 @@ mod tests {
         assert!(l[12_000 + lat] != 0.0);
     }
 
+    /// A 50 % master mix of the (latent) wall and the delayed dry copy does
+    /// not comb, even at 10 kHz.
+    #[test]
+    fn half_master_mix_is_phase_aligned() {
+        let mut p = EngineParams::neutral();
+        p.master_mix = 0.5;
+        for freq in [200.0, 10_000.0] {
+            let src = sine(freq, 0.25, SR as usize / 2);
+            let mut e = engine(512);
+            let (mut l, mut r) = (src.clone(), src.clone());
+            run(&mut e, &mut l, &mut r, None, &p, 512);
+            let g = 20.0 * (rms(&l[12_000..]) / rms(&src[12_000..])).log10();
+            assert!(g.abs() < 0.1, "{freq} Hz: {g:.2} dB");
+        }
+    }
+
     #[test]
     fn dead_silence_steps_mute_the_wall() {
         let mut p = EngineParams::default();
