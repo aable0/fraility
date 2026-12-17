@@ -1,10 +1,21 @@
 //! Dirt 1 / Dirt 2: one shared stereo distortion slot with simultaneous
 //! Analog Drive and Digital Crush engines, dry/wet and Stereo Offset.
 //!
-//! Signal per channel: `input -> analog (if drive > 0) -> digital (if crush > 0)
-//! -> dry + mix * (wet - dry)`. With drive and crush both at exactly 0 the
-//! slot is bit-transparent.
+//! Signal per channel: `input -> analog (4x oversampled, if drive > 0) ->
+//! digital (base rate, if crush > 0) -> dry + mix * (wet - dry)`. The
+//! oversampler always runs, so the slot has a constant latency of
+//! [`LATENCY`] samples; every blend (analog fade-in, crush fade-in, Mix) uses
+//! the input delayed by exactly that much, so partial mixes never comb. With
+//! drive and crush both at exactly 0 the slot is a bit-exact delay.
+//!
+//! The analog circuits are loudness-matched by fixed compensation curves:
+//! `comp(g) = sqrt(1 / (k g)^2 + 1 / G^2)` per circuit, where `k` is the
+//! small-signal gain per unit pre-gain `g` and `G` the gain at which a
+//! reference chord (-18 dBFS RMS) saturates. Small signals come out at unity,
+//! saturated ones at the reference level.
 
+use crate::oversample::Oversampler4;
+pub use crate::oversample::LATENCY;
 use crate::params::{AnalogMode, DigitalMode, DirtParams};
 use crate::util::{
     db_to_gain, flush_denormal, lowpass_coeff, ms_to_samples, param01, sanitize, DelayLine, Ramp,
@@ -25,6 +36,16 @@ const FADE_IN_SCALE: f32 = 20.0;
 const CRUSH_RELEASE_MS: f32 = 50.0;
 /// Below this envelope the Bitcrush full scale stops shrinking (about -240 dB).
 const CRUSH_FLOOR: f32 = 1.0e-12;
+/// Oversampling factor of the analog circuits.
+const OS_FACTOR: f32 = 4.0;
+/// Pre-gain at full Drive, dB (each is linear in dB over the knob).
+const OD_GAIN_DB: f32 = 30.0;
+const FUZZ_GAIN_DB: f32 = 40.0;
+const SAG_GAIN_DB: f32 = 30.0;
+/// Loudness compensation `(k, G)` per circuit (see the module docs).
+const OD_COMP: (f32, f32) = (1.0, 8.0);
+const FUZZ_COMP: (f32, f32) = (1.576, 7.0);
+const SAG_COMP: (f32, f32) = (0.77, 2.2);
 
 #[derive(Debug, Clone, Copy, Default)]
 struct DcBlocker {
@@ -42,30 +63,20 @@ impl DcBlocker {
     }
 }
 
+/// Per-circuit state, all running at the oversampled rate.
 #[derive(Debug, Clone, Copy, Default)]
-struct OverdriveState {
-    tilt: f32,
-    dc: DcBlocker,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct FuzzState {
-    lp1: f32,
-    lp2: f32,
-    dc: DcBlocker,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct SagState {
-    env: f32,
-    dc: DcBlocker,
+struct AnalogState {
+    od_tilt: f32,
+    fuzz_lp1: f32,
+    fuzz_lp2: f32,
+    sag_env: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ChannelState {
-    od: OverdriveState,
-    fuzz: FuzzState,
-    sag: SagState,
+    an: AnalogState,
+    os: Oversampler4,
+    dc: DcBlocker,
     srr_phase: f32,
     srr_hold: f32,
     /// Bitcrush peak envelope: the quantizer works relative to it.
@@ -75,9 +86,12 @@ struct ChannelState {
 impl ChannelState {
     fn reset_analog(&mut self, mode: AnalogMode) {
         match mode {
-            AnalogMode::Overdrive => self.od = OverdriveState::default(),
-            AnalogMode::ShoegazeFuzz => self.fuzz = FuzzState::default(),
-            AnalogMode::AmpSag => self.sag = SagState::default(),
+            AnalogMode::Overdrive => self.an.od_tilt = 0.0,
+            AnalogMode::ShoegazeFuzz => {
+                self.an.fuzz_lp1 = 0.0;
+                self.an.fuzz_lp2 = 0.0;
+            }
+            AnalogMode::AmpSag => self.an.sag_env = 0.0,
         }
     }
 
@@ -94,11 +108,13 @@ impl ChannelState {
 
 #[derive(Debug, Clone, Copy)]
 struct Coeffs {
+    /// At the oversampled rate.
     tilt_lp: f32,
     fuzz_lp: f32,
-    dc_r: f32,
     sag_attack: f32,
     sag_release: f32,
+    /// At the base rate.
+    dc_r: f32,
     /// `400 Hz / sample_rate`, the lowest Sample-Rate Reduction ratio.
     srr_min_ratio: f32,
     crush_release: f32,
@@ -106,16 +122,25 @@ struct Coeffs {
 
 impl Coeffs {
     fn new(sr: f32) -> Self {
+        let os = sr * OS_FACTOR;
         Self {
-            tilt_lp: lowpass_coeff(250.0, sr),
-            fuzz_lp: lowpass_coeff(5_000.0, sr),
+            tilt_lp: lowpass_coeff(250.0, os),
+            fuzz_lp: lowpass_coeff(5_000.0, os),
+            sag_attack: crate::util::time_coeff(4.0, os),
+            sag_release: crate::util::time_coeff(160.0, os),
             dc_r: 1.0 - TAU * 12.0 / sr,
-            sag_attack: crate::util::time_coeff(4.0, sr),
-            sag_release: crate::util::time_coeff(160.0, sr),
             srr_min_ratio: (400.0 / sr).min(1.0),
             crush_release: crate::util::time_coeff(CRUSH_RELEASE_MS, sr),
         }
     }
+}
+
+/// `sqrt(1 / (k g)^2 + 1 / G^2)`: unity for small signals, `1 / G` once the
+/// circuit saturates.
+#[inline]
+fn loudness_comp(gain: f32, (k, sat): (f32, f32)) -> f32 {
+    let kg = k * gain;
+    (1.0 / (kg * kg) + 1.0 / (sat * sat)).sqrt()
 }
 
 /// Per-sample control values shared by both channels.
@@ -123,10 +148,13 @@ impl Coeffs {
 struct Controls {
     drive: f32,
     crush: f32,
-    /// Analog pre-gains per mode, computed once per sample.
+    /// Analog pre-gain and output compensation of the active circuit(s).
     od_gain: f32,
+    od_comp: f32,
     fuzz_gain: f32,
+    fuzz_comp: f32,
     sag_gain: f32,
+    sag_comp: f32,
     clip_ceiling: f32,
     clip_makeup: f32,
     crush_levels: f32,
@@ -148,6 +176,8 @@ pub struct Dirt {
     digital_fade: Ramp,
     ch: [ChannelState; 2],
     r_delay: DelayLine,
+    /// Per channel: the analog input delayed by `LATENCY` (the dry reference).
+    dry_delay: [DelayLine; 2],
     coeffs: Coeffs,
     mode_fade_len: u32,
     offset_fade_len: u32,
@@ -177,6 +207,7 @@ impl Dirt {
             digital_fade: Ramp::new(1.0),
             ch: [ChannelState::default(); 2],
             r_delay: DelayLine::new(),
+            dry_delay: [DelayLine::new(), DelayLine::new()],
             coeffs: Coeffs::new(44_100.0),
             mode_fade_len: 0,
             offset_fade_len: 0,
@@ -187,7 +218,7 @@ impl Dirt {
         d
     }
 
-    /// Allocates the micro-timing delay. Not real-time safe.
+    /// Allocates the micro-timing and dry delays. Not real-time safe.
     pub fn initialize(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate;
         self.coeffs = Coeffs::new(sample_rate);
@@ -199,13 +230,24 @@ impl Dirt {
         self.offset_max_delay = OFFSET_DELAY_MS * 0.001 * sample_rate;
         self.r_delay
             .allocate(self.offset_max_delay.ceil() as usize + 4);
+        for line in &mut self.dry_delay {
+            line.allocate(LATENCY + 2);
+        }
         self.reset();
     }
 
     pub fn reset(&mut self) {
         self.ch = [ChannelState::default(); 2];
         self.r_delay.clear();
+        for line in &mut self.dry_delay {
+            line.clear();
+        }
         self.needs_snap = true;
+    }
+
+    /// Constant latency of the slot (the analog oversampler), in samples.
+    pub fn latency(&self) -> usize {
+        LATENCY
     }
 
     /// Sets new targets; called once per block.
@@ -267,18 +309,13 @@ impl Dirt {
         let crush = self.crush.tick();
         let mix = self.mix.tick();
         let offset = self.offset.tick();
-        let analog_fade = self.analog_fade.tick();
-        let digital_fade = self.digital_fade.tick();
+        let fades = (self.analog_fade.tick(), self.digital_fade.tick());
         self.r_delay.push(dry_r);
-
-        if drive == 0.0 && crush == 0.0 {
-            return (dry_l, dry_r);
-        }
 
         let fa = (drive * FADE_IN_SCALE).min(1.0);
         let fc = (crush * FADE_IN_SCALE).min(1.0);
         let delay = offset * self.offset_max_delay * fa.max(fc);
-        let wet_in_r = if delay > 0.0 {
+        let in_r = if delay > 0.0 {
             self.r_delay.tap_linear(delay)
         } else {
             dry_r
@@ -291,21 +328,10 @@ impl Dirt {
             ctl_l
         };
         let bias = 0.06 * offset;
+        let blend = Blend { mix, fa, fc, fades };
 
-        let wet_l = self.channel(0, dry_l, &ctl_l, bias, fa, fc, analog_fade, digital_fade);
-        let wet_r = self.channel(
-            1,
-            wet_in_r,
-            &ctl_r,
-            -bias,
-            fa,
-            fc,
-            analog_fade,
-            digital_fade,
-        );
-
-        let out_l = dry_l + mix * (wet_l - dry_l);
-        let out_r = dry_r + mix * (wet_r - dry_r);
+        let out_l = self.channel(0, dry_l, &ctl_l, bias, &blend);
+        let out_r = self.channel(1, in_r, &ctl_r, -bias, &blend);
         (
             if out_l.is_finite() { out_l } else { 0.0 },
             if out_r.is_finite() { out_r } else { 0.0 },
@@ -315,51 +341,82 @@ impl Dirt {
     fn controls(&self, drive: f32, crush: f32) -> Controls {
         let clip_ceiling = db_to_gain(-30.0 * crush);
         let bits = 16.0 - 14.0 * crush;
-        Controls {
+        let mut ctl = Controls {
             drive,
             crush,
-            od_gain: db_to_gain(36.0 * drive),
-            fuzz_gain: db_to_gain(12.0 + 42.0 * drive),
-            sag_gain: db_to_gain(30.0 * drive),
+            od_gain: 0.0,
+            od_comp: 0.0,
+            fuzz_gain: 0.0,
+            fuzz_comp: 0.0,
+            sag_gain: 0.0,
+            sag_comp: 0.0,
             clip_ceiling,
             clip_makeup: clip_ceiling.powf(-0.6),
             crush_levels: (2.0_f32.powf(bits - 1.0) - 1.0).max(1.0),
             srr_ratio: self.coeffs.srr_min_ratio.powf(crush),
+        };
+        if drive > 0.0 {
+            // Only the circuits that are sounding (two during a mode fade).
+            for mode in [self.analog, self.analog_prev] {
+                match mode {
+                    AnalogMode::Overdrive => {
+                        ctl.od_gain = db_to_gain(OD_GAIN_DB * drive);
+                        ctl.od_comp = loudness_comp(ctl.od_gain, OD_COMP);
+                    }
+                    AnalogMode::ShoegazeFuzz => {
+                        ctl.fuzz_gain = db_to_gain(FUZZ_GAIN_DB * drive);
+                        ctl.fuzz_comp = loudness_comp(ctl.fuzz_gain, FUZZ_COMP);
+                    }
+                    AnalogMode::AmpSag => {
+                        ctl.sag_gain = db_to_gain(SAG_GAIN_DB * drive);
+                        ctl.sag_comp = loudness_comp(ctl.sag_gain, SAG_COMP);
+                    }
+                }
+            }
         }
+        ctl
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// One channel: `x` is the (offset-delayed) input, the result is
+    /// `LATENCY` samples late.
     #[inline]
-    fn channel(
-        &mut self,
-        idx: usize,
-        x: f32,
-        ctl: &Controls,
-        bias: f32,
-        fa: f32,
-        fc: f32,
-        analog_fade: f32,
-        digital_fade: f32,
-    ) -> f32 {
+    fn channel(&mut self, idx: usize, x: f32, ctl: &Controls, bias: f32, b: &Blend) -> f32 {
         let c = self.coeffs;
-        let Some(st) = self.ch.get_mut(idx) else {
+        let (Some(st), Some(line)) = (self.ch.get_mut(idx), self.dry_delay.get_mut(idx)) else {
             return x;
         };
+        line.push(x);
+        let xd = line.tap(LATENCY);
+
+        // The oversampler always runs (identity at drive 0) so it is warm
+        // and the latency never changes.
+        let (mode, prev) = (self.analog, self.analog_prev);
+        let (analog_fade, digital_fade) = b.fades;
+        let an = &mut st.an;
+        let shaped = if ctl.drive > 0.0 {
+            st.os.process(x, |u| {
+                let new = analog(mode, u, ctl, bias, an, &c);
+                if analog_fade < 1.0 {
+                    let old = analog(prev, u, ctl, bias, an, &c);
+                    old + analog_fade * (new - old)
+                } else {
+                    new
+                }
+            })
+        } else {
+            st.os.process(x, |u| u)
+        };
+        let shaped = st.dc.process(shaped, c.dc_r);
+        if ctl.drive == 0.0 && ctl.crush == 0.0 {
+            return xd;
+        }
 
         let a = if ctl.drive > 0.0 {
-            let new = analog(self.analog, x, ctl, bias, st, &c);
-            let shaped = if analog_fade < 1.0 {
-                let old = analog(self.analog_prev, x, ctl, bias, st, &c);
-                old + analog_fade * (new - old)
-            } else {
-                new
-            };
-            x + fa * (shaped - x)
+            xd + b.fa * (shaped - xd)
         } else {
-            x
+            xd
         };
-
-        if ctl.crush > 0.0 {
+        let w = if ctl.crush > 0.0 {
             let new = digital(self.digital, a, ctl, st, &c);
             let crushed = if digital_fade < 1.0 {
                 let old = digital(self.digital_prev, a, ctl, st, &c);
@@ -367,63 +424,71 @@ impl Dirt {
             } else {
                 new
             };
-            a + fc * (crushed - a)
+            a + b.fc * (crushed - a)
         } else {
             a
-        }
+        };
+        xd + b.mix * (w - xd)
     }
 }
 
+/// Per-sample blend amounts shared by both channels.
+struct Blend {
+    mix: f32,
+    /// Analog / digital fade-in from identity near zero.
+    fa: f32,
+    fc: f32,
+    /// Mode-switch crossfades `(analog, digital)`.
+    fades: (f32, f32),
+}
+
+/// One analog circuit at the oversampled rate, loudness-compensated.
 #[inline]
 fn analog(
     mode: AnalogMode,
     x: f32,
     ctl: &Controls,
     bias: f32,
-    st: &mut ChannelState,
+    s: &mut AnalogState,
     c: &Coeffs,
 ) -> f32 {
     let drive = ctl.drive;
     match mode {
         AnalogMode::Overdrive => {
             // Mid focus: pull some lows out before the asymmetric tube curve.
-            let s = &mut st.od;
-            s.tilt = flush_denormal(x + c.tilt_lp * (s.tilt - x));
-            let e = x - 0.5 * s.tilt;
+            s.od_tilt = flush_denormal(x + c.tilt_lp * (s.od_tilt - x));
+            let e = x - 0.5 * s.od_tilt;
             let b = 0.2 * drive + bias;
-            let y = (ctl.od_gain * e + b).tanh() - b.tanh();
-            s.dc.process(y, c.dc_r) * (1.0 - 0.3 * drive)
+            ((ctl.od_gain * e + b).tanh() - b.tanh()) * ctl.od_comp
         }
         AnalogMode::ShoegazeFuzz => {
-            let s = &mut st.fuzz;
             let b = 0.1 + 2.0 * bias;
             // The static bias offset is subtracted, like the other circuits.
             let s1 = FRAC_2_PI * ((ctl.fuzz_gain * x + b).atan() - b.atan());
             let s2 = (2.5 * s1).tanh();
-            s.lp1 = flush_denormal(s2 + c.fuzz_lp * (s.lp1 - s2));
-            s.lp2 = flush_denormal(s.lp1 + c.fuzz_lp * (s.lp2 - s.lp1));
-            s.dc.process(s.lp2, c.dc_r) * 0.9
+            s.fuzz_lp1 = flush_denormal(s2 + c.fuzz_lp * (s.fuzz_lp1 - s2));
+            s.fuzz_lp2 = flush_denormal(s.fuzz_lp1 + c.fuzz_lp * (s.fuzz_lp2 - s.fuzz_lp1));
+            s.fuzz_lp2 * ctl.fuzz_comp
         }
         AnalogMode::AmpSag => {
             // The output envelope starves the "supply": gain drops and the
             // bias shifts as the amp is pushed (feedback path, guarded).
-            let s = &mut st.sag;
-            let supply = 1.0 / (1.0 + 6.0 * drive * s.env);
-            let b = bias - 0.4 * drive * s.env;
+            let supply = 1.0 / (1.0 + 6.0 * drive * s.sag_env);
+            let b = bias - 0.4 * drive * s.sag_env;
             let y = ((ctl.sag_gain * supply * x + b).tanh() - b.tanh()) * supply.sqrt();
             let rect = y.abs();
-            let coeff = if rect > s.env {
+            let coeff = if rect > s.sag_env {
                 c.sag_attack
             } else {
                 c.sag_release
             };
-            let env = flush_denormal(rect + coeff * (s.env - rect));
-            s.env = if env.is_finite() {
+            let env = flush_denormal(rect + coeff * (s.sag_env - rect));
+            s.sag_env = if env.is_finite() {
                 env.clamp(0.0, 4.0)
             } else {
                 0.0
             };
-            s.dc.process(y, c.dc_r)
+            y * ctl.sag_comp
         }
     }
 }
@@ -530,8 +595,11 @@ mod tests {
         }
     }
 
+    /// Drive and crush at 0: a bit-exact delay of `LATENCY` samples (the
+    /// slot's constant oversampler latency; it was a plain identity before
+    /// Phase 5).
     #[test]
-    fn zero_drive_and_crush_is_bit_transparent_for_any_mix() {
+    fn zero_drive_and_crush_is_a_bit_exact_delay_for_any_mix() {
         let mut noise = Noise::new(3);
         for offset in [false, true] {
             let mut d = dirt(DirtParams {
@@ -539,12 +607,14 @@ mod tests {
                 stereo_offset: offset,
                 ..DirtParams::NEUTRAL
             });
-            let src_l = noise.block(2_048, 0.8);
-            let src_r = noise.block(2_048, 0.8);
+            let n = 2_048;
+            let src_l = noise.block(n, 0.8);
+            let src_r = noise.block(n, 0.8);
             let (mut l, mut r) = (src_l.clone(), src_r.clone());
             d.process_block(&mut l, &mut r);
-            assert_eq!(l, src_l);
-            assert_eq!(r, src_r);
+            assert!(l[..LATENCY].iter().chain(&r[..LATENCY]).all(|v| *v == 0.0));
+            assert!(l[LATENCY..] == src_l[..n - LATENCY], "left changed");
+            assert!(r[LATENCY..] == src_r[..n - LATENCY], "right changed");
         }
     }
 
@@ -582,7 +652,7 @@ mod tests {
                 .chain(r.iter())
                 .all(|s| s.is_finite() && s.abs() <= 4.0));
         }
-        assert!(d.ch.iter().all(|c| c.sag.env.is_finite()));
+        assert!(d.ch.iter().all(|c| c.an.sag_env.is_finite()));
     }
 
     #[test]
@@ -691,6 +761,102 @@ mod fault_tests {
         }
     }
 
+    /// Fault 7: Stereo Offset at partial Mix must not comb the right channel
+    /// (old: delayed wet + undelayed dry notched 1.43 kHz by about 30 dB).
+    #[test]
+    fn stereo_offset_partial_mix_has_no_comb() {
+        let gain_at = |freq: f32| {
+            let mut d = dirt(DirtParams {
+                digital_mode: DigitalMode::HardClip,
+                crush: 0.05,
+                mix: 0.5,
+                stereo_offset: true,
+                ..DirtParams::NEUTRAL
+            });
+            let src = sine(freq, 0.01, 19_200);
+            let (mut l, mut r) = (src.clone(), src.clone());
+            d.process_block(&mut l, &mut r);
+            db(rms(&r[9_600..]) / rms(&src[9_600..]))
+        };
+        let flat = gain_at(200.0);
+        for f in [1_000.0, 1_428.0, 2_000.0, 4_285.0] {
+            let g = gain_at(f);
+            assert!((g - flat).abs() < 0.5, "{f} Hz: {g:.1} dB vs {flat:.1} dB");
+        }
+    }
+
+    const ANALOG: [AnalogMode; 3] = [
+        AnalogMode::Overdrive,
+        AnalogMode::ShoegazeFuzz,
+        AnalogMode::AmpSag,
+    ];
+
+    fn analog_at(mode: AnalogMode, drive: f32) -> DirtParams {
+        DirtParams {
+            analog_mode: mode,
+            drive,
+            ..DirtParams::NEUTRAL
+        }
+    }
+
+    /// Fault 11: a 1245 Hz -12 dBFS sine at full drive leaves at most -50 dB
+    /// of inharmonic (aliased) power. Old: Fuzz -25, Overdrive -28 dB.
+    #[test]
+    fn analog_circuits_alias_below_minus_50_db() {
+        let sine = sine(1_245.0, 0.2512, (1.25 * SR) as usize);
+        for mode in ANALOG {
+            let out = measure::run(analog_at(mode, 1.0), &sine);
+            let db = measure::inharmonic_db(&out, 1_245);
+            assert!(db <= -50.0, "{mode:?}: {db:.1} dB");
+        }
+    }
+
+    /// Fault 10: for a -18 dBFS chord the three circuits at drive 10..100 %
+    /// stay within 3 dB RMS of each other. Old spread: 15.6 dB.
+    #[test]
+    fn analog_circuits_are_loudness_matched() {
+        let src = measure::chord(SR as usize / 2);
+        let rin = rms(&src[12_000..]);
+        let mut levels = Vec::new();
+        for mode in ANALOG {
+            for k in 1..=10 {
+                let out = measure::run(analog_at(mode, k as f32 / 10.0), &src);
+                levels.push(db(rms(&out[12_000..]) / rin));
+            }
+        }
+        let (lo, hi) = levels
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+        assert!(hi - lo <= 3.0, "{lo:.1}..{hi:.1} dB: {levels:?}");
+        assert!(lo > -2.0 && hi < 2.0, "{lo:.1}..{hi:.1} dB");
+    }
+
+    /// Fault 5: the Fuzz knob works across its range. Old: +12 dB from 0 to
+    /// 5 %, and the distortion was within 4.4 dB of maximum by 25 %.
+    #[test]
+    fn fuzz_drive_spreads_across_the_knob() {
+        let src = measure::chord(SR as usize / 2);
+        let level =
+            |d: f32| rms(&measure::run(analog_at(AnalogMode::ShoegazeFuzz, d), &src)[12_000..]);
+        let jump = db(level(0.05) / rms(&src[12_000..]));
+        assert!(jump.abs() < 1.0, "0 -> 5 %: {jump:.1} dB");
+
+        // 240 Hz sine at -18 dBFS RMS.
+        let sine = sine(240.0, 0.177, (1.25 * SR) as usize);
+        let thd: Vec<f32> = [0.05, 0.25, 0.5, 0.75, 1.0]
+            .iter()
+            .map(|d| {
+                measure::thd_db(
+                    &measure::run(analog_at(AnalogMode::ShoegazeFuzz, *d), &sine),
+                    240,
+                )
+            })
+            .collect();
+        eprintln!("fuzz THD at 5/25/50/75/100 %: {thd:?}");
+        assert!(thd.windows(2).all(|w| w[1] > w[0]), "{thd:?}");
+        assert!(thd[1] < thd[4] - 10.0, "saturated by 25 %: {thd:?}");
+    }
+
     /// Fault 3: 2-bit crush of a quiet note stays audible and stays crushed.
     #[test]
     fn full_bitcrush_keeps_quiet_signals_audible() {
@@ -720,5 +886,76 @@ mod fault_tests {
         let (mut l, mut r) = (vec![0.0; 4_800], vec![0.0; 4_800]);
         d.process_block(&mut l, &mut r);
         assert!(l.iter().chain(&r).all(|v| *v == 0.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod measure {
+    use super::*;
+    use crate::test_util::SR;
+
+    /// Inharmonic share of the power (dB) of `y` over its last `SR` samples
+    /// for fundamental `f0` (an integer number of cycles per second, so every
+    /// harmonic sits exactly on a DFT bin of the 1 s window).
+    pub fn inharmonic_db(y: &[f32], f0: usize) -> f32 {
+        let (total, harm) = harmonic_powers(y, f0);
+        let harm: f64 = harm.iter().sum();
+        (10.0 * ((total - harm).max(1e-30) / total).log10()) as f32
+    }
+
+    /// Total harmonic distortion (dB, harmonics 2+ over the fundamental).
+    pub fn thd_db(y: &[f32], f0: usize) -> f32 {
+        let (_, harm) = harmonic_powers(y, f0);
+        let rest: f64 = harm.iter().skip(1).sum();
+        (10.0 * (rest.max(1e-30) / harm[0]).log10()) as f32
+    }
+
+    /// `(total power without DC, power of each harmonic below Nyquist)`
+    /// over the last `SR` samples.
+    fn harmonic_powers(y: &[f32], f0: usize) -> (f64, Vec<f64>) {
+        let n = SR as usize;
+        let seg = &y[y.len() - n..];
+        let mean = seg.iter().map(|v| *v as f64).sum::<f64>() / n as f64;
+        let total = seg.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / n as f64;
+        let mut harm = Vec::new();
+        let mut k = f0;
+        while k < n / 2 {
+            let w = std::f64::consts::TAU * k as f64 / n as f64;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, v) in seg.iter().enumerate() {
+                let x = *v as f64 - mean;
+                re += x * (w * i as f64).cos();
+                im -= x * (w * i as f64).sin();
+            }
+            harm.push(2.0 * (re * re + im * im) / (n as f64 * n as f64));
+            k += f0;
+        }
+        (total, harm)
+    }
+
+    /// Three saws (A3 C#4 E4) at -18 dBFS RMS.
+    pub fn chord(n: usize) -> Vec<f32> {
+        let raw: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / SR;
+                [220.0_f32, 277.18, 329.63]
+                    .iter()
+                    .map(|f| 2.0 * (t * f).fract() - 1.0)
+                    .sum()
+            })
+            .collect();
+        let g = 0.125 / crate::test_util::rms(&raw);
+        raw.iter().map(|v| v * g).collect()
+    }
+
+    pub fn run(p: DirtParams, src: &[f32]) -> Vec<f32> {
+        let mut d = Dirt::new();
+        d.initialize(SR);
+        d.set_params(&p);
+        let (mut l, mut r) = (src.to_vec(), src.to_vec());
+        for (cl, cr) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+            d.process_block(cl, cr);
+        }
+        l
     }
 }

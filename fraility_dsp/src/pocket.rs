@@ -287,7 +287,24 @@ impl MixPocket {
         }
     }
 
+    /// Scoop/width then the limiter (see `process_stereo` and `process_limiter`).
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_stereo(left, right);
+        self.process_limiter(left, right);
+    }
+
+    /// The safety limiter alone (the engine mixes its master dry/wet in
+    /// between the stereo stage and this).
+    pub fn process_limiter(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let (ol, or) = self.limiter.process(*l, *r);
+            *l = ol;
+            *r = or;
+        }
+    }
+
+    /// The bypassable Center Scoop + Stereo Width stage alone.
+    pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let scoop = self.scoop.tick();
             let width = self.width.tick();
@@ -309,9 +326,8 @@ impl MixPocket {
                     pr += active * (qr - pr);
                 }
             }
-            let (ol, or) = self.limiter.process(pl, pr);
-            *l = ol;
-            *r = or;
+            *l = pl;
+            *r = pr;
         }
     }
 }

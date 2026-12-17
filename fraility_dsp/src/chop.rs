@@ -35,6 +35,9 @@ const STUTTER: usize = 2;
 pub struct ChopSequencer {
     sample_rate: f64,
     counter: i64,
+    /// The wall reaches the sequencer this many samples after the host
+    /// position (upstream oversampler latency): the clock runs that late.
+    offset: i64,
     tempo: f64,
     params: ChopParams,
     ring: [Vec<f32>; 2],
@@ -61,6 +64,7 @@ impl ChopSequencer {
         let mut c = Self {
             sample_rate: 44_100.0,
             counter: 0,
+            offset: 0,
             tempo: FALLBACK_BPM,
             params: ChopParams::NEUTRAL,
             ring: Default::default(),
@@ -124,10 +128,15 @@ impl ChopSequencer {
             if let Some(pos) = transport.pos_beats {
                 let s = (pos * 60.0 * self.sample_rate / self.tempo).round();
                 if s.is_finite() && s.abs() < 1.0e15 {
-                    self.counter = s as i64;
+                    self.counter = s as i64 - self.offset;
                 }
             }
         }
+    }
+
+    /// Sets how many samples the incoming wall lags the host song position.
+    pub fn set_latency_offset(&mut self, samples: usize) {
+        self.offset = samples.min(1 << 20) as i64;
     }
 
     pub fn samples_per_step(&self) -> f64 {

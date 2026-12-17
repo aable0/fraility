@@ -12,6 +12,7 @@ use crate::params::{EngineParams, StepMode, Transport};
 use crate::pocket::MixPocket;
 use crate::reverb::LushReverb;
 use crate::sculpt::SculptEq;
+use crate::util::DelayLine;
 use crate::util::{db_to_gain, param01, param_range, sanitize, Smoother};
 
 /// Every input (and drop tap) sample is clamped to this magnitude.
@@ -50,6 +51,12 @@ pub struct WallEngine {
     pocket: MixPocket,
     dry: [Vec<f32>; 2],
     drop: [Vec<f32>; 2],
+    /// Delay the dry copy and the Drop tap by the two Dirt slots' latency so
+    /// they stay aligned with the wall at the Chop Sequencer and the mix.
+    dry_delay: [DelayLine; 2],
+    drop_delay: [DelayLine; 2],
+    /// Latency of Dirt 1 + Dirt 2 (samples).
+    wall_latency: usize,
     master_mix: Smoother,
     /// Linear input gain into Dirt 1 (applied after the dry capture).
     input_gain: Smoother,
@@ -78,6 +85,9 @@ impl WallEngine {
             pocket: MixPocket::new(),
             dry: Default::default(),
             drop: Default::default(),
+            dry_delay: Default::default(),
+            drop_delay: Default::default(),
+            wall_latency: 0,
             master_mix: Smoother::new(1.0),
             input_gain: Smoother::new(1.0),
             needs_snap: true,
@@ -105,6 +115,11 @@ impl WallEngine {
         for buf in self.dry.iter_mut().chain(self.drop.iter_mut()) {
             *buf = vec![0.0; self.max_block];
         }
+        self.wall_latency = self.dirt1.latency() + self.dirt2.latency();
+        self.chop.set_latency_offset(self.wall_latency);
+        for line in self.dry_delay.iter_mut().chain(self.drop_delay.iter_mut()) {
+            line.allocate(self.wall_latency + 2);
+        }
         self.master_mix.set_time(MASTER_SMOOTH_MS, sr);
         self.input_gain.set_time(INPUT_GAIN_SMOOTH_MS, sr);
         self.reset();
@@ -119,6 +134,9 @@ impl WallEngine {
         self.dirt2.reset();
         self.chop.reset();
         self.pocket.reset();
+        for line in self.dry_delay.iter_mut().chain(self.drop_delay.iter_mut()) {
+            line.clear();
+        }
         self.needs_snap = true;
     }
 
@@ -130,9 +148,10 @@ impl WallEngine {
         self.max_block
     }
 
-    /// Latency added by the safety limiter lookahead.
+    /// Total latency: the two Dirt slots' oversamplers plus the safety
+    /// limiter lookahead.
     pub fn latency_samples(&self) -> u32 {
-        self.pocket.latency() as u32
+        (self.wall_latency + self.pocket.latency()) as u32
     }
 
     /// Samples that needed the limiter's last-resort hard clamp (should stay 0).
@@ -204,30 +223,43 @@ impl WallEngine {
         offset: usize,
     ) {
         let len = left.len();
+        let lat = self.wall_latency;
         let [dry_l, dry_r] = &mut self.dry;
         let (Some(dry_l), Some(dry_r)) = (dry_l.get_mut(..len), dry_r.get_mut(..len)) else {
             return;
         };
+        let [delay_l, delay_r] = &mut self.dry_delay;
         for (((l, r), dl), dr) in left
             .iter_mut()
             .zip(right.iter_mut())
             .zip(dry_l.iter_mut())
             .zip(dry_r.iter_mut())
         {
-            *dl = sanitize(*l, INPUT_LIMIT);
-            *dr = sanitize(*r, INPUT_LIMIT);
+            let (xl, xr) = (sanitize(*l, INPUT_LIMIT), sanitize(*r, INPUT_LIMIT));
+            delay_l.push(xl);
+            delay_r.push(xr);
+            *dl = delay_l.tap(lat);
+            *dr = delay_r.tap(lat);
             // Input Gain drives Dirt 1 only: the dry copy (master dry/wet
             // and the FX Drop tap) stays clean at unity.
             let g = self.input_gain.tick();
-            *l = sanitize(*dl * g, INPUT_LIMIT);
-            *r = sanitize(*dr * g, INPUT_LIMIT);
+            *l = sanitize(xl * g, INPUT_LIMIT);
+            *r = sanitize(xr * g, INPUT_LIMIT);
         }
 
         let use_tap = if let Some((tap_l, tap_r)) = drop_tap {
             let [drop_l, drop_r] = &mut self.drop;
-            for (dst, src) in [(drop_l, tap_l), (drop_r, tap_r)] {
+            let [delay_l, delay_r] = &mut self.drop_delay;
+            for ((dst, src), line) in [(drop_l, tap_l), (drop_r, tap_r)]
+                .into_iter()
+                .zip([delay_l, delay_r])
+            {
                 for (i, d) in dst.iter_mut().take(len).enumerate() {
-                    *d = sanitize(src.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT);
+                    line.push(sanitize(
+                        src.get(offset + i).copied().unwrap_or(0.0),
+                        INPUT_LIMIT,
+                    ));
+                    *d = line.tap(lat);
                 }
             }
             true
@@ -248,8 +280,10 @@ impl WallEngine {
             (dry_l, dry_r)
         };
         self.chop.process_block(left, right, src_l, src_r);
+        self.pocket.process_stereo(left, right);
 
-        // Master dry/wet (FX Stage 1B), before the limiter so the ceiling holds.
+        // Master dry/wet (FX Stage 1B), after Mix Pocket's stereo stage so 0 %
+        // is the clean input, and before the limiter so the ceiling holds.
         for (((l, r), dl), dr) in left
             .iter_mut()
             .zip(right.iter_mut())
@@ -263,7 +297,7 @@ impl WallEngine {
             }
         }
 
-        self.pocket.process_block(left, right);
+        self.pocket.process_limiter(left, right);
     }
 }
 
@@ -466,6 +500,59 @@ mod tests {
         };
         let gain_db = 20.0 * (wall(24.0) / wall(0.0)).log10();
         assert!((gain_db - 24.0).abs() < 0.05, "{gain_db}");
+    }
+
+    /// Fault 9: FX Dry/Wet at 0 % is the input (only the limiter's delay),
+    /// whatever Mix Pocket does (old: scoop and width still applied).
+    #[test]
+    fn zero_dry_wet_is_the_delayed_input_with_any_pocket() {
+        let n = SR as usize / 2;
+        let mut noise = Noise::new(17);
+        let src_l = noise.block(n, 0.2);
+        let src_r = noise.block(n, 0.2);
+        let mut p = extreme();
+        p.pocket = PocketParams {
+            active: true,
+            scoop: 0.8,
+            width: 1.7,
+        };
+        p.master_mix = 0.0;
+        let mut e = engine(512);
+        let lat = e.latency_samples() as usize;
+        let (mut l, mut r) = (src_l.clone(), src_r.clone());
+        run(&mut e, &mut l, &mut r, None, &p, 512);
+        assert_eq!(&l[lat..], &src_l[..n - lat]);
+        assert_eq!(&r[lat..], &src_r[..n - lat]);
+    }
+
+    /// With the Dirt oversamplers' latency in the wall, a step boundary
+    /// still lands exactly `latency_samples()` after its song position.
+    #[test]
+    fn step_boundaries_stay_on_the_song_grid_after_latency() {
+        let mut p = EngineParams::neutral();
+        p.chop.smooth = 0.0;
+        p.chop.patterns[0] = std::array::from_fn(|i| {
+            if i % 2 == 0 {
+                StepMode::FullWall
+            } else {
+                StepMode::DeadSilence
+            }
+        });
+        let n = 24_000;
+        let mut noise = Noise::new(4);
+        let src = noise.block(n, 0.3);
+        let mut e = engine(512);
+        let lat = e.latency_samples() as usize;
+        assert!(lat > e.pocket.latency(), "Dirt latency missing");
+        let (mut l, mut r) = (src.clone(), src.clone());
+        run(&mut e, &mut l, &mut r, None, &p, 512);
+        // 120 BPM sixteenths: 6000 samples per step.
+        // The first silent output sample is the step-1 boundary, late by
+        // exactly the reported latency.
+        let first_zero = (lat..n).find(|&i| l[i] == 0.0);
+        assert_eq!(first_zero, Some(6_000 + lat));
+        assert!(l[6_000 + lat..12_000 + lat].iter().all(|v| *v == 0.0));
+        assert!(l[12_000 + lat] != 0.0);
     }
 
     #[test]
