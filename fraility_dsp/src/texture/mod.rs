@@ -231,28 +231,37 @@ impl TextureStage {
         s
     }
 
-    /// Not real-time safe: allocates the grain ring and the delay lines.
+    /// Not real-time safe: allocates the grain ring and the delay lines. At
+    /// an unchanged rate the grain cloud is kept (the engine's `reset`
+    /// that follows clears it unless the reverb kept a frozen tank).
     pub fn initialize(&mut self, sr: f32) {
         self.sr = sr;
         for a in &mut self.amounts {
             a.set_time(AMOUNT_SMOOTH_MS, sr);
         }
-        self.grain.initialize(sr);
+        let kept = self.grain.initialize(sr);
         self.blur.initialize(sr);
         self.tape.initialize(sr);
         self.beds.initialize(sr);
         self.env_att = (-1.0 / (0.01 * sr)).exp();
         self.env_rel = (-1.0 / (0.3 * sr)).exp();
         self.tilt_coef = (-std::f32::consts::TAU * TILT_HZ / sr).exp();
-        self.reset();
+        self.reset_with(kept);
     }
 
     /// Clears every state and re-seeds the random sources.
     pub fn reset(&mut self) {
+        self.reset_with(false);
+    }
+
+    /// Like [`Self::reset`], but with `keep_grains` the grain ring and the
+    /// sounding grains carry on: a frozen wall that survives a host reset
+    /// keeps its grain cloud instead of restarting it from silence.
+    pub fn reset_with(&mut self, keep_grains: bool) {
         self.counter = 0;
         self.active = false;
         self.needs_snap = true;
-        self.grain.reset(0x6A1E);
+        self.grain.reset(0x6A1E, keep_grains);
         self.blur.reset();
         self.blur_on = false;
         self.tape.reset(0x7A9E);

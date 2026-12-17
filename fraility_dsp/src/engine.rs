@@ -184,7 +184,8 @@ impl WallEngine {
     pub fn reset(&mut self) {
         self.dirt1.reset();
         self.reverb.reset();
-        self.texture.reset();
+        // A kept frozen wall keeps its grain cloud too.
+        self.texture.reset_with(self.reverb.kept_frozen_tank());
         self.sculpt.reset();
         self.dirt2.reset();
         self.chop.reset();
@@ -1191,6 +1192,51 @@ mod tests {
         let mut fresh = engine(512);
         let (out, report) = block(&mut fresh, 512);
         assert!(report.freeze_armed && !report.frozen && out == 0.0);
+    }
+
+    /// A frozen wall with Grain at 100 % carries on through a host reset
+    /// and a same-rate re-activation (old: the grain ring restarted from
+    /// silence, so the cloud dropped out and then piled up). A reset that is
+    /// not frozen still clears everything (see the next test).
+    #[test]
+    fn reset_keeps_a_frozen_grained_wall_moving() {
+        let mut p = EngineParams::neutral();
+        p.reverb.mix = 1.0;
+        p.reverb.size = 0.5;
+        p.texture.grain = 1.0;
+        p.texture.grain_density = 1.0;
+        let mut e = engine(512);
+        let mut noise = Noise::new(5);
+        let (mut l, mut r) = (noise.block(SR as usize, 0.3), noise.block(SR as usize, 0.3));
+        run(&mut e, &mut l, &mut r, None, &p, 512);
+        p.reverb.freeze = true;
+        // dB levels of 0.5 s windows.
+        let windows = |e: &mut WallEngine, k: usize| -> Vec<f32> {
+            (0..k)
+                .map(|_| {
+                    let (mut l, mut r) = (vec![0.0; 24_000], vec![0.0; 24_000]);
+                    for (cl, cr) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+                        e.process_block(cl, cr, None, &p, &Transport::default());
+                    }
+                    20.0 * rms(&l).log10()
+                })
+                .collect()
+        };
+        windows(&mut e, 2);
+        let wall = windows(&mut e, 8);
+        let mean = 10.0 * (wall.iter().map(|v| 10.0_f32.powf(v / 10.0)).sum::<f32>() / 8.0).log10();
+        for reinit in [false, true] {
+            if reinit {
+                e.initialize(SR, 512);
+            }
+            e.reset();
+            let after: Vec<f32> = windows(&mut e, 6).iter().map(|v| v - mean).collect();
+            eprintln!("re-init {reinit}: {after:+.2?} dB");
+            assert!(
+                mean > -30.0 && after.iter().all(|v| v.abs() < 1.0),
+                "re-init {reinit}: {after:+.2?}"
+            );
+        }
     }
 
     #[test]

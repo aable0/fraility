@@ -25,8 +25,11 @@
 //! shifter (two Hann-windowed taps) and back into that tank's input. Every
 //! pass moves energy one octave up, where the shimmer path's lowpass and the
 //! damping end it, so the cascade blooms and cannot run away; the return also
-//! backs off as the tank gets loud. A frozen tank takes no shimmer (it cannot
-//! lose energy), so Freeze holds whatever shimmer has bloomed.
+//! backs off as the tank gets loud. The shifter's input is band-limited below
+//! a quarter of the sample rate, so no doubled partial folds back down into a
+//! closed loop (even at Tone 1 without Sway, the tail always decays). A
+//! frozen tank takes no shimmer (it cannot lose energy), so Freeze holds
+//! whatever shimmer has bloomed.
 //!
 //! **Play Over.** While frozen, new input goes to a second, live tank instead
 //! of being muted. It runs only while it is fed or still ringing (then it
@@ -34,6 +37,7 @@
 //! reopens, and its tail rings out. Reset keeps the frozen tank and clears the
 //! live one.
 
+use crate::biquad::{Biquad, Coeffs};
 use crate::params::ReverbParams;
 use crate::util::{
     flush_denormal, lowpass_coeff, ms_to_samples, param01, sanitize, DelayLine, Ramp, Smoother,
@@ -97,6 +101,10 @@ const SHIMMER_WINDOW_MS: f32 = 60.0;
 const SHIMMER_GAIN: f32 = 0.55;
 const SHIMMER_HP_HZ: f32 = 150.0;
 const SHIMMER_LP_HZ: f32 = 6_000.0;
+/// Shimmer anti-alias lowpass: corner as a share of the sample rate, capped.
+const SHIMMER_AA_FS: f32 = 0.19;
+const SHIMMER_AA_MAX_HZ: f32 = 10_000.0;
+const BUTTERWORTH4_Q: [f32; 2] = [0.541_196_1, 1.306_563];
 /// The shimmer return is scaled by `1 / (1 + SHIMMER_GUARD * tank level)`.
 const SHIMMER_GUARD: f32 = 2.0;
 /// Play Over (and Shimmer amount) fades.
@@ -168,9 +176,15 @@ impl Allpass {
 
 /// Octave-up pitch shifter: two taps sweep a delay line at double speed,
 /// each faded by a Hann window, half a window apart (the windows sum to 1).
+///
+/// The line input is band-limited first (4th-order lowpass well below a
+/// quarter of the sample rate): doubled content above `fs / 4` would fold
+/// back below Nyquist, and the folded frequencies form closed loops (one at
+/// `fs / 3`) through which a bright, unmodulated tank could ring forever.
 #[derive(Debug, Clone, Default)]
 struct Shifter {
     lines: [DelayLine; 2],
+    aa: [[Biquad; 2]; 2],
     phase: f32,
     hp: [f32; 2],
     lp: [f32; 2],
@@ -185,6 +199,9 @@ impl Shifter {
         self.phase = 0.0;
         self.hp = [0.0; 2];
         self.lp = [0.0; 2];
+        for b in self.aa.iter_mut().flatten() {
+            b.reset();
+        }
         self.active = false;
     }
 
@@ -202,10 +219,16 @@ impl Shifter {
         let (d1, d2) = (c.window * (1.0 - phase), c.window * (1.0 - p2));
         let mut out = [0.0; 2];
         for (k, o) in out.iter_mut().enumerate() {
-            let (Some(line), Some(xk)) = (self.lines.get_mut(k), x.get(k)) else {
+            let (Some(line), Some(xk), Some(aa)) =
+                (self.lines.get_mut(k), x.get(k), self.aa.get_mut(k))
+            else {
                 continue;
             };
-            line.push(*xk);
+            let mut v = *xk;
+            for b in aa.iter_mut() {
+                v = b.process(v);
+            }
+            line.push(v);
             let y = g1 * line.tap_linear(d1) + g2 * line.tap_linear(d2);
             // Highpass (one-pole, by subtracting its lowpass) then lowpass.
             let hp = &mut self.hp[k];
@@ -552,6 +575,18 @@ impl LushReverb {
             hp: lowpass_coeff(SHIMMER_HP_HZ, sample_rate),
             lp: lowpass_coeff(SHIMMER_LP_HZ, sample_rate),
         };
+        let aa_hz = (SHIMMER_AA_FS * sample_rate).min(SHIMMER_AA_MAX_HZ);
+        let aa = BUTTERWORTH4_Q.map(|q| Coeffs::lowpass(aa_hz, q, sample_rate));
+        for tank in &mut self.tanks {
+            for (b, c) in tank
+                .shimmer
+                .aa
+                .iter_mut()
+                .flat_map(|ch| ch.iter_mut().zip(aa))
+            {
+                b.coeffs = c;
+            }
+        }
         self.room_step = ROOM_RATE;
         for (inc, rate) in self.lfo_inc.iter_mut().zip(LFO_RATES) {
             *inc = rate / sample_rate;
@@ -607,6 +642,12 @@ impl LushReverb {
         self.last_size = f32::NAN;
         self.last_tone = f32::NAN;
         self.needs_snap = true;
+    }
+
+    /// The last `reset()` kept a locked, frozen tank (until the next
+    /// `set_params`). Stages after the reverb keep their view of it too.
+    pub fn kept_frozen_tank(&self) -> bool {
+        self.kept
     }
 
     /// `(armed, frozen)`: Freeze is waiting for signal, or the tank is
@@ -1568,6 +1609,71 @@ mod layer_tests {
         assert!(r.tank_peak < TANK_KNEE, "tank peak {}", r.tank_peak);
         assert!(level < 6.0, "{level:.1} dB");
         assert!(end < start, "tail grew: {start} -> {end}");
+    }
+
+    /// Fault: at Tone 1 without Sway, doubled highs above a quarter of the
+    /// sample rate folded back and rang in closed loops (one at fs / 3): the
+    /// tail grew by up to 19 dB after the input stopped. Now it never grows and
+    /// falls by more than 6 dB in 30 s even at Size 1 (RT60 60 s), at 44.1,
+    /// 48 and 96 kHz (a grid over Size, Tone, Sway 0..0.3 and Shimmer was
+    /// checked by a probe).
+    #[test]
+    fn bright_still_shimmer_tail_decays() {
+        for (sr, size) in [(44_100.0, 0.85), (44_100.0, 1.0), (48_000.0, 1.0), (96_000.0, 1.0)] {
+            let p = ReverbParams {
+                tone: 1.0,
+                sway: 0.0,
+                ..shimmer(size, 1.0)
+            };
+            let mut r = LushReverb::new();
+            r.initialize(sr);
+            r.set_params(&p);
+            let secs = |s: f32| (s * sr) as usize;
+            // Bright broadband material, as from a fuzzed synth.
+            let src = crate::test_util::Noise::new(3).block(secs(4.0), 0.3);
+            process(&mut r, &src, |_, _| {});
+            let level = |r: &mut LushReverb| rms(&process(r, &vec![0.0; secs(1.0)], |_, _| {}));
+            // 1 s levels every 5 s over 30 s, relative to the first.
+            let start = level(&mut r);
+            let curve: Vec<f32> = (0..6)
+                .map(|_| {
+                    process(&mut r, &vec![0.0; secs(4.0)], |_, _| {});
+                    db(level(&mut r) / start)
+                })
+                .collect();
+            eprintln!("{sr} Hz, size {size}: tail every 5 s {curve:.1?} dB");
+            assert!(start > 1e-3, "{sr} Hz size {size}: silent");
+            assert!(
+                curve.iter().all(|v| *v < 1.0),
+                "{sr} Hz size {size}: grew {curve:.1?}"
+            );
+            assert!(curve[5] < -6.0, "{sr} Hz size {size}: {curve:.1?}");
+        }
+    }
+
+    /// The Play Over layer (bright, still, full Shimmer) rings out and
+    /// sleeps after the playing stops (old: it held itself up for good).
+    #[test]
+    fn bright_shimmer_play_over_layer_sleeps() {
+        let p = ReverbParams {
+            tone: 1.0,
+            sway: 0.0,
+            ..shimmer(0.5, 1.0)
+        };
+        let mut r = chord_then_freeze(p);
+        let po = ReverbParams {
+            freeze: true,
+            play_over: true,
+            ..p
+        };
+        r.set_params(&po);
+        let frozen = rms(&process(&mut r, &silence(1.0), |_, _| {}));
+        process(&mut r, &sine(659.3, 0.4, (3.0 * SR) as usize), |_, _| {});
+        process(&mut r, &silence(12.0), |_, _| {});
+        let after = rms(&process(&mut r, &silence(1.0), |_, _| {}));
+        eprintln!("frozen {frozen}, 12 s after the playing {after}");
+        assert!(!r.live_layer_running(), "live layer still running");
+        assert!(db(after / frozen).abs() < 0.5, "{frozen} -> {after}");
     }
 
     /// A frozen tank with Shimmer stays lossless (no energy is added).

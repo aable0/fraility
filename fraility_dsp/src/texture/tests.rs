@@ -945,3 +945,108 @@ fn a_nan_sample_does_not_stick() {
     let out = render(&all, &HeldNotes::NONE, &(l, r), 512);
     assert!(out.0.iter().chain(&out.1).all(|v| v.is_finite()));
 }
+
+/// Grain cloud over the frozen chord with `p`, then `q`: the level (dB) of
+/// 200 ms windows over the 1.6 s after the move, relative to the 1.5 s
+/// before it. Power is averaged over four move times (four grain draws).
+fn level_after_move(p: &TextureParams, q: &TextureParams) -> Vec<f32> {
+    let w = (0.2 * SR) as usize;
+    let mut before = 0.0;
+    let mut after = [0.0_f32; 8];
+    for at in [2.5, 2.8, 3.1, 3.4] {
+        let at = (at * SR) as usize;
+        let (mut l, mut r) = chord(at + 8 * w, 0.3);
+        let mut t = TextureStage::new();
+        t.initialize(SR);
+        for (i, (cl, cr)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
+            t.set_params(if i * 256 < at { p } else { q });
+            t.process_block(cl, cr);
+        }
+        let pow = |a: usize, b: usize| {
+            (a..b)
+                .map(|i| 0.5 * (l[i] * l[i] + r[i] * r[i]))
+                .sum::<f32>()
+                / (b - a) as f32
+        };
+        before += pow(at - (1.5 * SR) as usize, at);
+        for (k, a) in after.iter_mut().enumerate() {
+            *a += pow(at + k * w, at + (k + 1) * w);
+        }
+    }
+    after.iter().map(|a| 10.0 * (a / before).log10()).collect()
+}
+
+/// Fault: one global normalization, computed from the current overlap,
+/// was applied to grains already sounding: lowering Density made the cloud
+/// jump (+6 to +12 dB), and a Size move could dip deeply. Each grain now
+/// keeps its own, and sounding grains are re-timed to a new Size.
+#[test]
+fn size_and_density_moves_keep_the_cloud_level() {
+    let g = |size: f32, density: f32| {
+        with(|p| {
+            p.grain = 1.0;
+            p.grain_size = size;
+            p.grain_density = density;
+        })
+    };
+    for (name, p, q) in [
+        ("density 1 -> 0.5", g(0.5, 1.0), g(0.5, 0.5)),
+        ("density 0.5 -> 1", g(0.5, 0.5), g(0.5, 1.0)),
+        ("size 0 -> 1", g(0.0, 1.0), g(1.0, 1.0)),
+        ("size 1 -> 0", g(1.0, 1.0), g(0.0, 1.0)),
+        ("size 0.2 -> 0.9", g(0.2, 0.8), g(0.9, 0.8)),
+    ] {
+        let lv = level_after_move(&p, &q);
+        eprintln!("{name}: {lv:+.1?} dB");
+        assert!(lv.iter().all(|v| v.abs() < 3.0), "{name}: {lv:+.1?} dB");
+    }
+}
+
+/// Output (exact silence between sparse grains) of a cloud that is moved
+/// from `p` to `q` at 1.5 s, while no grain is sounding.
+fn first_grain_after_move(p: &TextureParams, q: &TextureParams) -> Option<f32> {
+    let src = chord(4 * SR as usize, 0.3);
+    let mut t = TextureStage::new();
+    t.initialize(SR);
+    let (mut l, mut r) = src;
+    let at = (1.5 * SR) as usize;
+    for (i, (cl, cr)) in l.chunks_mut(64).zip(r.chunks_mut(64)).enumerate() {
+        t.set_params(if i * 64 < at { p } else { q });
+        t.process_block(cl, cr);
+    }
+    assert!(
+        l[at - 4_800..at].iter().all(|v| *v == 0.0),
+        "not silent before the move"
+    );
+    l[at..]
+        .iter()
+        .position(|v| *v != 0.0)
+        .map(|i| i as f32 / SR)
+}
+
+/// Fault: the spawn clock kept the interval it was set with, so raising
+/// Density or shortening Size from a sparse cloud did nothing for up to
+/// about 10 s. Now the next grain comes within about one new interval.
+#[test]
+fn density_and_size_act_within_one_new_interval() {
+    // Density 0, Size 800 ms: one grain every ~6.7 s (the first at 0 s).
+    let sparse = with(|p| {
+        p.grain = 1.0;
+        p.grain_size = 1.0;
+        p.grain_density = 0.0;
+    });
+    let denser = TextureParams {
+        grain_density: 1.0,
+        ..sparse
+    };
+    let shorter = TextureParams {
+        grain_size: 0.0,
+        ..sparse
+    };
+    // New mean intervals: 57 ms and 167 ms (jitter up to 1.6 x).
+    for (name, q, limit) in [("density", denser, 0.1), ("size", shorter, 0.3)] {
+        let t = first_grain_after_move(&sparse, &q);
+        eprintln!("{name}: first grain after {t:?} s");
+        assert!(t.is_some_and(|t| t < limit), "{name}: {t:?}");
+    }
+}
