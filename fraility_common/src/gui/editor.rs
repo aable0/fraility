@@ -124,11 +124,17 @@ impl EditorLayout {
         Rect::from_min_size(pos2(c.right() + 8.0, c.top() + 10.0), KNOB_CELL)
     }
 
+    /// The Glide knob cell, right of Click/Smooth.
+    pub fn chop_glide(&self) -> Rect {
+        let s = self.chop_smooth();
+        Rect::from_min_size(pos2(s.right() + 4.0, s.top()), KNOB_CELL)
+    }
+
     /// The 16 step blocks.
     pub fn steps(&self) -> Rect {
         let inner = Self::inner(self.chop);
         Rect::from_min_max(
-            pos2(self.chop_smooth().right() + 14.0, inner.top() + 8.0),
+            pos2(self.chop_glide().right() + 14.0, inner.top() + 8.0),
             pos2(inner.right(), inner.bottom() - 16.0),
         )
     }
@@ -623,6 +629,10 @@ fn chop_panel(
     spilled |= child(ui, layout.chop_smooth(), |ui| {
         knob(ui, setter, &wall.chop_smooth, "SMOOTH", RAILING)
             .on_hover_text("Click / Smooth: 0% hard clicks, 100% micro-fades");
+    });
+    spilled |= child(ui, layout.chop_glide(), |ui| {
+        knob(ui, setter, &wall.chop_glide, "GLIDE", RAILING)
+            .on_hover_text("Glide: 0% only Click / Smooth acts; up to 4-step crossfades");
     });
 
     step_strip(

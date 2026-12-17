@@ -346,7 +346,7 @@ impl Step {
     /// Level as a gain, `0..=1`.
     #[inline]
     pub fn gain(self) -> f32 {
-        f32::from(self.level.min(100)) * 0.01
+        f32::from(self.level.min(100)) / 100.0
     }
 
     pub fn divisor(self) -> u8 {

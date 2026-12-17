@@ -79,6 +79,20 @@ fn main() {
             p.sculpt.mid_gain_db = 18.0;
             p.sculpt.mid_freq_hz = 250.0 + 200.0 * i as f32;
             p.chop.smooth = (i % 3) as f32 / 2.0;
+            p.chop.glide = (i % 4) as f32 / 3.0;
+            p.chop.swing = (i % 3) as f32 * 0.3;
+            p.chop.depth = if i % 5 == 1 { 0.5 } else { 1.0 };
+            p.chop.tail = if i % 2 == 0 {
+                ChopTail::Ring
+            } else {
+                ChopTail::Cut
+            };
+            p.chop.rate = [
+                ChopRate::Sixteenth,
+                ChopRate::ThirtySecond,
+                ChopRate::Quarter,
+                ChopRate::TwoBars,
+            ][i % 4];
             p.chop.slot = PatternSlot::ALL[i % 4];
             for (s, pattern) in p.chop.patterns.iter_mut().enumerate() {
                 for (k, step) in pattern.iter_mut().enumerate() {

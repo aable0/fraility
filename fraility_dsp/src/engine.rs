@@ -54,6 +54,8 @@ pub struct WallEngine {
     pocket: MixPocket,
     dry: [Vec<f32>; 2],
     drop: [Vec<f32>; 2],
+    /// Reverb input gain from the Chop Sequencer (Ring tail).
+    gate: Vec<f32>,
     /// Delay the dry copy and the Drop tap by the two Dirt slots' latency so
     /// they stay aligned with the wall at the Chop Sequencer and the mix.
     dry_delay: [DelayLine; 2],
@@ -88,6 +90,7 @@ impl WallEngine {
             pocket: MixPocket::new(),
             dry: Default::default(),
             drop: Default::default(),
+            gate: Vec::new(),
             dry_delay: Default::default(),
             drop_delay: Default::default(),
             wall_latency: 0,
@@ -118,8 +121,11 @@ impl WallEngine {
         for buf in self.dry.iter_mut().chain(self.drop.iter_mut()) {
             *buf = vec![0.0; self.max_block];
         }
+        self.gate = vec![1.0; self.max_block];
         self.wall_latency = self.dirt1.latency() + self.dirt2.latency();
         self.chop.set_latency_offset(self.wall_latency);
+        // The reverb input is Dirt 2's latency ahead of the sequencer.
+        self.chop.set_input_lead(self.dirt2.latency());
         for line in self.dry_delay.iter_mut().chain(self.drop_delay.iter_mut()) {
             line.allocate(self.wall_latency + 2);
         }
@@ -182,6 +188,7 @@ impl WallEngine {
         self.reverb.set_params(&params.reverb);
         self.sculpt.set_params(&params.sculpt);
         self.dirt2.set_params(&params.dirt2);
+        self.chop.set_reverb_frozen(self.reverb.freeze_state().1);
         self.chop.set_params(&params.chop);
         self.pocket.set_params(&params.pocket);
         self.master_mix.set_target(param01(params.master_mix));
@@ -276,6 +283,15 @@ impl WallEngine {
         };
 
         self.dirt1.process_block(left, right);
+        // Ring tail: gating steps close the reverb input, on the song grid.
+        if let Some(gate) = self.gate.get_mut(..len) {
+            if self.chop.render_input_gate(gate) {
+                for ((l, r), g) in left.iter_mut().zip(right.iter_mut()).zip(gate.iter()) {
+                    *l *= g;
+                    *r *= g;
+                }
+            }
+        }
         self.reverb.process_block(left, right);
         self.sculpt.process_block(left, right);
         self.dirt2.process_block(left, right);
@@ -670,10 +686,142 @@ mod tests {
         assert!(report.freeze_armed && out == 0.0);
     }
 
+    fn wall_silence(f: impl FnOnce(&mut ChopParams)) -> EngineParams {
+        let mut p = EngineParams::neutral();
+        p.chop.smooth = 0.0;
+        p.chop.rate = ChopRate::Eighth; // 12000 samples per step
+        p.chop.patterns[0] = std::array::from_fn(|i| {
+            if i % 2 == 0 {
+                StepMode::FullWall
+            } else {
+                StepMode::DeadSilence
+            }
+        })
+        .map(Step::of);
+        f(&mut p.chop);
+        p
+    }
+
+    /// Ring closes the reverb input on gating steps, so a silent step keeps
+    /// the tail; Cut mutes it. Frozen, Ring falls back to Cut.
+    #[test]
+    fn ring_tail_rings_through_silent_steps() {
+        let n = 48_000;
+        let mut noise = Noise::new(21);
+        let src = noise.block(n, 0.3);
+        let silent_rms = |tail: ChopTail, freeze: bool| {
+            let mut p = wall_silence(|c| c.tail = tail);
+            p.reverb.mix = 1.0;
+            p.reverb.size = 0.5;
+            let mut e = engine(512);
+            let (mut l, mut r) = (src.clone(), src.clone());
+            run(&mut e, &mut l, &mut r, None, &p, 512);
+            if freeze {
+                p.reverb.freeze = true;
+                let (mut l2, mut r2) = (src.clone(), src.clone());
+                run(&mut e, &mut l2, &mut r2, None, &p, 512);
+                l = l2;
+            }
+            let lat = e.latency_samples() as usize;
+            (
+                rms(&l[12_000 + lat + 500..24_000 + lat]),
+                rms(&l[lat + 2_000..12_000 + lat]),
+            )
+        };
+        let (cut, wall) = silent_rms(ChopTail::Cut, false);
+        let (ring, _) = silent_rms(ChopTail::Ring, false);
+        assert!(cut < 1e-6, "cut {cut}");
+        let db = 20.0 * (ring / wall).log10();
+        assert!(db > -12.0, "ring tail {db:.1} dB under the wall");
+        let (frozen_ring, frozen_wall) = silent_rms(ChopTail::Ring, true);
+        assert!(frozen_wall > 0.01 && frozen_ring < 1e-6, "{frozen_ring}");
+    }
+
+    /// The Ring gate runs at the reverb input, Dirt 2's latency before the
+    /// sequencer: on a neutral chain Ring and Cut gate the same samples (up
+    /// to Sculpt EQ's filter transients, since Ring gates before it).
+    #[test]
+    fn ring_gate_is_aligned_with_the_output_grid() {
+        let n = 30_000;
+        let src = sine(1_000.0, 0.3, n);
+        for glide in [0.0, 0.4] {
+            let render = |tail: ChopTail| {
+                let p = wall_silence(|c| {
+                    c.tail = tail;
+                    c.glide = glide;
+                });
+                let mut e = engine(512);
+                let (mut l, mut r) = (src.clone(), src.clone());
+                run(&mut e, &mut l, &mut r, None, &p, 512);
+                l
+            };
+            let (cut, ring) = (render(ChopTail::Cut), render(ChopTail::Ring));
+            let err = |lag: i64| {
+                (200..n - 200).fold(0.0_f32, |m, i| {
+                    let j = (i as i64 + lag) as usize;
+                    m.max((cut[i] - ring[j]).abs())
+                })
+            };
+            let best = (-40..=40).min_by(|a, b| err(*a).total_cmp(&err(*b)));
+            assert_eq!(best, Some(0), "glide {glide}");
+            assert!(err(0) < 0.03, "glide {glide}: {}", err(0));
+        }
+    }
+
+    /// Glide, swing, chance, ratchets, every mode and the Ring tail render
+    /// the same for any host block size, and on a second run.
+    #[test]
+    fn motion_render_repeats_across_block_sizes() {
+        let mut p = extreme();
+        p.chop.glide = 0.5;
+        p.chop.swing = 0.3;
+        p.chop.tail = ChopTail::Ring;
+        p.chop.depth = 0.8;
+        p.chop.smooth = 0.3;
+        p.chop.patterns[0] = std::array::from_fn(|i| Step {
+            mode: StepMode::ALL[i % 8],
+            level: (30 + 5 * i) as u8,
+            division: (i % 8) as u8,
+            ratchet: (i % 4 + 1) as u8,
+            chance: if i % 3 == 0 { 50 } else { 100 },
+        });
+        let n = SR as usize;
+        let mut noise = Noise::new(43);
+        let src_l = noise.block(n, 0.5);
+        let src_r = noise.block(n, 0.5);
+        let render = |sizes: &mut dyn FnMut() -> usize| {
+            let mut e = engine(512);
+            let (mut l, mut r) = (src_l.clone(), src_r.clone());
+            let mut pos = 0;
+            while pos < n {
+                let len = sizes().clamp(1, n - pos);
+                let beats = pos as f64 * 120.0 / 60.0 / SR as f64;
+                e.process_block(
+                    &mut l[pos..pos + len],
+                    &mut r[pos..pos + len],
+                    None,
+                    &p,
+                    &Transport::playing_at(120.0, beats),
+                );
+                pos += len;
+            }
+            (l, r)
+        };
+        let reference = render(&mut || 512);
+        assert!(reference.0.iter().all(|v| v.is_finite()));
+        let mut sizes = Noise::new(5);
+        let random = render(&mut || (sizes.next().abs() * 700.0) as usize + 1);
+        assert!(reference == random, "block size changed the output");
+        assert!(reference == render(&mut || 512), "second run differs");
+    }
+
     #[test]
     fn dead_silence_steps_mute_the_wall() {
         let mut p = EngineParams::default();
         p.chop.smooth = 0.5;
+        // The 0.1.0 behaviour (new instances glide and let the tail ring).
+        p.chop.glide = 0.0;
+        p.chop.tail = ChopTail::Cut;
         p.chop.patterns[0] = std::array::from_fn(|i| {
             if i % 2 == 0 {
                 StepMode::FullWall
