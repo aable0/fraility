@@ -159,6 +159,7 @@ fn main() {
             noise_level: 0.5,
             noise_mode: noises[i % 3],
             release_ms: 5.0 + 40.0 * i as f32,
+            sub_level: (i % 3) as f32 / 2.0,
             ..synth::SynthParams::default()
         })
         .collect();
@@ -234,6 +235,7 @@ fn main() {
             let inputs = BlockInputs {
                 drop_tap: Some(tap),
                 notes: HeldNotes::from_notes(synth.sounding_notes(), sp.osc1.octave),
+                sub: Some(synth.sub_bus(n)),
             };
             let mut params = param_sets[i];
             params.texture = params.texture.with_mod_wheel(synth.mod_wheel());

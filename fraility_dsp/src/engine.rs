@@ -44,8 +44,7 @@ pub struct EngineReport {
     pub frozen: bool,
 }
 
-/// Per-block inputs besides the main stereo signal (a sidechain and a sub
-/// bus will join them).
+/// Per-block inputs besides the main stereo signal.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BlockInputs<'a> {
     /// Drop tap (synth: Dry Synth / Raw Noise); `None` uses a copy of the
@@ -54,6 +53,9 @@ pub struct BlockInputs<'a> {
     /// Notes the synth is sounding (Tuned noise bed). The FX passes none, and
     /// Tuned follows the input's spectrum instead.
     pub notes: HeldNotes,
+    /// Sub bus (synth): mono, added to both channels just before the safety
+    /// limiter, past every wall stage, at the sequencer's step level.
+    pub sub: Option<&'a [f32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +79,9 @@ pub struct WallEngine {
     drop_delay: [DelayLine; 2],
     /// Latency of Dirt 1 + Dirt 2 (samples).
     wall_latency: usize,
+    /// The sub, delayed by `wall_latency`, and the step level it follows.
+    sub_delay: DelayLine,
+    sub_levels: Vec<f32>,
     master_mix: Smoother,
     /// Linear input gain into Dirt 1 (applied after the dry capture).
     input_gain: Smoother,
@@ -110,6 +115,8 @@ impl WallEngine {
             dry_delay: Default::default(),
             drop_delay: Default::default(),
             wall_latency: 0,
+            sub_delay: DelayLine::new(),
+            sub_levels: Vec::new(),
             master_mix: Smoother::new(1.0),
             input_gain: Smoother::new(1.0),
             needs_snap: true,
@@ -139,6 +146,7 @@ impl WallEngine {
             *buf = vec![0.0; self.max_block];
         }
         self.gate = vec![1.0; self.max_block];
+        self.sub_levels = vec![1.0; self.max_block];
         self.wall_latency = self.dirt1.latency() + self.dirt2.latency();
         self.chop.set_latency_offset(self.wall_latency);
         // The reverb input is Dirt 2's latency ahead of the sequencer.
@@ -146,6 +154,7 @@ impl WallEngine {
         for line in self.dry_delay.iter_mut().chain(self.drop_delay.iter_mut()) {
             line.allocate(self.wall_latency + 2);
         }
+        self.sub_delay.allocate(self.wall_latency + 2);
         // The dry right channel is also read behind the whole chunk, by up to
         // both slots' Stereo Offset delay (see the master mix).
         let offset_max = self.dirt1.max_right_delay() + self.dirt2.max_right_delay();
@@ -169,6 +178,7 @@ impl WallEngine {
         for line in self.dry_delay.iter_mut().chain(self.drop_delay.iter_mut()) {
             line.clear();
         }
+        self.sub_delay.clear();
         self.needs_snap = true;
     }
 
@@ -205,6 +215,7 @@ impl WallEngine {
         let inputs = BlockInputs {
             drop_tap,
             notes: HeldNotes::NONE,
+            sub: None,
         };
         self.process_block_with(left, right, &inputs, params, transport)
     }
@@ -218,7 +229,6 @@ impl WallEngine {
         params: &EngineParams,
         transport: &Transport,
     ) -> EngineReport {
-        let drop_tap = inputs.drop_tap;
         self.dirt1.set_params(&params.dirt1);
         self.reverb.set_params(&params.reverb);
         self.texture.set_params(&params.texture);
@@ -248,7 +258,7 @@ impl WallEngine {
             let (Some(l), Some(r)) = (left.get_mut(range.clone()), right.get_mut(range)) else {
                 break;
             };
-            self.process_chunk(l, r, drop_tap, offset);
+            self.process_chunk(l, r, inputs, offset);
             for (p, ch) in peak.iter_mut().zip([&*l, &*r]) {
                 *p = ch.iter().fold(*p, |m, v| m.max(v.abs()));
             }
@@ -271,9 +281,11 @@ impl WallEngine {
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
-        drop_tap: Option<(&[f32], &[f32])>,
+        inputs: &BlockInputs,
         offset: usize,
     ) {
+        let drop_tap = inputs.drop_tap;
+        let start = offset;
         let len = left.len();
         let lat = self.wall_latency;
         let [dry_l, dry_r] = &mut self.dry;
@@ -341,7 +353,12 @@ impl WallEngine {
         } else {
             (dry_l, dry_r)
         };
-        self.chop.process_block(left, right, src_l, src_r);
+        let levels = match (inputs.sub, self.sub_levels.get_mut(..len)) {
+            (Some(_), Some(levels)) => levels,
+            _ => &mut [],
+        };
+        self.chop
+            .process_block_levels(left, right, src_l, src_r, levels);
         self.pocket.process_stereo(left, right);
 
         // Master dry/wet (FX Stage 1B), after Mix Pocket's stereo stage so 0 %
@@ -374,6 +391,25 @@ impl WallEngine {
                 };
                 *l = dl + m * (*l - dl);
                 *r = dr + m * (*r - dr);
+            }
+        }
+
+        // Sub: past every wall stage, at the step level, before the limiter.
+        if let Some(sub) = inputs.sub {
+            let line = &mut self.sub_delay;
+            for (i, ((l, r), g)) in left
+                .iter_mut()
+                .zip(right.iter_mut())
+                .zip(self.sub_levels.iter())
+                .enumerate()
+            {
+                line.push(sanitize(
+                    sub.get(start + i).copied().unwrap_or(0.0),
+                    INPUT_LIMIT,
+                ));
+                let s = line.tap(lat) * g;
+                *l += s;
+                *r += s;
             }
         }
 
@@ -895,8 +931,8 @@ mod tests {
             for (i, (cl, cr)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
                 let beats = (i * 512) as f64 * 2.0 / SR as f64;
                 let inputs = BlockInputs {
-                    drop_tap: None,
                     notes,
+                    ..BlockInputs::default()
                 };
                 e.process_block_with(cl, cr, &inputs, p, &Transport::playing_at(120.0, beats));
             }
@@ -1251,5 +1287,51 @@ mod tests {
         assert!(note_on > note_off + 20.0, "{note_on:.1} vs {note_off:.1}");
         assert!(step.abs() < 1.5, "{step:.2} dB");
         assert!(on.iter().all(|v| v.is_finite()));
+    }
+
+    /// The sub passes every wall stage untouched (clean even with the
+    /// wall at its most extreme) and follows the step level in Cut and Ring.
+    #[test]
+    fn sub_skips_the_wall_and_follows_the_step_level() {
+        for tail in [ChopTail::Cut, ChopTail::Ring] {
+            let mut p = extreme();
+            p.texture = TextureParams::OFF;
+            p.chop = ChopParams {
+                smooth: 0.5,
+                tail,
+                ..ChopParams::NEUTRAL
+            };
+            p.chop.patterns[0] = std::array::from_fn(|i| {
+                Step::at(StepMode::FullWall, if i % 2 == 0 { 100 } else { 20 })
+            });
+            let mut e = engine(512);
+            let n = 4 * SR as usize;
+            let sub = sine(60.0, 0.3, n);
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            for (k, (cl, cr)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
+                let beats = (k * 512) as f64 * 2.0 / SR as f64;
+                let inputs = BlockInputs {
+                    sub: Some(&sub[k * 512..k * 512 + cl.len()]),
+                    ..BlockInputs::default()
+                };
+                e.process_block_with(cl, cr, &inputs, &p, &Transport::playing_at(120.0, beats));
+            }
+            assert_eq!(l, r);
+            // 6000 samples per step; the wall is 38 samples late, the
+            // limiter adds its lookahead.
+            let lat = e.latency_samples() as usize;
+            let step = |k: usize| rms(&l[k * 6_000 + lat + 600..(k + 1) * 6_000 + lat - 600]);
+            for k in 2..10 {
+                let want = if k % 2 == 0 { 1.0 } else { 0.2 };
+                let got = step(k) / (0.3 / 2.0_f32.sqrt());
+                assert!((got / want - 1.0).abs() < 0.05, "{tail:?} step {k}: {got}");
+            }
+            // Clean: during a full step the output is the sub sine itself.
+            let k = 4 * 6_000 + lat + 600;
+            let seg = &l[k..k + 4_800];
+            let src = &sub[k - lat..k - lat + 4_800];
+            let err = seg.iter().zip(src).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(err < 1e-4, "{tail:?}: {err}");
+        }
     }
 }

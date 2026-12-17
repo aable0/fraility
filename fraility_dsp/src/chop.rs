@@ -248,6 +248,8 @@ pub struct ChopSequencer {
     cur_report: (u8, StepMode),
     gains: [Follower; 3],
     input_gain: Follower,
+    /// The step level alone (Ring tail ignored), for the synth's sub.
+    level: Follower,
     depth: Smoother,
     ring_tail: Ramp,
     reverb_frozen: bool,
@@ -292,6 +294,7 @@ impl ChopSequencer {
             cur_report: (0, StepMode::FullWall),
             gains: [Follower::new(1.0), Follower::new(0.0), Follower::new(0.0)],
             input_gain: Follower::new(1.0),
+            level: Follower::new(1.0),
             depth: Smoother::new(1.0),
             ring_tail: Ramp::new(0.0),
             reverb_frozen: false,
@@ -384,6 +387,7 @@ impl ChopSequencer {
         for (g, v) in self.gains.iter_mut().zip(t.out) {
             *g = Follower::new(v);
         }
+        self.level = Follower::new(step_level(&self.place(self.counter)));
         let t = self.targets_at(self.counter + self.input_lead, ring);
         self.input_gain = Follower::new(t.input);
     }
@@ -819,6 +823,20 @@ impl ChopSequencer {
         drop_l: &[f32],
         drop_r: &[f32],
     ) {
+        self.process_block_levels(left, right, drop_l, drop_r, &mut []);
+    }
+
+    /// [`Self::process_block`] that also writes the step level (each step's
+    /// level and gate shape with the same glide and Depth, but no Ring tail:
+    /// what the sub follows) into `levels` (as far as it reaches).
+    pub fn process_block_levels(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        drop_l: &[f32],
+        drop_r: &[f32],
+        levels: &mut [f32],
+    ) {
         self.snap_if_needed();
         let cap = self.ring.first().map_or(0, Vec::len);
         let motion = self.motion;
@@ -847,6 +865,10 @@ impl ChopSequencer {
                 }
             }
 
+            let lv = self.level.tick(step_level(&pl), &motion);
+            if let Some(o) = levels.get_mut(i) {
+                *o = 1.0 - depth + depth * lv;
+            }
             let gw = self.gains[WALL].tick(t.out[WALL], &motion);
             let gd = self.gains[DROP].tick(t.out[DROP], &motion);
             let gr = self.gains[RING].tick(t.out[RING], &motion);
@@ -896,6 +918,13 @@ impl ChopSequencer {
         }
     }
 }
+/// The level a step gives (gate shape, Drop and ring-mode levels), ignoring
+/// the Ring tail.
+#[inline]
+fn step_level(pl: &Place) -> f32 {
+    ChopSequencer::targets(pl, 0.0).out.iter().sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

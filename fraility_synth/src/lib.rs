@@ -121,6 +121,9 @@ pub struct FrailitySynthParams {
     pub release: FloatParam,
     #[id = "drop_src"]
     pub drop_source: EnumParam<DropChoice>,
+    /// Clean sine one octave below the lowest held note, past the wall.
+    #[id = "sub_lvl"]
+    pub sub_level: FloatParam,
 
     #[nested(group = "Wall")]
     pub wall: WallParams,
@@ -212,6 +215,7 @@ impl Default for FrailitySynthParams {
             sustain: percent("Sustain", d.sustain),
             release: time("Release", d.release_ms, RELEASE_RANGE_MS),
             drop_source: EnumParam::new("Drop Source", DropChoice::DrySynth),
+            sub_level: level("Sub Level", d.sub_level),
             wall: WallParams::default(),
         }
     }
@@ -240,6 +244,7 @@ impl FrailitySynthParams {
             decay_ms: self.decay.value(),
             sustain: self.sustain.value(),
             release_ms: self.release.value(),
+            sub_level: self.sub_level.value(),
         }
     }
 }
@@ -387,6 +392,8 @@ impl Plugin for FrailitySynth {
                     self.source.sounding_notes(),
                     synth_params.osc1.octave,
                 ),
+                // The sub skips the wall and follows the step level.
+                sub: Some(self.source.sub_bus(end - start)),
             };
             // The mod wheel adds Grain and Blur (nothing at rest).
             let mut params = engine_params;
@@ -476,6 +483,7 @@ mod tests {
             "env_s",
             "env_r",
             "drop_src",
+            "sub_lvl",
             "d1_drive",
             "ch_slot",
         ] {
@@ -578,6 +586,7 @@ mod tests {
         assert!(state.fields.contains_key("steps") && !state.fields.contains_key("patterns"));
         assert_eq!(p("tx_grain"), "F32(0.0)");
         assert_eq!(p("tx_bed"), r#"String("vinyl")"#);
+        assert_eq!(p("sub_lvl"), "F32(0.0)");
         assert!(state.fields["ab"].contains("\"version\":3"));
     }
 }

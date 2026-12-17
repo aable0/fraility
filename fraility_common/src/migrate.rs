@@ -59,6 +59,8 @@ pub const LEGACY_PARAMS: &[(&str, Legacy)] = &[
     // 0.2.0: reverb Shimmer and Play Over (snapshot version 3).
     (ids::RV_SHIMMER, Legacy::Float(0.0)),
     (ids::RV_PLAY_OVER, Legacy::Bool(false)),
+    // 0.2.0: the synth's sub (Fraility Synth only; skipped where absent).
+    ("sub_lvl", Legacy::Float(0.0)),
 ];
 
 /// An enum param whose variants were appended in some version.
@@ -306,7 +308,8 @@ mod tests {
             .into_iter()
             .map(|(id, ptr, _)| (id, ptr))
             .collect();
-        for (id, legacy) in LEGACY_PARAMS {
+        // (Rows for one plugin's own params are skipped by the other.)
+        for (id, legacy) in LEGACY_PARAMS.iter().filter(|(id, _)| map.contains_key(*id)) {
             let n = a.params[*id];
             let want = normalized(&map[*id], *legacy).unwrap();
             assert_eq!(n, want, "{id}");

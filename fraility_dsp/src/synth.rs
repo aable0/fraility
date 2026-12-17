@@ -49,6 +49,14 @@ const XMOD_LIMIT: f32 = 4.0;
 pub const BEND_RANGE_ST: f32 = 2.0;
 const BEND_SMOOTH_MS: f32 = 15.0;
 const WHEEL_SMOOTH_MS: f32 = 30.0;
+/// Sub peak at full level and full voice amplitude.
+const SUB_GAIN: f32 = 0.5;
+/// Glide time constant when the lowest note changes, and the amplitude
+/// follower's time constant.
+const SUB_GLIDE_MS: f32 = 40.0;
+const SUB_AMP_MS: f32 = 4.0;
+/// The sub folds up an octave below this.
+const SUB_MIN_HZ: f32 = 25.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Waveform {
@@ -104,6 +112,9 @@ pub struct SynthParams {
     /// Sustain level, `0..=1`.
     pub sustain: f32,
     pub release_ms: f32,
+    /// Sub level, `0..=1` (0 = off): a clean sine one octave below the
+    /// lowest held note, on its own bus (see [`SynthSource::sub_bus`]).
+    pub sub_level: f32,
 }
 
 impl Default for SynthParams {
@@ -128,6 +139,7 @@ impl Default for SynthParams {
             decay_ms: 800.0,
             sustain: 0.8,
             release_ms: 1_200.0,
+            sub_level: 0.0,
         }
     }
 }
@@ -676,6 +688,82 @@ pub struct SynthSource {
     unison: UnisonFade,
     /// `[osc L, osc R, noise L, noise R]`, each `max_block` long.
     buses: [Vec<f32>; 4],
+    sub: Sub,
+    sub_bus: Vec<f32>,
+}
+
+/// The sub oscillator: a phase-continuous sine whose log frequency glides
+/// to one octave below the lowest held note, with the loudest voice's
+/// amplitude.
+#[derive(Debug, Clone)]
+struct Sub {
+    level: Smoother,
+    phase: f32,
+    /// log2 of the frequency (Hz), current and target.
+    log_f: f32,
+    target: f32,
+    amp: f32,
+    amp_target: f32,
+    glide: f32,
+    amp_coeff: f32,
+}
+
+impl Sub {
+    /// Picks the frequency and amplitude targets from the voices (after a
+    /// frame was rendered).
+    fn follow(&mut self, voices: &[Voice; MAX_VOICES], octave: i32, bend: f32) {
+        let held = |v: &&Voice| {
+            !v.is_free() && (v.stealing || v.env.stage != Stage::Release)
+        };
+        let note_of = |v: &Voice| {
+            if v.stealing {
+                v.pending.map(|(n, _, _)| n).or(v.note)
+            } else {
+                v.note
+            }
+        };
+        let lowest = voices
+            .iter()
+            .filter(held)
+            .filter_map(note_of)
+            .min()
+            .or_else(|| voices.iter().filter_map(note_of).min());
+        self.amp_target = voices
+            .iter()
+            .filter(|v| !v.is_free())
+            .map(|v| v.env.level * v.velocity_gain * v.steal_gain.max(0.0))
+            .fold(0.0, f32::max);
+        if let Some(n) = lowest {
+            let (lo, hi) = OCTAVE_RANGE;
+            let mut hz =
+                440.0 * ((f32::from(n) - 69.0) / 12.0 + octave.clamp(lo, hi) as f32 - 1.0).exp2()
+                    * bend;
+            while hz < SUB_MIN_HZ {
+                hz *= 2.0;
+            }
+            self.target = hz.log2();
+            if self.amp < 1.0e-4 {
+                // Silent: start on the new note instead of gliding to it.
+                self.log_f = self.target;
+            }
+        }
+    }
+
+    fn render(&mut self, out: &mut [f32], inv_sr: f32) {
+        for o in out.iter_mut() {
+            let level = self.level.tick();
+            self.amp = flush_denormal(self.amp_target + self.amp_coeff * (self.amp - self.amp_target));
+            self.log_f = self.target + self.glide * (self.log_f - self.target);
+            let dt = (self.log_f.exp2() * inv_sr).min(0.45);
+            self.phase = wrap(self.phase + dt);
+            let g = level * self.amp * SUB_GAIN;
+            *o = if g > 0.0 {
+                g * (std::f32::consts::TAU * self.phase).sin()
+            } else {
+                0.0
+            };
+        }
+    }
 }
 
 impl Default for SynthSource {
@@ -714,6 +802,17 @@ impl SynthSource {
             needs_snap: true,
             unison: UnisonFade::default(),
             buses: Default::default(),
+            sub: Sub {
+                level: Smoother::new(0.0),
+                phase: 0.0,
+                log_f: 0.0,
+                target: 0.0,
+                amp: 0.0,
+                amp_target: 0.0,
+                glide: 0.0,
+                amp_coeff: 0.0,
+            },
+            sub_bus: Vec::new(),
         };
         s.initialize(Self::DEFAULT_SAMPLE_RATE, Self::DEFAULT_MAX_BLOCK);
         s
@@ -731,6 +830,10 @@ impl SynthSource {
         for bus in self.buses.iter_mut() {
             *bus = vec![0.0; self.max_block];
         }
+        self.sub_bus = vec![0.0; self.max_block];
+        self.sub.level.set_time(SMOOTH_MS, sr);
+        self.sub.glide = crate::util::time_coeff(SUB_GLIDE_MS, sr);
+        self.sub.amp_coeff = crate::util::time_coeff(SUB_AMP_MS, sr);
         for s in [
             &mut self.osc_mix,
             &mut self.osc_level,
@@ -765,6 +868,10 @@ impl SynthSource {
         for bus in self.buses.iter_mut() {
             bus.fill(0.0);
         }
+        self.sub_bus.fill(0.0);
+        self.sub.phase = 0.0;
+        self.sub.amp = 0.0;
+        self.sub.amp_target = 0.0;
         self.needs_snap = true;
     }
 
@@ -784,7 +891,9 @@ impl SynthSource {
             .set_target(param_range(p.unison_detune_cents, dlo, dhi, 0.0));
         self.cross_mod.set_target(param01(p.cross_mod));
         self.noise_level.set_target(param01(p.noise_level));
+        self.sub.level.set_target(param01(p.sub_level));
         if self.needs_snap {
+            self.sub.level.snap_to_target();
             self.needs_snap = false;
             for s in [
                 &mut self.osc_mix,
@@ -1039,6 +1148,16 @@ impl SynthSource {
                     [&mut *ol, &mut *or, &mut *nl, &mut *nr],
                 );
             }
+            let sub = &mut self.sub;
+            if let Some(out) = self.sub_bus.get_mut(pos..pos + len) {
+                if sub.level.value() > 0.0 || sub.level.target() > 0.0 {
+                    sub.follow(&self.voices, p.osc1.octave, frame.bend);
+                    sub.render(out, inv_sr);
+                } else {
+                    out.fill(0.0);
+                    sub.amp = 0.0;
+                }
+            }
             pos += len;
         }
     }
@@ -1053,6 +1172,11 @@ impl SynthSource {
     pub fn noise_bus(&self, len: usize) -> (&[f32], &[f32]) {
         let [_, _, l, r] = &self.buses;
         (head(l, len), head(r, len))
+    }
+
+    /// The sub bus (mono, before any wall stage) for the first `len` samples.
+    pub fn sub_bus(&self, len: usize) -> &[f32] {
+        head(&self.sub_bus, len)
     }
 
     /// The drop tap selected by the Drop Source switch.
@@ -1258,6 +1382,63 @@ mod tests {
         s.set_mod_wheel(0.0);
         render(&mut s, &p, 24_000, 64);
         assert_eq!(s.mod_wheel(), 0.0);
+    }
+
+    fn sub_out(s: &mut SynthSource, p: &SynthParams, n: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        for _ in 0..n / 64 {
+            s.set_params(p);
+            s.render(0, 64);
+            out.extend_from_slice(s.sub_bus(64));
+        }
+        out
+    }
+
+    /// The sub: an octave below the lowest held note, gliding (no clicks)
+    /// when that note changes, silent and free when off.
+    #[test]
+    fn sub_follows_the_lowest_held_note() {
+        let p = SynthParams {
+            sub_level: 1.0,
+            ..sine_pad()
+        };
+        let mut s = source(64, &p);
+        assert!(sub_out(&mut s, &p, 4_800).iter().all(|v| *v == 0.0));
+        s.note_on(60, 0.8);
+        s.note_on(48, 0.8);
+        let y = sub_out(&mut s, &p, 24_000);
+        let hz = |n: f32| 440.0 * ((n - 69.0) / 12.0 - 1.0).exp2();
+        assert!((freq(&y[9_600..]) / hz(48.0) - 1.0).abs() < 0.003);
+        s.note_off(48);
+        let glide = sub_out(&mut s, &p, 24_000);
+        let f = freq(&glide[12_000..]);
+        assert!((f / hz(60.0) - 1.0).abs() < 0.003, "{f} Hz");
+        // A clean sine's second difference is A w^2; the glide stays under
+        // the settled value at the new pitch (no corner, no jump).
+        let d2 = |y: &[f32]| {
+            y.windows(3)
+                .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(d2(&glide[..9_600]) <= 1.02 * d2(&glide[12_000..]));
+        assert!(peak(&glide) < 0.5 && peak(&glide) > 0.3);
+        // Osc 1's octave moves the sub with it.
+        let low = SynthParams {
+            osc1: OscParams {
+                octave: -1,
+                ..p.osc1
+            },
+            ..p
+        };
+        let y = sub_out(&mut s, &low, 24_000);
+        assert!((freq(&y[12_000..]) / hz(48.0) - 1.0).abs() < 0.003);
+        // Off: exact zeros once the level has faded.
+        let off = SynthParams {
+            sub_level: 0.0,
+            ..p
+        };
+        let y = sub_out(&mut s, &off, 24_000);
+        assert!(y[19_200..].iter().all(|v| *v == 0.0));
     }
 
     /// Fault 6: changing the unison count on a held note crossfades.
@@ -1538,6 +1719,7 @@ mod tests {
             decay_ms: -5.0,
             sustain: f32::INFINITY,
             release_ms: f32::NEG_INFINITY,
+            sub_level: f32::INFINITY,
         };
         let mut s = source(64, &p);
         for n in 0..=127u8 {
