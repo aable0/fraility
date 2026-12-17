@@ -149,6 +149,7 @@ pub mod ids {
     pub const D1_ANALOG: &str = "d1_analog";
     pub const RV_SHIMMER: &str = "rv_shimmer";
     pub const DROP_TRIM: &str = "drop_trim";
+    pub const SC_AMOUNT: &str = "sc_amount";
     pub const RV_PLAY_OVER: &str = "rv_play_over";
     pub const D1_DRIVE: &str = "d1_drive";
     pub const D1_DIGITAL: &str = "d1_digital";
@@ -319,12 +320,16 @@ pub struct WallParams {
     pub pocket_scoop: FloatParam,
     #[id = "mp_width"]
     pub pocket_width: FloatParam,
+    /// How far the sidechain input opens the centre pocket.
+    #[id = "sc_amount"]
+    pub sidechain_amount: FloatParam,
 
-    /// The four Chop Sequencer patterns (A–D), one packed word per step.
-    /// The 0.1.0 key was `patterns` (see [`crate::migrate`]).
     /// Level of the Drop tap (Drop steps), dB.
     #[id = "drop_trim"]
     pub drop_trim: FloatParam,
+
+    /// The four Chop Sequencer patterns (A–D), one packed word per step.
+    /// The 0.1.0 key was `patterns` (see [`crate::migrate`]).
 
     #[persist = "steps"]
     pub patterns: PatternBank,
@@ -440,6 +445,7 @@ impl Default for WallParams {
             .with_unit("%")
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
+            sidechain_amount: percent("Sidechain", d.pocket.sidechain),
 
             drop_trim: {
                 let (min, max) = fraility_dsp::DROP_TRIM_RANGE_DB;
@@ -506,6 +512,7 @@ impl WallParams {
                 active: self.pocket_active.value(),
                 scoop: self.pocket_scoop.value(),
                 width: self.pocket_width.value(),
+                sidechain: self.sidechain_amount.value(),
             },
             master_mix: 1.0,
             input_gain_db: 0.0,
@@ -584,6 +591,7 @@ mod tests {
             "mp_scoop",
             "mp_width",
             "drop_trim",
+            "sc_amount",
         ]
         .into_iter()
         .map(String::from)

@@ -264,6 +264,7 @@ fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
             drop_tap: Some(synth.drop_tap(synth::DropSource::DrySynth, len)),
             notes: HeldNotes::from_notes(synth.sounding_notes(), 0),
             sub: Some(synth.sub_bus(len)),
+            sidechain: None,
         };
         let beats = pos as f64 * BPM / 60.0 / f64::from(SR);
         engine.process_block_with(

@@ -7,9 +7,12 @@
 // future-incompat lint on newer rustc; nothing in our code triggers it.
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
-use fraility_common::{gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS};
+use fraility_common::{
+    gui, host_transport, sidechain, FeedWriter, UiFeed, WallParams, PROCESS_STATUS,
+    SIDECHAIN_NAMES, SIDECHAIN_PORTS,
+};
 use fraility_dsp::engine::INPUT_GAIN_RANGE_DB;
-use fraility_dsp::WallEngine;
+use fraility_dsp::{BlockInputs, WallEngine};
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
 use std::sync::Arc;
@@ -86,11 +89,25 @@ impl Plugin for FrailityFx {
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
-        main_input_channels: NonZeroU32::new(2),
-        main_output_channels: NonZeroU32::new(2),
-        ..AudioIOLayout::const_default()
-    }];
+    // Stereo in/out plus a stereo sidechain (default), then the 0.1 layout
+    // so hosts restoring two-bus projects still match.
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: SIDECHAIN_PORTS,
+            names: PortNames {
+                aux_inputs: SIDECHAIN_NAMES,
+                ..PortNames::const_default()
+            },
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+    ];
 
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
@@ -138,16 +155,20 @@ impl Plugin for FrailityFx {
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _aux: &mut AuxiliaryBuffers,
+        aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let transport = host_transport(context.transport());
         let engine_params = self.params.engine_params();
         if let [left, right, ..] = buffer.as_slice() {
             // `None`: Drop steps expose the clean Dry Input.
-            let report = self
-                .engine
-                .process_block(left, right, None, &engine_params, &transport);
+            let inputs = BlockInputs {
+                sidechain: sidechain(aux),
+                ..BlockInputs::default()
+            };
+            let report =
+                self.engine
+                    .process_block_with(left, right, &inputs, &engine_params, &transport);
             if self.params.editor_state.is_open() {
                 self.feed.push(left, right, &report);
             }
@@ -177,6 +198,21 @@ nih_export_vst3!(FrailityFx);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sidechain layout is the default; the 0.1 layout (no aux) stays
+    /// listed, so hosts restoring old projects find their bus counts.
+    #[test]
+    fn sidechain_layout_first_old_layout_kept() {
+        let [sc, old] = FrailityFx::AUDIO_IO_LAYOUTS else {
+            panic!("two layouts expected");
+        };
+        assert_eq!(sc.main_input_channels, NonZeroU32::new(2));
+        assert_eq!(sc.aux_input_ports, &[NonZeroU32::new(2).unwrap()]);
+        assert_eq!(sc.names.aux_inputs, &["Sidechain"]);
+        assert_eq!(old.main_input_channels, NonZeroU32::new(2));
+        assert_eq!(old.main_output_channels, NonZeroU32::new(2));
+        assert!(old.aux_input_ports.is_empty() && old.aux_output_ports.is_empty());
+    }
 
     #[test]
     fn defaults_and_ids() {

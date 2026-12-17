@@ -10,7 +10,7 @@
 use crate::chop::ChopSequencer;
 use crate::dirt::Dirt;
 use crate::params::{EngineParams, HeldNotes, StepMode, Transport};
-use crate::pocket::MixPocket;
+use crate::pocket::{MixPocket, SidechainPocket};
 use crate::reverb::LushReverb;
 use crate::sculpt::SculptEq;
 use crate::texture::TextureStage;
@@ -56,6 +56,9 @@ pub struct BlockInputs<'a> {
     /// Sub bus (synth): mono, added to both channels just before the safety
     /// limiter, past every wall stage, at the sequencer's step level.
     pub sub: Option<&'a [f32]>,
+    /// Stereo sidechain (aux input). It opens the centre pocket by
+    /// `PocketParams::sidechain`. `None`, silence or amount 0: no effect.
+    pub sidechain: Option<(&'a [f32], &'a [f32])>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +72,7 @@ pub struct WallEngine {
     dirt2: Dirt,
     chop: ChopSequencer,
     pocket: MixPocket,
+    sidechain: SidechainPocket,
     dry: [Vec<f32>; 2],
     drop: [Vec<f32>; 2],
     /// Reverb input gain from the Chop Sequencer (Ring tail).
@@ -111,6 +115,7 @@ impl WallEngine {
             dirt2: Dirt::new(),
             chop: ChopSequencer::new(),
             pocket: MixPocket::new(),
+            sidechain: SidechainPocket::new(),
             dry: Default::default(),
             drop: Default::default(),
             gate: Vec::new(),
@@ -158,6 +163,7 @@ impl WallEngine {
             line.allocate(self.wall_latency + 2);
         }
         self.sub_delay.allocate(self.wall_latency + 2);
+        self.sidechain.initialize(sr, self.wall_latency);
         // The dry right channel is also read behind the whole chunk, by up to
         // both slots' Stereo Offset delay (see the master mix).
         let offset_max = self.dirt1.max_right_delay() + self.dirt2.max_right_delay();
@@ -183,6 +189,7 @@ impl WallEngine {
             line.clear();
         }
         self.sub_delay.clear();
+        self.sidechain.reset();
         self.needs_snap = true;
     }
 
@@ -220,6 +227,7 @@ impl WallEngine {
             drop_tap,
             notes: HeldNotes::NONE,
             sub: None,
+            sidechain: None,
         };
         self.process_block_with(left, right, &inputs, params, transport)
     }
@@ -242,6 +250,7 @@ impl WallEngine {
         self.chop.set_reverb_frozen(self.reverb.freeze_state().1);
         self.chop.set_params(&params.chop);
         self.pocket.set_params(&params.pocket);
+        self.sidechain.set_amount(params.pocket.sidechain);
         self.master_mix.set_target(param01(params.master_mix));
         let (lo, hi) = INPUT_GAIN_RANGE_DB;
         self.input_gain
@@ -386,6 +395,8 @@ impl WallEngine {
         self.chop
             .process_block_levels(left, right, src_l, src_r, levels);
         self.pocket.process_stereo(left, right);
+        self.sidechain
+            .process(left, right, inputs.sidechain, start);
 
         // Master dry/wet (FX Stage 1B), after Mix Pocket's stereo stage so 0 %
         // is the clean input, and before the limiter so the ceiling holds.
@@ -467,16 +478,37 @@ mod tests {
         params: &EngineParams,
         block: usize,
     ) {
+        run_with(e, left, right, tap, None, None, params, &mut std::iter::repeat(block));
+    }
+
+    /// [`run`] with a sub bus and a sidechain, in host blocks from `blocks`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with(
+        e: &mut WallEngine,
+        left: &mut [f32],
+        right: &mut [f32],
+        tap: Option<(&[f32], &[f32])>,
+        sub: Option<&[f32]>,
+        sidechain: Option<(&[f32], &[f32])>,
+        params: &EngineParams,
+        blocks: &mut dyn Iterator<Item = usize>,
+    ) {
         let mut pos = 0;
         let n = left.len();
         while pos < n {
-            let len = block.min(n - pos);
+            let len = blocks.next().unwrap_or(n).clamp(1, n - pos);
             let beats = pos as f64 * 120.0 / 60.0 / SR as f64;
-            let t = tap.map(|(l, r)| (&l[pos..pos + len], &r[pos..pos + len]));
-            e.process_block(
+            let range = pos..pos + len;
+            let inputs = BlockInputs {
+                drop_tap: tap.map(|(l, r)| (&l[range.clone()], &r[range.clone()])),
+                sub: sub.map(|s| &s[range.clone()]),
+                sidechain: sidechain.map(|(l, r)| (&l[range.clone()], &r[range.clone()])),
+                ..BlockInputs::default()
+            };
+            e.process_block_with(
                 &mut left[pos..pos + len],
                 &mut right[pos..pos + len],
-                t,
+                &inputs,
                 params,
                 &Transport::playing_at(120.0, beats),
             );
@@ -550,6 +582,7 @@ mod tests {
                 active: true,
                 scoop: 1.0,
                 width: 2.0,
+                sidechain: 1.0,
             },
             master_mix: 1.0,
             input_gain_db: 0.0,
@@ -583,9 +616,14 @@ mod tests {
         }
         let mut p = extreme();
         let half = n / 2;
-        run(&mut e, &mut l[..half], &mut r[..half], None, &p, 512);
+        // Garbage on the sub bus and the sidechain too.
+        let (sub, sc) = (l.clone(), r.clone());
+        let (sub_a, sub_b) = sub.split_at(half);
+        let (sc_a, sc_b) = sc.split_at(half);
+        let blocks = &mut std::iter::repeat(512);
+        run_with(&mut e, &mut l[..half], &mut r[..half], None, Some(sub_a), Some((sc_a, sc_a)), &p, blocks);
         p.reverb.freeze = true;
-        run(&mut e, &mut l[half..], &mut r[half..], None, &p, 512);
+        run_with(&mut e, &mut l[half..], &mut r[half..], None, Some(sub_b), Some((sc_b, sc_b)), &p, blocks);
         assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
         assert!(peak(&l).max(peak(&r)) <= ceiling());
         assert_eq!(e.limiter_clamp_hits(), 0);
@@ -675,6 +713,7 @@ mod tests {
             active: true,
             scoop: 0.8,
             width: 1.7,
+            sidechain: 1.0,
         };
         p.master_mix = 0.0;
         let mut e = engine(512);
@@ -1068,34 +1107,29 @@ mod tests {
         let src_l = noise.block(n, 0.5);
         let src_r = noise.block(n, 0.5);
         let tap = noise.block(n, 0.2);
+        // The sub and the sidechain (pulses) ride along.
+        let sub = sine(55.0, 0.3, n);
+        let sc: Vec<f32> = (0..n)
+            .map(|i| if (i / 6_000) % 2 == 0 { noise.next() } else { 0.0 })
+            .collect();
+        let side = |e: &mut WallEngine, l: &mut [f32], r: &mut [f32], blocks: &mut dyn Iterator<Item = usize>| {
+            run_with(e, l, r, Some((&tap, &tap)), Some(&sub), Some((&sc, &sc)), &p, blocks);
+        };
 
+        // One host block larger than the engine's max_block, then random sizes.
         let mut reference = (src_l.clone(), src_r.clone());
         let mut e = engine(512);
-        run(
-            &mut e,
-            &mut reference.0,
-            &mut reference.1,
-            Some((&tap, &tap)),
-            &p,
-            n,
-        );
+        side(&mut e, &mut reference.0, &mut reference.1, &mut std::iter::repeat(n));
 
         let mut e = engine(512);
         let (mut l, mut r) = (src_l.clone(), src_r.clone());
-        let mut pos = 0;
         let mut sizes = Noise::new(5);
-        while pos < n {
-            let len = ((sizes.next().abs() * 700.0) as usize + 1).min(n - pos);
-            let beats = pos as f64 * 120.0 / 60.0 / SR as f64;
-            e.process_block(
-                &mut l[pos..pos + len],
-                &mut r[pos..pos + len],
-                Some((&tap[pos..pos + len], &tap[pos..pos + len])),
-                &p,
-                &Transport::playing_at(120.0, beats),
-            );
-            pos += len;
-        }
+        side(
+            &mut e,
+            &mut l,
+            &mut r,
+            &mut std::iter::from_fn(|| Some((sizes.next().abs() * 700.0) as usize + 1)),
+        );
         assert!(
             reference.0 == l && reference.1 == r,
             "block size changed the output"
@@ -1143,13 +1177,22 @@ mod tests {
         let mut noise = Noise::new(77);
         let src_l = noise.block(SR as usize / 2, 0.6);
         let src_r = noise.block(SR as usize / 2, 0.6);
+        // A sub and a sidechain leave state too.
+        let sub = sine(45.0, 0.4, SR as usize / 2);
+        let sc = noise.block(SR as usize / 2, 0.5);
 
         // Run both engines from beat 0.25, i.e. starting inside step 1 (Stutter).
         let from_step_one = |e: &mut WallEngine| {
             let (mut l, mut r) = (src_l.clone(), src_r.clone());
             for (i, (cl, cr)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
                 let beats = 0.25 + (i * 512) as f64 * 2.0 / SR as f64;
-                e.process_block(cl, cr, None, &p, &Transport::playing_at(120.0, beats));
+                let at = i * 512..i * 512 + cl.len();
+                let inputs = BlockInputs {
+                    sub: Some(&sub[at.clone()]),
+                    sidechain: Some((&sc[at.clone()], &sc[at])),
+                    ..BlockInputs::default()
+                };
+                e.process_block_with(cl, cr, &inputs, &p, &Transport::playing_at(120.0, beats));
             }
             (l, r)
         };
@@ -1158,7 +1201,8 @@ mod tests {
         // run starts on that same step and must re-capture its slice.
         let mut used = engine(512);
         let (mut l, mut r) = (src_l[..9_000].to_vec(), src_r[..9_000].to_vec());
-        run(&mut used, &mut l, &mut r, None, &p, 300);
+        let blocks = &mut std::iter::repeat(300);
+        run_with(&mut used, &mut l, &mut r, None, Some(&sub), Some((&sc, &sc)), &p, blocks);
         used.reset();
         let used_out = from_step_one(&mut used);
         let fresh_out = from_step_one(&mut engine(512));
@@ -1385,5 +1429,88 @@ mod tests {
         let (mut l, mut r) = (src.clone(), src.clone());
         run(&mut e, &mut l, &mut r, None, &p, 256);
         assert_eq!(&l[lat..], &src[..n - lat]);
+    }
+
+    /// Runs `main` (stereo) with an optional sidechain through the neutral
+    /// engine with Sidechain at `amount`; returns (L, R).
+    fn with_sidechain(
+        main: (&[f32], &[f32]),
+        sc: Option<(&[f32], &[f32])>,
+        amount: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut p = EngineParams::neutral();
+        p.pocket.sidechain = amount;
+        let mut e = engine(512);
+        let (mut l, mut r) = (main.0.to_vec(), main.1.to_vec());
+        for (k, (cl, cr)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
+            let at = k * 256;
+            let inputs = BlockInputs {
+                sidechain: sc.map(|(a, b)| (&a[at..at + cl.len()], &b[at..at + cl.len()])),
+                ..BlockInputs::default()
+            };
+            e.process_block_with(cl, cr, &inputs, &p, &Transport::default());
+        }
+        (l, r)
+    }
+
+    /// Sidechain: kick pulses open the centre pocket (deep at 1 kHz in the
+    /// mid, the sides untouched), in time with the wall, and let go; no
+    /// sidechain, a silent one, or amount 0 change nothing at all.
+    #[test]
+    fn sidechain_opens_the_centre_pocket() {
+        let n = 2 * SR as usize;
+        // Mid: 1 kHz; side: 3 kHz (L = m + s, R = m - s).
+        let (m, sd) = (sine(1_000.0, 0.2, n), sine(3_000.0, 0.1, n));
+        let l: Vec<f32> = m.iter().zip(&sd).map(|(a, b)| a + b).collect();
+        let r: Vec<f32> = m.iter().zip(&sd).map(|(a, b)| a - b).collect();
+        // A 60 Hz kick (80 ms, -6 dBFS) every 500 ms, from 250 ms.
+        let kick: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = (i as f32 / SR - 0.25).rem_euclid(0.5);
+                if t < 0.08 {
+                    0.5 * (std::f32::consts::TAU * 60.0 * t).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let (dry_l, dry_r) = with_sidechain((&l, &r), None, 1.0);
+        let silent = vec![0.0; n];
+        assert_eq!(with_sidechain((&l, &r), Some((&silent, &silent)), 1.0), (dry_l.clone(), dry_r.clone()));
+        assert_eq!(with_sidechain((&l, &r), Some((&kick, &kick)), 0.0), (dry_l.clone(), dry_r.clone()));
+
+        let (wl, wr) = with_sidechain((&l, &r), Some((&kick, &kick)), 1.0);
+        let lat = engine(512).latency_samples() as usize;
+        let mid_side = |l: &[f32], r: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            l.iter().zip(r).map(|(a, b)| (0.5 * (a + b), 0.5 * (a - b))).unzip()
+        };
+        let (mid, side) = mid_side(&wl, &wr);
+        let (dry_mid, dry_side) = mid_side(&dry_l, &dry_r);
+        let at = |t: f32| (t * SR) as usize + lat;
+        let w = (0.01 * SR) as usize;
+        // Level change against no sidechain in the 10 ms from `t` (s).
+        let duck = |x: &[f32], dry: &[f32], t: f32| {
+            20.0 * (rms(&x[at(t)..at(t) + w]) / rms(&dry[at(t)..at(t) + w])).log10()
+        };
+        let open = duck(&mid, &dry_mid, 0.29);
+        let between = duck(&mid, &dry_mid, 0.7);
+        eprintln!("mid: {open:.1} dB open, {between:.1} dB 370 ms after the kick");
+        assert!(open < -12.0, "{open:.1} dB");
+        assert!(between > -1.0, "{between:.1} dB");
+        assert!(duck(&side, &dry_side, 0.29).abs() < 0.05, "the sides moved");
+        // In time with the wall: shut until the kick, -3 dB within 8 ms.
+        assert_eq!(&mid[..at(0.25)], &dry_mid[..at(0.25)]);
+        let first = (at(0.25)..at(0.3))
+            .step_by(24)
+            .find(|i| rms(&mid[*i..*i + 48]) < 0.708 * rms(&dry_mid[*i..*i + 48]))
+            .unwrap_or(usize::MAX);
+        let ms = (first - at(0.25)) as f32 * 1000.0 / SR;
+        eprintln!("-3 dB {ms:.1} ms after the kick");
+        assert!(ms < 8.0, "{ms:.1} ms");
+        // Small amounts still work (a little, not nothing).
+        let (sl, sr) = with_sidechain((&l, &r), Some((&kick, &kick)), 0.02);
+        let (m2, _) = mid_side(&sl, &sr);
+        let small = duck(&m2, &dry_mid, 0.29);
+        assert!((-0.6..-0.05).contains(&small), "2 %: {small:.2} dB");
     }
 }

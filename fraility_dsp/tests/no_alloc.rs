@@ -236,6 +236,8 @@ fn main() {
                 drop_tap: Some(tap),
                 notes: HeldNotes::from_notes(synth.sounding_notes(), sp.osc1.octave),
                 sub: Some(synth.sub_bus(n)),
+                // The noise bus doubles as a sidechain.
+                sidechain: Some(synth.noise_bus(n)),
             };
             let mut params = param_sets[i];
             params.texture = params.texture.with_mod_wheel(synth.mod_wheel());

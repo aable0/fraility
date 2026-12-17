@@ -76,6 +76,13 @@ impl Coeffs {
         Self::normalized(b0, -(1.0 + cos), b0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
     }
 
+    /// Band-pass with 0 dB gain at `freq`.
+    pub fn bandpass(freq: f32, q: f32, sample_rate: f32) -> Self {
+        let (cos, sin) = Self::omega(freq, sample_rate);
+        let alpha = sin / (2.0 * Self::safe_q(q));
+        Self::normalized(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
+    }
+
     pub fn peak(freq: f32, q: f32, gain_db: f32, sample_rate: f32) -> Self {
         let (cos, sin) = Self::omega(freq, sample_rate);
         let alpha = sin / (2.0 * Self::safe_q(q));

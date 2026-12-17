@@ -63,6 +63,8 @@ pub const LEGACY_PARAMS: &[(&str, Legacy)] = &[
     ("sub_lvl", Legacy::Float(0.0)),
     // 0.2.0: Drop Trim (both plugins).
     (ids::DROP_TRIM, Legacy::Float(0.0)),
+    // 0.2.0: the sidechain pocket (both plugins).
+    (ids::SC_AMOUNT, Legacy::Float(0.0)),
 ];
 
 /// An enum param whose variants were appended in some version.

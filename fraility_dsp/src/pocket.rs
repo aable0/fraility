@@ -12,8 +12,8 @@
 use crate::biquad::{Biquad, Coeffs};
 use crate::params::PocketParams;
 use crate::util::{
-    db_to_gain, gain_to_db, ms_to_samples, param01, param_range, sanitize, time_coeff, DelayLine,
-    Ramp, Smoother,
+    db_to_gain, flush_denormal, gain_to_db, ms_to_samples, param01, param_range, sanitize,
+    time_coeff, DelayLine, Ramp, Smoother,
 };
 
 /// Output ceiling, dBFS.
@@ -332,6 +332,188 @@ impl MixPocket {
     }
 }
 
+/// Sidechain peak detector release (rides over low-frequency ripple), then
+/// the pocket depth's own attack and release.
+const SC_PEAK_RELEASE_MS: f32 = 20.0;
+const SC_ATTACK_MS: f32 = 5.0;
+const SC_RELEASE_MS: f32 = 110.0;
+/// Depth below which the pocket is shut (exactly).
+const SC_DEPTH_EPS: f32 = 1e-4;
+/// Sidechain level (dBFS peak envelope) where the pocket starts to open,
+/// and where it is fully open.
+const SC_FLOOR_DB: f32 = -50.0;
+const SC_FULL_DB: f32 = -12.0;
+/// At full depth: the 1 kHz band of the mid drops by 1 - SC_SCOOP (-12 dB),
+/// and the whole mid by 1 - SC_DUCK (-2.5 dB).
+const SC_SCOOP: f32 = 0.75;
+const SC_DUCK: f32 = 0.25;
+const SC_FREQ: f32 = 1_000.0;
+const SC_Q: f32 = 0.6;
+
+/// Sidechain pocket: the envelope of a stereo sidechain (kick, vocal)
+/// carves the centre: a deeper 1 kHz scoop plus a slight duck of the mid.
+/// The sidechain is delayed by the wall's latency, so the pocket opens in
+/// time with the wall. Silence, no sidechain or amount 0 leave the signal
+/// bit-exact.
+#[derive(Debug, Clone)]
+pub struct SidechainPocket {
+    amount: Smoother,
+    delay: [DelayLine; 2],
+    lead: usize,
+    env: f32,
+    env_release: f32,
+    depth: f32,
+    attack: f32,
+    release: f32,
+    floor: f32,
+    band: Biquad,
+    /// The band filter has state that must be cleared once idle.
+    band_live: bool,
+    needs_snap: bool,
+}
+
+impl Default for SidechainPocket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SidechainPocket {
+    pub fn new() -> Self {
+        let mut s = Self {
+            amount: Smoother::new(0.0),
+            delay: Default::default(),
+            lead: 0,
+            env: 0.0,
+            env_release: 0.0,
+            depth: 0.0,
+            attack: 0.0,
+            release: 0.0,
+            floor: db_to_gain(SC_FLOOR_DB),
+            band: Biquad::new(),
+            band_live: false,
+            needs_snap: true,
+        };
+        s.initialize(44_100.0, 0);
+        s
+    }
+
+    /// `delay`: the wall's latency, by which the sidechain is held back.
+    pub fn initialize(&mut self, sample_rate: f32, delay: usize) {
+        self.amount.set_time(SMOOTH_MS, sample_rate);
+        self.lead = delay;
+        for d in &mut self.delay {
+            d.allocate(delay + 2);
+        }
+        self.env_release = time_coeff(SC_PEAK_RELEASE_MS, sample_rate);
+        self.attack = time_coeff(SC_ATTACK_MS, sample_rate);
+        self.release = time_coeff(SC_RELEASE_MS, sample_rate);
+        self.band.coeffs = Coeffs::bandpass(SC_FREQ, SC_Q, sample_rate);
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        for d in &mut self.delay {
+            d.clear();
+        }
+        self.env = 0.0;
+        self.depth = 0.0;
+        self.band.reset();
+        self.band_live = false;
+        self.needs_snap = true;
+    }
+
+    pub fn set_amount(&mut self, amount: f32) {
+        self.amount.set_target(param01(amount));
+        if self.needs_snap {
+            self.needs_snap = false;
+            self.amount.snap_to_target();
+        }
+    }
+
+    /// Current pocket depth `0..=1`.
+    pub fn depth(&self) -> f32 {
+        self.depth
+    }
+
+    #[inline]
+    fn target_depth(&self, amount: f32) -> f32 {
+        if amount <= 0.0 || self.env <= self.floor {
+            return 0.0;
+        }
+        let db = 20.0 * self.env.log10();
+        amount * ((db - SC_FLOOR_DB) / (SC_FULL_DB - SC_FLOOR_DB)).clamp(0.0, 1.0)
+    }
+
+    /// `sc`: the sidechain for this chunk (starting at `offset` in it);
+    /// shorter than the chunk reads as silence.
+    pub fn process(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc: Option<(&[f32], &[f32])>,
+        offset: usize,
+    ) {
+        let idle = self.amount.is_settled() && self.amount.value() == 0.0;
+        let (sl, sr) = sc.unwrap_or((&[], &[]));
+        if (sc.is_none() || idle) && self.env == 0.0 && self.depth == 0.0 && !self.band_live {
+            // Nothing to do; keep the delay current so a later start lines up.
+            if sc.is_some() {
+                let [dl, dr] = &mut self.delay;
+                for i in 0..left.len() {
+                    dl.push(sanitize(sl.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT));
+                    dr.push(sanitize(sr.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT));
+                }
+            }
+            return;
+        }
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            let amount = self.amount.tick();
+            let [dl, dr] = &mut self.delay;
+            dl.push(sanitize(sl.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT));
+            dr.push(sanitize(sr.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT));
+            let rect = dl.tap(self.lead).abs().max(dr.tap(self.lead).abs());
+            // Instant peak, short release: the level, ripple-free enough.
+            self.env = if rect >= self.env {
+                rect
+            } else {
+                flush_denormal(rect + self.env_release * (self.env - rect))
+            };
+            let target = self.target_depth(amount);
+            let c = if target > self.depth {
+                self.attack
+            } else {
+                self.release
+            };
+            self.depth = target + c * (self.depth - target);
+            if (target == 0.0 && self.depth < SC_DEPTH_EPS)
+                || !self.depth.is_finite()
+                || !self.env.is_finite()
+            {
+                // Shut (exactly) once released, NaN-safe.
+                self.depth = 0.0;
+                if !self.env.is_finite() {
+                    self.env = 0.0;
+                }
+            }
+            let d = self.depth;
+            if d <= 0.0 {
+                if self.band_live {
+                    self.band.reset();
+                    self.band_live = false;
+                }
+                continue;
+            }
+            self.band_live = true;
+            let mid = (*l + *r) * 0.5;
+            let side = (*l - *r) * 0.5;
+            let m = (mid - d * SC_SCOOP * self.band.process(mid)) * (1.0 - d * SC_DUCK);
+            *l = m + side;
+            *r = m - side;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +584,7 @@ mod tests {
             active: true,
             scoop: 0.5,
             width: 0.0,
+            sidechain: 0.0,
         });
         let mut noise = Noise::new(8);
         let mut l = noise.block(4_096, 0.3);
@@ -431,6 +614,7 @@ mod tests {
             active: true,
             scoop: 0.0,
             width: 1.0,
+            sidechain: 0.0,
         });
     }
 
@@ -440,6 +624,7 @@ mod tests {
             active: false,
             scoop: 1.0,
             width: 2.0,
+            sidechain: 0.0,
         };
         assert_delayed_identity(bypass);
         let mut m = pocket(bypass);

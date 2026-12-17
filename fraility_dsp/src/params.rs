@@ -630,6 +630,9 @@ pub struct PocketParams {
     pub scoop: f32,
     /// Stereo width, `0..=2` (0 = mono, 1 = unchanged, 2 = extra wide).
     pub width: f32,
+    /// How far the sidechain's envelope opens the centre pocket, `0..=1`
+    /// (works with Mix Pocket bypassed too).
+    pub sidechain: f32,
 }
 
 impl PocketParams {
@@ -637,6 +640,7 @@ impl PocketParams {
         active: false,
         scoop: 0.0,
         width: 1.0,
+        sidechain: 0.0,
     };
 }
 
@@ -646,6 +650,7 @@ impl Default for PocketParams {
             active: true,
             scoop: 0.3,
             width: 1.2,
+            sidechain: 0.5,
         }
     }
 }
