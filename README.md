@@ -72,7 +72,7 @@ cargo run --release -p fraility_common --example render_presets
 
 That writes one WAV per preset into `target/demos/presets/`.
 
-The code is split into `fraility_dsp` (the sound engine, no dependencies), `fraility_common` (parameters, presets and the interface), and the two plugins. To build the Windows version from Linux, read the comment at the top of `.cargo/config.toml`.
+The code is split into `fraility_dsp` (the sound engine, no dependencies), `fraility_common` (parameters, presets and the interface), and the two plugins. To build the Windows version from Linux, read the comment at the top of `.cargo/config.toml`. If you want to change the code, start with `ARCHITECTURE.md` for how it fits together and `AGENTS.md` for the rules and recipes.
 
 ## Credits and licence
 
