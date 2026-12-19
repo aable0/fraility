@@ -101,7 +101,7 @@ impl Default for FrailityFx {
 impl Plugin for FrailityFx {
     const NAME: &'static str = "Fraility FX";
     const VENDOR: &'static str = "Fraility";
-    const URL: &'static str = "";
+    const URL: &'static str = "https://github.com/aable0/fraility";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 

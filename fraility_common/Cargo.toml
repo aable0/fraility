@@ -4,6 +4,7 @@ description = "nih-plug glue shared by Fraility Synth and Fraility FX: Wall Engi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 fraility_dsp.workspace = true

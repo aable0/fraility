@@ -4,6 +4,7 @@ description = "Shared Wall Engine DSP core for the Fraility plugins"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 

@@ -3,10 +3,19 @@
 xtask = "run --package xtask --release --"
 xtask-debug = "run --package xtask --"
 
-# Linux -> Windows 64-bit cross-compilation (Ableton Live).
-# Requires: `rustup target add x86_64-pc-windows-msvc` and the MSVC CRT + Windows
-# SDK splatted by `xwin --accept-license splat --output ~/.xwin`.
-# NOTE: the library paths below are absolute and specific to this machine.
+# Linux -> Windows 64-bit cross-compilation.
+# Requires `lld-link`, `rustup target add x86_64-pc-windows-msvc`, and the MSVC
+# CRT + Windows SDK from `xwin --accept-license splat --output ~/.xwin`.
+# The library paths are machine-specific, so they live in your own
+# `~/.cargo/config.toml` (cargo appends them to the flags below):
+#
+#   [target.x86_64-pc-windows-msvc]
+#   rustflags = [
+#       "-Lnative=/home/YOU/.xwin/crt/lib/x86_64",
+#       "-Lnative=/home/YOU/.xwin/sdk/lib/um/x86_64",
+#       "-Lnative=/home/YOU/.xwin/sdk/lib/ucrt/x86_64",
+#   ]
+#
 # No dependency builds C code for this target (`cargo tree -i cc` is empty), so
 # no CC/AR overrides are needed.
 # Build with CARGO_TARGET_DIR=target/windows so the Windows bundles don't
@@ -18,7 +27,4 @@ rustflags = [
     "-Ctarget-feature=+crt-static",
     # The MSVC static CRT references PDBs that aren't redistributed; silence LNK4099.
     "-Clink-arg=/ignore:4099",
-    "-Lnative=/home/able/.xwin/crt/lib/x86_64",
-    "-Lnative=/home/able/.xwin/sdk/lib/um/x86_64",
-    "-Lnative=/home/able/.xwin/sdk/lib/ucrt/x86_64",
 ]

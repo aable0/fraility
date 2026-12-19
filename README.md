@@ -7,8 +7,6 @@ Two audio plugins for walls of sound, drones and glitches, written in Rust. They
 
 Both come as VST3 and CLAP, for Linux and 64-bit Windows.
 
-> **Status:** version 0.2.0. Everything is built and tested automatically, but this version has not been used in a DAW yet.
-
 ## Signal path
 
 Source → Dirt 1 → Lush Reverb → Texture → Sculpt EQ → Dirt 2 → Chop Sequencer → Mix Pocket
@@ -45,7 +43,7 @@ cargo xtask bundle -p fraility_synth -p fraility_fx --release
 
 On Linux, copy the `.vst3` bundles to `~/.vst3/` and the `.clap` files to `~/.clap/`, then rescan plugins in your DAW.
 
-To build the Windows version from Linux you also need `lld-link`, the `x86_64-pc-windows-msvc` Rust target and the Microsoft libraries from [xwin](https://github.com/Jake-Shadle/xwin). The library paths in `.cargo/config.toml` are specific to one machine, so change them to yours.
+To build the Windows version from Linux you also need `lld-link`, the `x86_64-pc-windows-msvc` Rust target and the Microsoft libraries from [xwin](https://github.com/Jake-Shadle/xwin). The library paths go in your own `~/.cargo/config.toml`; the comment at the top of `.cargo/config.toml` shows the lines to add.
 
 ```sh
 # Windows: output in target/windows/bundled/
@@ -75,7 +73,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-[SPEC.md](SPEC.md) describes the design, and [PROGRESS.md](PROGRESS.md) lists the current state and known limits.
+[SPEC.md](SPEC.md) describes the design.
 
 ## License
 

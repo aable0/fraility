@@ -1,1 +1,20 @@
+# Build output: plugins, demo renders, Windows cross-build
 /target
+
+# Working notes kept locally, not part of the published repo
+/PROGRESS.md
+/docs/
+
+# Local tool settings
+/.claude/
+.vscode/
+.idea/
+
+# Editor and OS leftovers
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Stray audio renders outside target/
+*.wav
