@@ -1339,7 +1339,8 @@ mod fault_tests {
 
     /// Fingerprint of the output at Size 0.4 and above, running and frozen,
     /// pinned on the code before rooms, Shimmer and Play Over existed: these
-    /// sizes must sound exactly as they did.
+    /// sizes must sound as they did. The comparison allows the last-digit
+    /// differences between the `sin`/`exp` of different C libraries.
     fn fingerprint(size: f32, sway: f32) -> (f64, f64) {
         let p = ReverbParams {
             sway,
@@ -1369,7 +1370,11 @@ mod fault_tests {
         ];
         for (size, sway, want) in pinned {
             let got = fingerprint(size, sway);
-            assert_eq!(got, want, "size {size} sway {sway}");
+            let (energy, shape): (f64, f64) = want;
+            assert!(
+                (got.0 - energy).abs() <= 1e-6 * energy && (got.1 - shape).abs() <= 2e-5 * energy,
+                "size {size} sway {sway}: got {got:?}, want {want:?}"
+            );
         }
     }
 }

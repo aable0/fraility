@@ -9,7 +9,7 @@ I make background textures for songs: washed-out chords, drones that keep moving
 
 VST3 and CLAP, for Windows and Linux. There is no Mac build yet.
 
-<!-- screenshot goes here: assets/screenshot.png -->
+![Fraility Synth](assets/screenshot.png)
 
 ## Download and install
 
