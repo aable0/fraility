@@ -439,7 +439,11 @@ mod tests {
         slot_b.chop.slot = PatternSlot::B;
         slot_b.sculpt.mid_gain_db = 6.0;
         slot_b.sculpt.mid_freq_hz = 5_000.0;
-        vec![d, busy, slot_b]
+        // Sections switched off by their Mix: nothing in them may move.
+        let mut muted = d;
+        muted.dirt1.mix = 0.0;
+        muted.reverb.mix = 0.0;
+        vec![d, busy, slot_b, muted]
     }
 
     #[test]
@@ -485,7 +489,9 @@ mod tests {
                     if x.crush == 0.0 {
                         assert_eq!((x.digital_mode, y.crush), (y.digital_mode, 0.0));
                     }
-                    if y.drive == 0.0 {
+                    if x.mix <= 0.0 {
+                        assert_eq!(x, y, "a slot at Mix 0 does not move");
+                    } else if y.drive == 0.0 {
                         assert_eq!(x.analog_mode, y.analog_mode);
                     } else {
                         driving += 1;
