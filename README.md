@@ -7,7 +7,7 @@ I make background textures for songs: washed-out chords, drones that keep moving
 - **Fraility Synth** is an instrument. Play a chord and it turns into a wall.
 - **Fraility FX** is the same engine as an effect. Put it on a guitar, a vocal, a piano, anything.
 
-VST3 and CLAP, for Windows and Linux. There is no Mac build yet.
+VST3 and CLAP, for Windows and Linux.
 
 ![Fraility Synth](assets/screenshot.png)
 
@@ -27,8 +27,6 @@ Then rescan plugins in your DAW. You only need one format, so pick VST3 if you'r
 2. Hold a chord for a couple of seconds. Freeze catches it and it keeps moving on its own.
 3. Play something over it.
 4. Turn up Grain, or draw step levels in the sequencer, and hear how the movement changes.
-
-The thing I use most is a frozen chord with the sequencer moving it slowly. It makes a drone that never sits still.
 
 ## What's inside
 
