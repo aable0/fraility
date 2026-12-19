@@ -36,6 +36,7 @@ Source -> Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop Sequen
 - `test_util.rs`: helpers for unit tests only.
 
 `fraility_common`: nih-plug glue shared by both plugins.
+- `lib.rs`: `PROCESS_STATUS` (KeepAlive, so tails and the clock run on silent input) and the sidechain port helpers.
 - `wall.rs`: `WallParams`: every wall host param, the `ids` module, `engine_params()` (host values to `EngineParams`) and `targets()` (engine values to normalized host values, used by presets and Mutate).
 - `patterns.rs`: `PatternBank`: 4 patterns x 16 steps, one `AtomicU32` per step.
 - `ab.rs`: A/B compare: `Snapshot`, `AbStore`, `SNAPSHOT_VERSION`.
@@ -99,7 +100,7 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - `fraility_dsp/tests/no_alloc.rs` (no libtest harness): the engine, the synth's real-time methods and `FeedWriter::push` make zero heap allocations.
 - `fraility_common/tests/presets.rs`: every factory preset rendered through a fresh synth: no NaN, no clipping, no silence, loudness within 1.75 dB of the median, every pair distinct, Freeze presets lock the first chord.
 - Param-ID stability: `wall.rs` `param_ids_are_stable` (the exact wall set), the synth's `param_ids_are_unique_and_stable` and the FX's `defaults_and_ids` (plugin IDs present, no duplicates), and `targets_cover_every_param_and_match_the_defaults`.
-- Migration: `migrate.rs` tests (a 0.1.0 state, version 1 and 2 snapshots, new state untouched) and `old_state_migrates_through_filter_state` in each plugin. Saved-state fixtures under `tests/fixtures/` pin that saved projects keep loading.
+- Migration: `migrate.rs` tests (a 0.1.0 state, version 1 and 2 snapshots, new state untouched) and `old_state_migrates_through_filter_state` in each plugin. `STATE_010` in `migrate.rs` and the saved-state fixtures under `tests/fixtures/` pin that saved projects keep loading.
 - Editor: `fraility_common/tests/editor.rs` and `editor_fits_every_scale_and_reaches_every_param` in each plugin: every scale and forced window size fits, every param is on screen with a tooltip, controls, A/B, Mutate, Undo and preset menus work.
 - `fraility_dsp/examples/render_demos.rs` and `fraility_common/examples/render_presets.rs` write WAVs for listening; render_demos also checks for silence, clipping and clicks.
 
@@ -133,6 +134,6 @@ Also permanent: enum variant `#[id]` strings and order, `StepMode` codes, the `S
 - `1 Bar` and `2 Bars` are 4 and 8 quarter notes (`ChopRate::steps_per_beat`), whatever the time signature.
 - After a transport reset, the first Reverse or Smear step plays silence until the ring has audio.
 - Drift colours the wall after the reverb; it does not move the reverb's Tone.
-- On macOS the window scale stays at 100 % (the host owns the backing scale).
+- On macOS the window scale setting has no effect; the system scale is kept (`gui/scale.rs`).
 - A new window scale applies only when the editor is reopened.
 - nih-plug is pinned to one git revision in `Cargo.toml`; comments that cite its line numbers refer to that revision.

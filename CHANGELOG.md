@@ -1,10 +1,10 @@
 # Changelog
 
-All notable changes to Fraility Synth and Fraility FX. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+All notable changes to Fraility Synth and Fraility FX. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## [Unreleased]
 
-## 0.2.0 - 2026-12-19
+## [0.2.0] - 2026-12-19
 
 The first public release. VST3 and CLAP for Windows and Linux.
 
@@ -42,6 +42,6 @@ The first public release. VST3 and CLAP for Windows and Linux.
 - Stereo Offset no longer sounds hollow at partial Mix settings.
 - The dry signal, Drop steps and the sequencer stay in time with the processed wall.
 
-## 0.1.0 - 2026-12-12
+## [0.1.0]
 
-First version of both plugins, not published: synth source, Dirt, Lush Reverb with Freeze, Sculpt EQ, a 4-mode Chop Sequencer, Mix Pocket, A/B and Mutate.
+First version of both plugins, never published: synth source, Dirt, Lush Reverb with Freeze, Sculpt EQ, a 4-mode Chop Sequencer, Mix Pocket, A/B and Mutate.

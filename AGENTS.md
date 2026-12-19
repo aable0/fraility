@@ -31,7 +31,7 @@ Bundling several packages needs `-p` before each one.
 5. **IDs are permanent.** Never rename or remove a parameter `#[id]`, an enum variant `#[id]`, a persisted field key (`steps`, `ab`, `editor-state`, `ui-scale`), `CLAP_ID` or `VST3_CLASS_ID`. Renaming breaks users' saved projects and automation. The full list is in `ARCHITECTURE.md`.
 6. **Enums only grow at the end.** Never reorder or remove enum variants or `StepMode` codes. Saved A/B snapshots and pattern steps store them by position.
 7. **DSP lives only in `fraility_dsp`.** Never duplicate DSP between `fraility_synth` and `fraility_fx`; both plugins must keep compiling from the shared crate. It keeps the two plugins sounding the same.
-8. **Never regenerate saved-state fixtures.** Files under `tests/fixtures/` are real saved state from released versions. If a fixture test fails, the code broke old projects; fix the code, not the fixture.
+8. **Never regenerate saved-state fixtures.** Files under `tests/fixtures/` and the `STATE_010` constant in `migrate.rs` are saved state from released versions. If a test on them fails, the code broke old projects; fix the code, not the fixture.
 
 ## Recipes
 
@@ -46,7 +46,7 @@ Follow the code if a step here no longer matches it, and fix this file in the sa
 6. `fraility_common/src/gui/editor.rs`: add a control with a tooltip. The editor tests fail if any param is off screen or has no tooltip.
 7. Decide whether `audible.rs` (dimming) and `mutate.rs` should know about it.
 
-Synth-only or FX-only param: put it in the plugin's params struct in `lib.rs`, map it (`synth_params()` and `synth_targets()` in the synth, `engine_params()` in the FX), list it in the plugin's ID test, draw it in the plugin's `editor.rs`, and still add the `LEGACY_PARAMS` row (rows for params a plugin lacks are skipped).
+Synth-only or FX-only param: put it in the plugin's params struct in `lib.rs`, map it (`synth_params()` and `synth_targets()` in the synth, `engine_params()` in the FX), and list it in the plugin's ID test. Source controls are drawn in the plugin's `editor.rs`; a control that belongs in a wall panel goes through `EditorSpec` in `gui/editor.rs`, the way the FX passes `sc_amount` as `sidechain`. Steps 4 and 5 apply as well: add the `LEGACY_PARAMS` row (rows for params a plugin lacks are skipped) and bump `SNAPSHOT_VERSION`, since A/B snapshots hold every host param.
 
 **Append an enum variant (a dirt circuit, a noise bed, a chop rate)**
 1. `fraility_dsp/src/params.rs`: append the variant at the end, add it to `ALL`, handle it in the stage (`dirt.rs` or `texture/beds.rs`).
@@ -73,7 +73,7 @@ Synth-only or FX-only param: put it in the plugin's params struct in `lib.rs`, m
 1. A stage's latency must be constant (Dirt keeps its oversampler running at drive 0 for this reason). Expose it as `latency()`.
 2. `fraility_dsp/src/engine.rs`, `WallEngine::initialize`: add latency before the Chop Sequencer to `wall_latency`. That already feeds `chop.set_latency_offset` and the dry, drop, Sub and sidechain delays.
 3. If it sits between the reverb input and the sequencer, add it to `chop.set_input_lead` too, so the Ring tail gate stays aligned.
-4. Latency after the sequencer goes into `latency_samples()` directly.
+4. Latency at or after the sequencer is not covered here: the Mix Pocket, the master dry/wet and the Sub join after it and are aligned by `wall_latency` only. Ask for review.
 5. Update the pinned `assert_eq!(e.latency_samples(), 110)` test and the "about 2 ms" line in `README.md` if it changes.
 
 ## Workflow
@@ -87,7 +87,7 @@ Synth-only or FX-only param: put it in the plugin's params struct in `lib.rs`, m
 ## Releasing
 
 1. Bump `version` under `[workspace.package]` in `Cargo.toml`. Run `cargo check` so `Cargo.lock` follows, and commit both.
-2. In `CHANGELOG.md`, move the `Unreleased` entries into a new `X.Y.Z - YYYY-MM-DD` section.
+2. In `CHANGELOG.md`, move the `[Unreleased]` entries into a new `[X.Y.Z] - YYYY-MM-DD` section.
 3. Merge through a pull request, then tag `master`: `git tag vX.Y.Z && git push origin vX.Y.Z`. The tag must match the workspace version; the zip names come from the tag.
 4. `.github/workflows/release.yml` tests, builds Linux and Windows, and drafts a release with both zips (plugins, LICENSE, README, third-party licences).
 5. A human downloads both zips, tries them in a DAW and publishes the draft.
@@ -98,5 +98,5 @@ Synth-only or FX-only param: put it in the plugin's params struct in `lib.rs`, m
 ## Keep docs current
 
 - A change to structure (a crate, module, stage, data flow or test group) updates `ARCHITECTURE.md`.
-- A change users would notice adds a line under `Unreleased` in `CHANGELOG.md`.
+- A change users would notice adds a line under `[Unreleased]` in `CHANGELOG.md`.
 - `README.md` is written in the owner's voice. Change only facts there (counts, latency), not the wording.
