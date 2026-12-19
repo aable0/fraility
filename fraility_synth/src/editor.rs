@@ -1,5 +1,5 @@
 //! Stage 1A (Synth Source) panel and the synth's Drop Source switch, drawn
-//! into the shared *Frailty* editor from `fraility_common::gui`.
+//! into the shared editor from `fraility_common::gui`.
 
 use crate::FrailitySynthParams;
 use fraility_common::audible::audible;

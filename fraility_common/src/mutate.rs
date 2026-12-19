@@ -1,4 +1,4 @@
-//! Mutate: constrained, musical randomization (SPEC §4).
+//! Mutate: constrained, musical randomization.
 //!
 //! [`mutate`] is a pure function of the wall state, the options and a seed.
 //! `amount` scales every probability and nudge (0 = nothing moves, 0.5 = the

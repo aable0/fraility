@@ -1,4 +1,4 @@
-//! Procedural RGB chroma-noise grain over the panels (SPEC §5).
+//! Procedural RGB chroma-noise grain over the panels.
 //!
 //! Small noise textures are baked once per editor open (three dot densities
 //! × three shimmer frames), then tiled over each panel as one textured quad.

@@ -1,0 +1,111 @@
+# Builds the downloads. Push a tag like v0.2.0 and this makes a draft release
+# with one zip for Linux and one for Windows. "Run workflow" on the Actions
+# page builds the same zips without making a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # An older Ubuntu, so the plugins also load on older Linux systems.
+          - name: linux
+            os: ubuntu-22.04
+          - name: windows
+            os: windows-2022
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgl-dev libjack-jackd2-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev \
+            libxcursor-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      # .cargo/config.toml names lld-link for cross-building from Linux.
+      # On Windows itself the normal MSVC linker is used.
+      - name: Use the MSVC linker
+        if: runner.os == 'Windows'
+        run: sed -i '/^linker = "lld-link"/d' .cargo/config.toml
+
+      - name: Test
+        if: runner.os == 'Linux'
+        run: cargo test --workspace
+
+      - name: Build the plugins
+        run: cargo xtask bundle -p fraility_synth -p fraility_fx --release
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bundles-${{ matrix.name }}
+          path: target/bundled/
+          if-no-files-found: error
+
+  package:
+    name: Package
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: List third-party licences
+        run: cargo about generate packaging/licenses.hbs -o THIRD-PARTY-LICENSES.html
+
+      - name: Make the zips
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="dev-${GITHUB_SHA::7}"
+          fi
+          for os in linux windows; do
+            dir="Fraility-$version-$os"
+            mkdir "$dir"
+            cp -r "dist/bundles-$os/." "$dir/"
+            cp LICENSE README.md THIRD-PARTY-LICENSES.html "$dir/"
+            zip -r "$dir.zip" "$dir"
+            unzip -l "$dir.zip"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-zips
+          path: Fraility-*.zip
+          if-no-files-found: error
+
+      - name: Draft the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Fraility ${GITHUB_REF_NAME#v}" --generate-notes Fraility-*.zip

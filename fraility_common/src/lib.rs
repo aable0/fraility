@@ -6,7 +6,7 @@
 //! - [`ab`]: A/B State Compare
 //! - [`mutate`]: constrained randomization
 //! - [`migrate`]: loading state saved by older versions
-//! - [`gui`]: the shared *Frailty* egui editor, widgets and param store
+//! - [`gui`]: the shared egui editor, widgets and param store
 //!
 //! The DSP itself lives in the dependency-free `fraility_dsp` crate.
 

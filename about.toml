@@ -1,0 +1,32 @@
+# Settings for `cargo about`, which writes the third-party licence list that
+# ships inside the release zips (see .github/workflows/release.yml).
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "ISC",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "BlueOak-1.0.0",
+    "Unlicense",
+    "BSL-1.0",
+    "GPL-3.0-or-later",
+]
+# Only what ends up inside the plugins on the two release platforms.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# vst3-sys declares its licence as "GPLv3", which is not a valid SPDX id.
+# Its license.md says version 3 or any later version.
+[vst3-sys.clarify]
+license = "GPL-3.0-or-later"
+
+[[vst3-sys.clarify.files]]
+path = "license.md"
+checksum = "1be76dd654024ee690864bea328622e912847461671cee0533ddf9a2cab4a31d"

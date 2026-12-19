@@ -1,4 +1,4 @@
-//! The *Frailty* egui editor shared by both plugins (SPEC §5).
+//! The egui editor shared by both plugins.
 //!
 //! - [`theme`]: palette and global style
 //! - [`widgets`]: knob, segmented switch, toggle, buttons, GR meter

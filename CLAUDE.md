@@ -1,6 +1,6 @@
 # Project Rules: fraility 
 
-Read `@SPEC.md` for the full DSP architecture, parameter list, and Frailty-inspired UI specification.
+Read `@SPEC.md` for the full DSP architecture, parameter list, and UI specification. It is a local working file (git-ignored).
 
 ## Workspace Layout
 - `fraility_dsp`: Shared DSP core, the 7 stages after the source (Dirt 1, Lush Reverb, Texture, Sculpt EQ, Dirt 2, Chop Sequencer, Mix Pocket), plus the synth source (`synth` module). Dependency-free and host-agnostic.

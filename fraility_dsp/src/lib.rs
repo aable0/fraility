@@ -1,7 +1,7 @@
 //! Shared "Wall Engine" DSP core for Fraility Synth and Fraility FX.
 //!
 //! Fixed chain: `Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop
-//! Sequencer -> Mix Pocket` (see `SPEC.md` §3). The crate is host-agnostic: plugins map
+//! Sequencer -> Mix Pocket`. The crate is host-agnostic: plugins map
 //! their parameters onto [`EngineParams`] and their host transport onto
 //! [`Transport`] once per block.
 //!

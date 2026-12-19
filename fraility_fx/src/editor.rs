@@ -1,5 +1,5 @@
 //! Stage 1B (Audio Input) panel and the FX's fixed Drop Source readout,
-//! drawn into the shared *Frailty* editor from `fraility_common::gui`.
+//! drawn into the shared editor from `fraility_common::gui`.
 
 use crate::FrailityFxParams;
 use fraility_common::gui::theme::{AMBER, CYAN, RAILING, RAILING_DIM};

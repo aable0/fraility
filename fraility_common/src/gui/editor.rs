@@ -1,4 +1,4 @@
-//! The shared single-screen *Frailty* editor.
+//! The shared single-screen editor.
 //!
 //! Layout (base size in points; the window scale multiplies it):
 //! - **Top bar:** title, factory presets, A|B, Copy, Undo, window size;

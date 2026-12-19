@@ -1,4 +1,4 @@
-//! The *Frailty* palette (SPEC §5) and the global egui style.
+//! The colour palette and the global egui style.
 //!
 //! Text never sits on the sage or concrete fields directly (railing white
 //! there is only 3.5:1): every caption, value and label is printed on a
