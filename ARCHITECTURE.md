@@ -96,11 +96,14 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 
 ## Tests
 
+`.github/workflows/ci.yml` runs formatting, clippy and all tests on Linux for every push and pull request, plus a compile check on Windows.
+
 - Unit tests sit in each module (`#[cfg(test)]`), plus `fraility_dsp/src/texture/tests.rs`. They pin DSP behaviour: bit-exact bypasses, latency alignment, reset equals fresh, no runaway feedback.
 - `fraility_dsp/tests/no_alloc.rs` (no libtest harness): the engine, the synth's real-time methods and `FeedWriter::push` make zero heap allocations.
 - `fraility_common/tests/presets.rs`: every factory preset rendered through a fresh synth: no NaN, no clipping, no silence, loudness within 1.75 dB of the median, every pair distinct, Freeze presets lock the first chord.
 - Param-ID stability: `wall.rs` `param_ids_are_stable` (the exact wall set), the synth's `param_ids_are_unique_and_stable` and the FX's `defaults_and_ids` (plugin IDs present, no duplicates), and `targets_cover_every_param_and_match_the_defaults`.
 - Migration: `migrate.rs` tests (a 0.1.0 state, version 1 and 2 snapshots, new state untouched) and `old_state_migrates_through_filter_state` in each plugin. `STATE_010` in `migrate.rs` and the saved-state fixtures under `tests/fixtures/` pin that saved projects keep loading.
+- Saved projects: `tests/saved_state.rs` in each plugin loads `tests/fixtures/state-0.2.0.json` through the plugin's own state filter and compares every parameter, step and A/B slot with `expected-0.2.0.json`. The checker is shared in `fraility_common/tests/support/saved_state.rs`. The fixtures were generated from the 0.2.0 code; they are never edited, and each release adds a new pair.
 - Editor: `fraility_common/tests/editor.rs` and `editor_fits_every_scale_and_reaches_every_param` in each plugin: every scale and forced window size fits, every param is on screen with a tooltip, controls, A/B, Mutate, Undo and preset menus work.
 - `fraility_dsp/examples/render_demos.rs` and `fraility_common/examples/render_presets.rs` write WAVs for listening; render_demos also checks for silence, clipping and clicks.
 
