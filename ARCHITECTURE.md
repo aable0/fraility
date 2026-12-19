@@ -96,7 +96,7 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 
 ## Tests
 
-`.github/workflows/ci.yml` runs formatting, clippy and all tests on Linux for every push and pull request, plus a compile check on Windows.
+`.github/workflows/ci.yml` runs formatting, clippy and all tests on Linux for every pull request and every push to `master`, plus a compile check on Windows.
 
 - Unit tests sit in each module (`#[cfg(test)]`), plus `fraility_dsp/src/texture/tests.rs`. They pin DSP behaviour: bit-exact bypasses, latency alignment, reset equals fresh, no runaway feedback.
 - `fraility_dsp/tests/no_alloc.rs` (no libtest harness): the engine, the synth's real-time methods and `FeedWriter::push` make zero heap allocations.

@@ -19,7 +19,7 @@ cargo run -p fraility_synth --features standalone -- --backend dummy   # editor 
 
 Bundling several packages needs `-p` before each one.
 
-**Definition of done.** CI runs these on every push and pull request, and all three must pass:
+**Definition of done.** CI runs these on every pull request and every push to `master`, and all three must pass:
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 
 ## Hard rules
