@@ -712,9 +712,7 @@ impl Sub {
     /// Picks the frequency and amplitude targets from the voices (after a
     /// frame was rendered).
     fn follow(&mut self, voices: &[Voice; MAX_VOICES], octave: i32, bend: f32) {
-        let held = |v: &&Voice| {
-            !v.is_free() && (v.stealing || v.env.stage != Stage::Release)
-        };
+        let held = |v: &&Voice| !v.is_free() && (v.stealing || v.env.stage != Stage::Release);
         let note_of = |v: &Voice| {
             if v.stealing {
                 v.pending.map(|(n, _, _)| n).or(v.note)
@@ -735,9 +733,9 @@ impl Sub {
             .fold(0.0, f32::max);
         if let Some(n) = lowest {
             let (lo, hi) = OCTAVE_RANGE;
-            let mut hz =
-                440.0 * ((f32::from(n) - 69.0) / 12.0 + octave.clamp(lo, hi) as f32 - 1.0).exp2()
-                    * bend;
+            let mut hz = 440.0
+                * ((f32::from(n) - 69.0) / 12.0 + octave.clamp(lo, hi) as f32 - 1.0).exp2()
+                * bend;
             while hz < SUB_MIN_HZ {
                 hz *= 2.0;
             }
@@ -752,7 +750,8 @@ impl Sub {
     fn render(&mut self, out: &mut [f32], inv_sr: f32) {
         for o in out.iter_mut() {
             let level = self.level.tick();
-            self.amp = flush_denormal(self.amp_target + self.amp_coeff * (self.amp - self.amp_target));
+            self.amp =
+                flush_denormal(self.amp_target + self.amp_coeff * (self.amp - self.amp_target));
             self.log_f = self.target + self.glide * (self.log_f - self.target);
             let dt = (self.log_f.exp2() * inv_sr).min(0.45);
             self.phase = wrap(self.phase + dt);
@@ -1325,7 +1324,9 @@ mod tests {
 
     /// Frequency (Hz) from the zero crossings of `y`.
     fn freq(y: &[f32]) -> f32 {
-        let ups: Vec<usize> = (1..y.len()).filter(|&i| y[i - 1] < 0.0 && y[i] >= 0.0).collect();
+        let ups: Vec<usize> = (1..y.len())
+            .filter(|&i| y[i - 1] < 0.0 && y[i] >= 0.0)
+            .collect();
         let (a, b) = (ups[0], ups[ups.len() - 1]);
         (ups.len() - 1) as f32 * SR / (b - a) as f32
     }
@@ -1462,7 +1463,13 @@ mod tests {
             s.mix_into(&mut l, &mut r);
             let tap = s.drop_tap(DropSource::DrySynth, 512);
             let beats = (k * 512) as f64 * 2.0 / SR as f64;
-            e.process_block(&mut l, &mut r, Some(tap), &ep, &Transport::playing_at(120.0, beats));
+            e.process_block(
+                &mut l,
+                &mut r,
+                Some(tap),
+                &ep,
+                &Transport::playing_at(120.0, beats),
+            );
             out.extend_from_slice(&l);
         }
         rms(&out[2 * SR as usize..])

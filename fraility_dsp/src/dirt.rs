@@ -962,15 +962,26 @@ mod fault_tests {
         assert!(oct[1] > oct[0] + 3.0, "octave fuzz: {oct:?}");
         let fold = profile(AnalogMode::Wavefold, 1.0);
         let upper: f32 = fold.iter().skip(2).map(|v| 10.0_f32.powf(v / 10.0)).sum();
-        assert!(upper > 10.0_f32.powf(fold[0] / 10.0), "wavefold at 100 %: {fold:?}");
+        assert!(
+            upper > 10.0_f32.powf(fold[0] / 10.0),
+            "wavefold at 100 %: {fold:?}"
+        );
         for drive in [0.5, 1.0] {
             let all: Vec<Vec<f32>> = ANALOG.iter().map(|m| profile(*m, drive)).collect();
             for (i, a) in all.iter().enumerate() {
                 for (j, b) in all.iter().enumerate().skip(i + 1) {
-                    let d = (a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / 8.0)
-                        .sqrt();
-                    eprintln!("drive {drive}: {:?} vs {:?}: {d:.1} dB", ANALOG[i], ANALOG[j]);
-                    assert!(d > 3.0, "{:?} vs {:?} at {drive}: {d:.1} dB", ANALOG[i], ANALOG[j]);
+                    let d =
+                        (a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / 8.0).sqrt();
+                    eprintln!(
+                        "drive {drive}: {:?} vs {:?}: {d:.1} dB",
+                        ANALOG[i], ANALOG[j]
+                    );
+                    assert!(
+                        d > 3.0,
+                        "{:?} vs {:?} at {drive}: {d:.1} dB",
+                        ANALOG[i],
+                        ANALOG[j]
+                    );
                 }
             }
         }

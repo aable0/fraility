@@ -641,7 +641,11 @@ fn undo_stays_in_its_ab_slot() {
     let mut ui = rig.ui();
     h.click(undo, &mut ui);
     drop(ui);
-    assert_eq!(rig.params.wall.patterns.bits(), mutated, "B keeps its state");
+    assert_eq!(
+        rig.params.wall.patterns.bits(),
+        mutated,
+        "B keeps its state"
+    );
     assert!(rig.recorder.take().is_empty(), "nothing to undo in B");
     assert_eq!(rig.state.history.len(), 1);
 
@@ -649,7 +653,11 @@ fn undo_stays_in_its_ab_slot() {
     h.click(a_cell, &mut ui);
     h.click(undo, &mut ui);
     drop(ui);
-    assert_eq!(rig.params.wall.patterns.bits(), before, "A undoes its Mutate");
+    assert_eq!(
+        rig.params.wall.patterns.bits(),
+        before,
+        "A undoes its Mutate"
+    );
     assert!(rig.state.history.is_empty());
 }
 
@@ -694,7 +702,11 @@ fn closing_mid_drag_ends_the_gesture_once() {
 
     // An ordinary drag still begins and ends once.
     let mut ui = rig.ui();
-    h.drag(PointerButton::Primary, &vertical_path(drive, -6.0, 3), &mut ui);
+    h.drag(
+        PointerButton::Primary,
+        &vertical_path(drive, -6.0, 3),
+        &mut ui,
+    );
     drop(ui);
     let log = rig.recorder.take();
     assert_eq!(ends(&log), 1);

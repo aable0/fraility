@@ -129,12 +129,22 @@ mod tests {
         assert_eq!(h.last_label(AbSlot::B), Some("MUTATE B"));
 
         let wall_only = |id: &str| id != "in_gain";
-        assert_eq!(h.undo(AbSlot::B, &store, wall_only).as_deref(), Some("MUTATE B"));
+        assert_eq!(
+            h.undo(AbSlot::B, &store, wall_only).as_deref(),
+            Some("MUTATE B")
+        );
         assert_eq!(store.get("d1_drive"), 0.1);
         assert_eq!(store.get("in_gain"), 0.9, "the user's gain stays");
-        assert_eq!(h.undo(AbSlot::B, &store, wall_only), None, "A's entry is not B's");
+        assert_eq!(
+            h.undo(AbSlot::B, &store, wall_only),
+            None,
+            "A's entry is not B's"
+        );
         assert_eq!(store.get("d1_drive"), 0.1);
-        assert_eq!(h.undo(AbSlot::A, &store, wall_only).as_deref(), Some("PRESET A"));
+        assert_eq!(
+            h.undo(AbSlot::A, &store, wall_only).as_deref(),
+            Some("PRESET A")
+        );
         assert_eq!(store.get("d1_drive"), 0.3);
         assert_eq!(store.get("in_gain"), 0.9);
         assert!(h.is_empty());

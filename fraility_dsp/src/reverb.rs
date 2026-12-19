@@ -213,7 +213,11 @@ impl Shifter {
             phase -= 1.0;
         }
         self.phase = phase;
-        let p2 = if phase >= 0.5 { phase - 0.5 } else { phase + 0.5 };
+        let p2 = if phase >= 0.5 {
+            phase - 0.5
+        } else {
+            phase + 0.5
+        };
         let (s1, s2) = ((PI * phase).sin(), (PI * p2).sin());
         let (g1, g2) = (s1 * s1, s2 * s2);
         let (d1, d2) = (c.window * (1.0 - phase), c.window * (1.0 - p2));
@@ -534,9 +538,7 @@ impl LushReverb {
     /// Hosts re-initialize on every activation: at an unchanged sample rate
     /// the lines are kept and this is a `reset()`, so a locked tank survives.
     pub fn initialize(&mut self, sample_rate: f32) {
-        if sample_rate == self.sample_rate
-            && self.tanks[0].lines.iter().all(|l| l.capacity() > 4)
-        {
+        if sample_rate == self.sample_rate && self.tanks[0].lines.iter().all(|l| l.capacity() > 4) {
             self.reset();
             return;
         }
@@ -755,7 +757,11 @@ impl LushReverb {
         let step = self.room_step;
         let mut moved = false;
         for ap in self.diffusers.iter_mut().flatten() {
-            moved |= slew(&mut ap.delay, ap.base * scale, step * ap.base / self.base[N - 1]);
+            moved |= slew(
+                &mut ap.delay,
+                ap.base * scale,
+                step * ap.base / self.base[N - 1],
+            );
         }
         let b_on = self.b_on;
         for (i, tank) in self.tanks.iter_mut().enumerate() {
@@ -830,7 +836,11 @@ impl LushReverb {
             let b = &mut self.tanks[1];
             self.room_quiet = false;
             b.snap(&self.base, room_scale(self.size.value()));
-            b.update_gains(rt60_for_size(self.size.value()), self.sample_rate, self.damp_coeff);
+            b.update_gains(
+                rt60_for_size(self.size.value()),
+                self.sample_rate,
+                self.damp_coeff,
+            );
         }
 
         let ctl = TickCtl {
@@ -1403,7 +1413,11 @@ mod layer_tests {
 
     /// Processes `src` (mono, both channels) in 64-sample blocks, calling
     /// `each` with the block index first. Returns the left output.
-    fn process(r: &mut LushReverb, src: &[f32], mut each: impl FnMut(&mut LushReverb, usize)) -> Vec<f32> {
+    fn process(
+        r: &mut LushReverb,
+        src: &[f32],
+        mut each: impl FnMut(&mut LushReverb, usize),
+    ) -> Vec<f32> {
         let (mut l, mut rr) = (src.to_vec(), src.to_vec());
         for (i, (cl, cr)) in l.chunks_mut(64).zip(rr.chunks_mut(64)).enumerate() {
             each(r, i);
@@ -1419,7 +1433,11 @@ mod layer_tests {
     /// Three sines (A2 E3 A3), 0.3 peak each.
     fn chord(s: f32) -> Vec<f32> {
         let n = (s * SR) as usize;
-        let (a, b, c) = (sine(110.0, 0.3, n), sine(164.8, 0.3, n), sine(220.0, 0.3, n));
+        let (a, b, c) = (
+            sine(110.0, 0.3, n),
+            sine(164.8, 0.3, n),
+            sine(220.0, 0.3, n),
+        );
         (0..n).map(|i| a[i] + b[i] + c[i]).collect()
     }
 
@@ -1456,7 +1474,12 @@ mod layer_tests {
         x[0] = 1.0;
         let y = process(&mut r, &x, |_, _| {});
         let peak = y.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-        let first = y.iter().skip(1).position(|v| v.abs() > 0.01 * peak).unwrap_or(0) + 1;
+        let first = y
+            .iter()
+            .skip(1)
+            .position(|v| v.abs() > 0.01 * peak)
+            .unwrap_or(0)
+            + 1;
         first as f32 * 1000.0 / SR
     }
 
@@ -1497,7 +1520,10 @@ mod layer_tests {
             let mut r = reverb(params(size));
             max_d2(&process(&mut r, &src, |_, _| {})[24_000..])
         };
-        let reference = [0.0, 0.1, 0.2, 0.3, 0.5].map(still).iter().fold(0.0, |m: f32, v| m.max(*v));
+        let reference = [0.0, 0.1, 0.2, 0.3, 0.5]
+            .map(still)
+            .iter()
+            .fold(0.0, |m: f32, v| m.max(*v));
         let mut r = reverb(params(0.0));
         let blocks = src.len() / 64;
         let y = process(&mut r, &src, |r, i| {
@@ -1610,7 +1636,10 @@ mod layer_tests {
         let start = rms(&process(&mut r, &silence(1.0), |_, _| {}));
         process(&mut r, &silence(18.0), |_, _| {});
         let end = rms(&process(&mut r, &silence(1.0), |_, _| {}));
-        eprintln!("wet over input {level:.1} dB, tank peak {}, tail {start} -> {end}", r.tank_peak);
+        eprintln!(
+            "wet over input {level:.1} dB, tank peak {}, tail {start} -> {end}",
+            r.tank_peak
+        );
         assert!(r.tank_peak < TANK_KNEE, "tank peak {}", r.tank_peak);
         assert!(level < 6.0, "{level:.1} dB");
         assert!(end < start, "tail grew: {start} -> {end}");
@@ -1624,7 +1653,12 @@ mod layer_tests {
     /// checked by a probe).
     #[test]
     fn bright_still_shimmer_tail_decays() {
-        for (sr, size) in [(44_100.0, 0.85), (44_100.0, 1.0), (48_000.0, 1.0), (96_000.0, 1.0)] {
+        for (sr, size) in [
+            (44_100.0, 0.85),
+            (44_100.0, 1.0),
+            (48_000.0, 1.0),
+            (96_000.0, 1.0),
+        ] {
             let p = ReverbParams {
                 tone: 1.0,
                 sway: 0.0,
@@ -1713,7 +1747,11 @@ mod layer_tests {
             let melody = sine(659.3, 0.4, (3.0 * SR) as usize);
             let y = process(&mut r, &melody, |_, _| {});
             let tail = &y[(2.0 * SR) as usize..];
-            (tone_db(tail, 659.3), tone_db(tail, 110.0), r.live_layer_running())
+            (
+                tone_db(tail, 659.3),
+                tone_db(tail, 110.0),
+                r.live_layer_running(),
+            )
         };
         let (off, on) = (tones(false), tones(true));
         eprintln!("(new note, frozen chord, layer running): off {off:?}, on {on:?}");

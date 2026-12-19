@@ -343,7 +343,10 @@ mod tests {
             context: recorder.clone(),
         });
         let log = recorder.take();
-        assert!(matches!(log.as_slice(), [Gesture::End(n)] if n == "Drive"), "{log:?}");
+        assert!(
+            matches!(log.as_slice(), [Gesture::End(n)] if n == "Drive"),
+            "{log:?}"
+        );
         assert!(!scale.gesture_closed(drive.as_ptr()), "already ended");
     }
 
