@@ -365,7 +365,13 @@ fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
     // The kick track: sidechain now, heard `lat` samples later (PDC).
     let lat = engine.latency_samples() as usize;
     let kick_track: Vec<f32> = (0..n)
-        .map(|i| if clip.extra.kick { kick(i as f32 / SR) } else { 0.0 })
+        .map(|i| {
+            if clip.extra.kick {
+                kick(i as f32 / SR)
+            } else {
+                0.0
+            }
+        })
         .collect();
     let mut pos = 0;
     let mut on: Option<[u8; 5]> = None;

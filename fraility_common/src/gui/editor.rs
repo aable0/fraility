@@ -666,10 +666,9 @@ fn top_bar(
                 .clicked()
             {
                 let restores = undoable_ids(spec);
-                if let Some(label) =
-                    state
-                        .history
-                        .undo(active, &store(), |id| restores.contains(&id))
+                if let Some(label) = state
+                    .history
+                    .undo(active, &store(), |id| restores.contains(&id))
                 {
                     state.notice = format!("UNDID {label}");
                     state.preset = None;
@@ -867,13 +866,11 @@ fn menus(
             }
             if let Some(p) = chosen.and_then(|i| FACTORY.get(i)) {
                 let s = store();
-                state
-                    .history
-                    .record(
-                        &format!("PRESET {}", p.name.to_uppercase()),
-                        wall.ab.active(),
-                        &s,
-                    );
+                state.history.record(
+                    &format!("PRESET {}", p.name.to_uppercase()),
+                    wall.ab.active(),
+                    &s,
+                );
                 let extra = (spec.preset_extra)(&(p.voicing)());
                 load_preset(p, wall, &s, &extra);
                 state.preset = Some(p.name);
@@ -905,13 +902,11 @@ fn menus(
             }
             if let Some(p) = chosen.and_then(|i| PATTERN_PRESETS.get(i)) {
                 let s = store();
-                state
-                    .history
-                    .record(
-                        &format!("PATTERN {}", p.name.to_uppercase()),
-                        wall.ab.active(),
-                        &s,
-                    );
+                state.history.record(
+                    &format!("PATTERN {}", p.name.to_uppercase()),
+                    wall.ab.active(),
+                    &s,
+                );
                 s.patterns().set_pattern(wall.active_slot(), &p.steps);
                 state.notice = format!("PATTERN {}", p.name.to_uppercase());
                 state.menu = None;

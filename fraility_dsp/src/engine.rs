@@ -418,8 +418,7 @@ impl WallEngine {
         self.chop
             .process_block_levels(left, right, src_l, src_r, levels);
         self.pocket.process_stereo(left, right);
-        self.sidechain
-            .process(left, right, inputs.sidechain, start);
+        self.sidechain.process(left, right, inputs.sidechain, start);
 
         // Master dry/wet (FX Stage 1B), after Mix Pocket's stereo stage so 0 %
         // is the clean input, and before the limiter so the ceiling holds.
@@ -502,7 +501,16 @@ mod tests {
         params: &EngineParams,
         block: usize,
     ) {
-        run_with(e, left, right, tap, None, None, params, &mut std::iter::repeat(block));
+        run_with(
+            e,
+            left,
+            right,
+            tap,
+            None,
+            None,
+            params,
+            &mut std::iter::repeat(block),
+        );
     }
 
     /// [`run`] with a sub bus and a sidechain, in host blocks from `blocks`.
@@ -645,9 +653,27 @@ mod tests {
         let (sub_a, sub_b) = sub.split_at(half);
         let (sc_a, sc_b) = sc.split_at(half);
         let blocks = &mut std::iter::repeat(512);
-        run_with(&mut e, &mut l[..half], &mut r[..half], None, Some(sub_a), Some((sc_a, sc_a)), &p, blocks);
+        run_with(
+            &mut e,
+            &mut l[..half],
+            &mut r[..half],
+            None,
+            Some(sub_a),
+            Some((sc_a, sc_a)),
+            &p,
+            blocks,
+        );
         p.reverb.freeze = true;
-        run_with(&mut e, &mut l[half..], &mut r[half..], None, Some(sub_b), Some((sc_b, sc_b)), &p, blocks);
+        run_with(
+            &mut e,
+            &mut l[half..],
+            &mut r[half..],
+            None,
+            Some(sub_b),
+            Some((sc_b, sc_b)),
+            &p,
+            blocks,
+        );
         assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
         assert!(peak(&l).max(peak(&r)) <= ceiling());
         assert_eq!(e.limiter_clamp_hits(), 0);
@@ -1134,16 +1160,39 @@ mod tests {
         // The sub and the sidechain (pulses) ride along.
         let sub = sine(55.0, 0.3, n);
         let sc: Vec<f32> = (0..n)
-            .map(|i| if (i / 6_000) % 2 == 0 { noise.next() } else { 0.0 })
+            .map(|i| {
+                if (i / 6_000) % 2 == 0 {
+                    noise.next()
+                } else {
+                    0.0
+                }
+            })
             .collect();
-        let side = |e: &mut WallEngine, l: &mut [f32], r: &mut [f32], blocks: &mut dyn Iterator<Item = usize>| {
-            run_with(e, l, r, Some((&tap, &tap)), Some(&sub), Some((&sc, &sc)), &p, blocks);
+        let side = |e: &mut WallEngine,
+                    l: &mut [f32],
+                    r: &mut [f32],
+                    blocks: &mut dyn Iterator<Item = usize>| {
+            run_with(
+                e,
+                l,
+                r,
+                Some((&tap, &tap)),
+                Some(&sub),
+                Some((&sc, &sc)),
+                &p,
+                blocks,
+            );
         };
 
         // One host block larger than the engine's max_block, then random sizes.
         let mut reference = (src_l.clone(), src_r.clone());
         let mut e = engine(512);
-        side(&mut e, &mut reference.0, &mut reference.1, &mut std::iter::repeat(n));
+        side(
+            &mut e,
+            &mut reference.0,
+            &mut reference.1,
+            &mut std::iter::repeat(n),
+        );
 
         let mut e = engine(512);
         let (mut l, mut r) = (src_l.clone(), src_r.clone());
@@ -1271,7 +1320,16 @@ mod tests {
         let mut used = engine(512);
         let (mut l, mut r) = (src_l[..9_000].to_vec(), src_r[..9_000].to_vec());
         let blocks = &mut std::iter::repeat(300);
-        run_with(&mut used, &mut l, &mut r, None, Some(&sub), Some((&sc, &sc)), &p, blocks);
+        run_with(
+            &mut used,
+            &mut l,
+            &mut r,
+            None,
+            Some(&sub),
+            Some((&sc, &sc)),
+            &p,
+            blocks,
+        );
         used.reset();
         let used_out = from_step_one(&mut used);
         let fresh_out = from_step_one(&mut engine(512));
@@ -1471,7 +1529,11 @@ mod tests {
             let k = 4 * 6_000 + lat + 600;
             let seg = &l[k..k + 4_800];
             let src = &sub[k - lat..k - lat + 4_800];
-            let err = seg.iter().zip(src).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            let err = seg
+                .iter()
+                .zip(src)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
             assert!(err < 1e-4, "{tail:?}: {err}");
         }
     }
@@ -1545,13 +1607,22 @@ mod tests {
             .collect();
         let (dry_l, dry_r) = with_sidechain((&l, &r), None, 1.0);
         let silent = vec![0.0; n];
-        assert_eq!(with_sidechain((&l, &r), Some((&silent, &silent)), 1.0), (dry_l.clone(), dry_r.clone()));
-        assert_eq!(with_sidechain((&l, &r), Some((&kick, &kick)), 0.0), (dry_l.clone(), dry_r.clone()));
+        assert_eq!(
+            with_sidechain((&l, &r), Some((&silent, &silent)), 1.0),
+            (dry_l.clone(), dry_r.clone())
+        );
+        assert_eq!(
+            with_sidechain((&l, &r), Some((&kick, &kick)), 0.0),
+            (dry_l.clone(), dry_r.clone())
+        );
 
         let (wl, wr) = with_sidechain((&l, &r), Some((&kick, &kick)), 1.0);
         let lat = engine(512).latency_samples() as usize;
         let mid_side = |l: &[f32], r: &[f32]| -> (Vec<f32>, Vec<f32>) {
-            l.iter().zip(r).map(|(a, b)| (0.5 * (a + b), 0.5 * (a - b))).unzip()
+            l.iter()
+                .zip(r)
+                .map(|(a, b)| (0.5 * (a + b), 0.5 * (a - b)))
+                .unzip()
         };
         let (mid, side) = mid_side(&wl, &wr);
         let (dry_mid, dry_side) = mid_side(&dry_l, &dry_r);
@@ -1591,15 +1662,35 @@ mod tests {
         let sub: Vec<f32> = sine(70.0, 0.3, n)
             .into_iter()
             .enumerate()
-            .map(|(i, v)| if (12_000..30_000).contains(&i) || i < 500 { 0.0 } else { v })
+            .map(|(i, v)| {
+                if (12_000..30_000).contains(&i) || i < 500 {
+                    0.0
+                } else {
+                    v
+                }
+            })
             .collect();
         let mut e = engine(512);
         let lat = e.latency_samples() as usize;
         let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
         let blocks = &mut [37, 512, 100, 700].into_iter().cycle();
-        run_with(&mut e, &mut l, &mut r, None, Some(&sub), None, &EngineParams::neutral(), blocks);
+        run_with(
+            &mut e,
+            &mut l,
+            &mut r,
+            None,
+            Some(&sub),
+            None,
+            &EngineParams::neutral(),
+            blocks,
+        );
         for i in lat..n {
-            assert!((l[i] - sub[i - lat]).abs() < 1e-6, "at {i}: {} vs {}", l[i], sub[i - lat]);
+            assert!(
+                (l[i] - sub[i - lat]).abs() < 1e-6,
+                "at {i}: {} vs {}",
+                l[i],
+                sub[i - lat]
+            );
         }
     }
 }

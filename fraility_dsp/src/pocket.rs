@@ -461,8 +461,14 @@ impl SidechainPocket {
             if sc.is_some() {
                 let [dl, dr] = &mut self.delay;
                 for i in 0..left.len() {
-                    dl.push(sanitize(sl.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT));
-                    dr.push(sanitize(sr.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT));
+                    dl.push(sanitize(
+                        sl.get(offset + i).copied().unwrap_or(0.0),
+                        INPUT_LIMIT,
+                    ));
+                    dr.push(sanitize(
+                        sr.get(offset + i).copied().unwrap_or(0.0),
+                        INPUT_LIMIT,
+                    ));
                 }
             }
             return;
@@ -470,8 +476,14 @@ impl SidechainPocket {
         for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
             let amount = self.amount.tick();
             let [dl, dr] = &mut self.delay;
-            dl.push(sanitize(sl.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT));
-            dr.push(sanitize(sr.get(offset + i).copied().unwrap_or(0.0), INPUT_LIMIT));
+            dl.push(sanitize(
+                sl.get(offset + i).copied().unwrap_or(0.0),
+                INPUT_LIMIT,
+            ));
+            dr.push(sanitize(
+                sr.get(offset + i).copied().unwrap_or(0.0),
+                INPUT_LIMIT,
+            ));
             let rect = dl.tap(self.lead).abs().max(dr.tap(self.lead).abs());
             // Instant peak, short release: the level, ripple-free enough.
             self.env = if rect >= self.env {
