@@ -32,6 +32,7 @@ Bundling several packages needs `-p` before each one.
 6. **Enums only grow at the end.** Never reorder or remove enum variants or `StepMode` codes. Saved A/B snapshots and pattern steps store them by position.
 7. **DSP lives only in `fraility_dsp`.** Never duplicate DSP between `fraility_synth` and `fraility_fx`; both plugins must keep compiling from the shared crate. It keeps the two plugins sounding the same.
 8. **Never regenerate saved-state fixtures.** Files under `tests/fixtures/` and the `STATE_010` constant in `migrate.rs` are saved state from released versions. If a test on them fails, the code broke old projects; fix the code, not the fixture.
+9. **The repository is public.** Anyone can read what is pushed, and it stays in the history: files, commit messages, pull request text and CI logs. Never commit secrets, tokens, email addresses, or paths and names from your own machine. Write a placeholder (`/home/YOU/`) and keep the real value in an untracked file such as `~/.cargo/config.toml`. Working notes stay in the git-ignored `PROGRESS.md`, `SPEC.md` and `docs/`.
 
 ## Recipes
 
