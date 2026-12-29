@@ -20,6 +20,7 @@
 //! caught up.
 
 use nih_plug::prelude::{GuiContext, ParamPtr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// Blocks the audio thread must publish after a write before the param is
@@ -53,15 +54,24 @@ struct Inner {
     switch: Option<ParamPtr>,
 }
 
-/// The editor's record of edits and of its writes to the switch. GUI threads
-/// only, never the audio thread. It lives in [`super::UiScale`], which the
-/// closing editor can reach.
+/// The editor's record of edits and of its writes to the switch. It lives in
+/// [`super::UiScale`], which the closing editor can reach. Only GUI threads
+/// take the lock; [`Nudge::forget`] does not, as a state load may run on the
+/// audio thread.
 #[derive(Debug, Default)]
-pub struct Nudge(Mutex<Inner>);
+pub struct Nudge {
+    record: Mutex<Inner>,
+    /// The state was replaced: the remembered write no longer counts.
+    stale: AtomicBool,
+}
 
 impl Nudge {
     fn inner(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stale.swap(false, Ordering::Relaxed) {
+            record.written = None;
+        }
+        record
     }
 
     /// Call at the start of every frame.
@@ -95,8 +105,9 @@ impl Nudge {
     }
 
     /// The host replaced the state: what the editor wrote no longer counts.
+    /// Real-time safe.
     pub(super) fn forget(&self) {
-        self.inner().written = None;
+        self.stale.store(true, Ordering::Relaxed);
     }
 
     /// Call at the end of every frame. Once no pointer button is held, sends

@@ -170,8 +170,11 @@ impl Drop for ScaledWindow {
 }
 
 impl<'a> PersistentField<'a, u32> for UiScale {
+    /// Only a state load comes here (the size buttons use `set_percent`),
+    /// with the editor open or not.
     fn set(&self, new_value: u32) {
         self.set_percent(new_value);
+        self.nudge().forget();
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -390,6 +393,37 @@ mod tests {
         );
         drop(window());
         assert_eq!(recorder.take(), [], "sent once");
+    }
+
+    /// Fault: a state loaded while the editor was closed left the editor's
+    /// remembered write in place, so the next nudge sent it over the loaded
+    /// value.
+    #[test]
+    fn a_state_load_drops_the_remembered_write_without_an_editor() {
+        use crate::gui::testing::{Gesture, RecordingContext};
+        use nih_plug::prelude::{BoolParam, Param};
+        let switch = BoolParam::new("Switch", false);
+        let scale = UiScale::new();
+        let recorder = RecordingContext::default();
+        let nudged = || {
+            scale.nudge().mark();
+            scale.nudge().flush(false, &recorder);
+            recorder.take().into_iter().find_map(|g| match g {
+                Gesture::Set(_, v) => Some(v),
+                _ => None,
+            })
+        };
+        // A write the param (still 0) has not taken.
+        scale.nudge().frame(0, switch.as_ptr());
+        scale.nudge().wrote(switch.as_ptr(), 1.0);
+        scale.nudge().flush(false, &recorder);
+
+        // The user's own window-scale change is not a state load.
+        scale.set_percent(150);
+        assert_eq!(nudged(), Some(1.0));
+
+        PersistentField::set(&scale, 150);
+        assert_eq!(nudged(), Some(0.0));
     }
 
     #[test]
