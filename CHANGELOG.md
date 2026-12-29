@@ -18,6 +18,7 @@ All notable changes to Fraility Synth and Fraility FX. The format follows [Keep 
 
 - Typing something that is not a number, such as `nan`, into a knob (or your DAW's value box) no longer gets through. It could leave the project unable to load.
 - Typing an accented letter into Low Cut, Mid Freq or High Cut no longer crashes the plugin.
+- Editing a pattern, switching or copying A/B and changing the window size now mark the project as changed, so the DAW knows there is something to save (tested in REAPER on Linux, where its undo also takes back a painted step).
 
 ## [0.2.0] - 2026-12-19
 

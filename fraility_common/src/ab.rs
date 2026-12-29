@@ -80,13 +80,14 @@ impl Snapshot {
         }
     }
 
-    pub fn apply(&self, store: &impl ParamStore) {
+    /// Returns whether a step changed.
+    pub fn apply(&self, store: &impl ParamStore) -> bool {
         for (id, value) in &self.params {
             if value.is_finite() {
                 store.write_param(id, value.clamp(0.0, 1.0));
             }
         }
-        store.patterns().set_bits(self.steps);
+        store.patterns().set_bits(self.steps)
     }
 }
 
@@ -156,27 +157,34 @@ impl AbStore {
     }
 
     /// Copies `from` over `to` (the `Copy A -> B` / `B -> A` buttons).
-    pub fn copy(&self, from: AbSlot, to: AbSlot, store: &impl ParamStore) {
+    /// Returns whether `to` differed.
+    pub fn copy(&self, from: AbSlot, to: AbSlot, store: &impl ParamStore) -> bool {
         if from == to {
-            return;
+            return false;
         }
         let live = Snapshot::capture(store);
-        let to_apply = {
+        let (to_apply, changed) = {
             let mut slots = self.write();
             let source = if from == slots.active {
-                live
+                live.clone()
             } else {
-                slots.slot(from).cloned().unwrap_or(live)
+                slots.slot(from).cloned().unwrap_or_else(|| live.clone())
             };
             let apply_live = to == slots.active;
+            let changed = if apply_live {
+                source != live
+            } else {
+                slots.slot(to) != Some(&source)
+            };
             if let Some(s) = slots.slot_mut(to) {
                 *s = Some(source.clone());
             }
-            apply_live.then_some(source)
+            (apply_live.then_some(source), changed)
         };
         if let Some(snapshot) = to_apply {
             snapshot.apply(store);
         }
+        changed
     }
 }
 
