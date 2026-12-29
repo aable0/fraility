@@ -112,6 +112,7 @@ struct Parsed {
 pub struct Library {
     pub dir: PathBuf,
     entries: Vec<Entry>,
+    list_error: Option<PresetError>,
 }
 
 impl Library {
@@ -126,6 +127,7 @@ impl Library {
         let mut library = Self {
             dir,
             entries: Vec::new(),
+            list_error: None,
         };
         library.refresh();
         library
@@ -136,10 +138,28 @@ impl Library {
         &self.entries
     }
 
+    /// Why the last read of the folder failed, if it did: the list is then
+    /// empty although there may be presets. A missing folder is no failure.
+    pub fn list_error(&self) -> Option<&PresetError> {
+        self.list_error.as_ref()
+    }
+
     /// Reads the folder again.
     pub fn refresh(&mut self) {
-        let files = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        self.list_error = None;
+        let files = match fs::read_dir(&self.dir) {
+            Ok(files) => Some(files),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.list_error = Some(e.into());
+                }
+                None
+            }
+        };
         self.entries = files
+            .into_iter()
+            .flatten()
+            .flatten()
             // `file_type` does not follow symlinks.
             .filter(|f| is_preset_name(&f.path()) && f.file_type().is_ok_and(|t| t.is_file()))
             .take(MAX_FILES)
@@ -173,8 +193,7 @@ impl Library {
         fs::create_dir_all(&self.dir)?;
         // Another instance may have saved since the last read.
         self.refresh();
-        let lower = name.to_lowercase();
-        match self.entries.iter().find(|e| e.name.to_lowercase() == lower) {
+        match self.entries.iter().find(|e| same_name(&e.name, name)) {
             Some(_) if !overwrite => return Err(PresetError::Exists),
             Some(entry) => replace(&entry.path, &bytes)?,
             None => self.add(name, &bytes)?,
@@ -214,8 +233,7 @@ impl Library {
     /// default instance of the plugin's params, as for
     /// [`migrate::migrate_state`]; it may be modified.
     pub fn load(&self, entry: &Entry, scratch: &dyn Params) -> Result<UserPreset, PresetError> {
-        self.check(entry)?;
-        let parsed = read(&entry.path)?;
+        let parsed = self.read_listed(entry)?;
         let migrated = migrate::migrate_snapshot(parsed.snapshot, scratch);
         let mut snapshot = Snapshot::deserialize(migrated).map_err(|_| PresetError::Damaged)?;
         for step in snapshot.steps.iter_mut().flatten() {
@@ -228,29 +246,40 @@ impl Library {
         })
     }
 
-    /// Removes a listed preset. One that is already gone is not an error.
+    /// Removes a listed preset. One that is already gone is not an error; a
+    /// file that no longer holds that preset is left alone.
     pub fn delete(&mut self, entry: &Entry) -> Result<(), PresetError> {
-        match self
-            .check(entry)
-            .and_then(|()| Ok(fs::remove_file(&entry.path)?))
-        {
-            Err(PresetError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
-            result => result?,
-        }
+        let removed = self
+            .read_listed(entry)
+            .and_then(|_| Ok(fs::remove_file(&entry.path)?));
         self.refresh();
-        Ok(())
+        match removed {
+            Err(PresetError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 
-    /// Only regular preset files in this folder are read or removed.
-    fn check(&self, entry: &Entry) -> Result<(), PresetError> {
+    /// Reads the file behind `entry`, which another instance may since have
+    /// given to a different preset. Only regular preset files in this folder
+    /// are read or removed.
+    fn read_listed(&self, entry: &Entry) -> Result<Parsed, PresetError> {
         if entry.path.parent() != Some(&self.dir) || !is_preset_name(&entry.path) {
             return Err(PresetError::NotInLibrary);
         }
         if !entry.path.symlink_metadata()?.is_file() {
             return Err(PresetError::NotInLibrary);
         }
-        Ok(())
+        let parsed = read(&entry.path)?;
+        if !same_name(&parsed.name, &entry.name) || parsed.kind != entry.kind {
+            return Err(PresetError::NotInLibrary);
+        }
+        Ok(parsed)
     }
+}
+
+/// Names that differ only in case are the same preset.
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 fn is_preset_name(path: &Path) -> bool {
@@ -684,6 +713,92 @@ mod tests {
         assert!(lib.list().is_empty() && tmp.files().is_empty());
         // Already gone, as when another instance deleted it.
         lib.delete(&mine).unwrap();
+    }
+
+    /// A library holding "a/b", whose file another instance then gave to "a_b".
+    fn stale(tmp: &TempDir) -> (Library, Entry) {
+        let mut lib = tmp.library();
+        lib.save("a/b", PluginKind::Fx, &snapshot(0.1), false)
+            .unwrap();
+        let entry = lib.list()[0].clone();
+        let mut other = tmp.library();
+        other.delete(&entry).unwrap();
+        other
+            .save("a_b", PluginKind::Fx, &snapshot(0.2), false)
+            .unwrap();
+        assert_eq!(other.list()[0].path, entry.path);
+        (lib, entry)
+    }
+
+    #[test]
+    fn a_stale_entry_neither_loads_nor_deletes_the_preset_that_took_its_file() {
+        let tmp = TempDir::new();
+        let (mut lib, entry) = stale(&tmp);
+        let got = lib.load(&entry, &WallParams::default());
+        assert!(matches!(got, Err(PresetError::NotInLibrary)), "{got:?}");
+        let got = lib.delete(&entry);
+        assert!(matches!(got, Err(PresetError::NotInLibrary)), "{got:?}");
+        assert_eq!(names(&lib), ["a_b"]);
+        assert_eq!(load(&lib, "a_b").unwrap().snapshot, snapshot(0.2));
+    }
+
+    #[test]
+    fn a_stale_list_does_not_overwrite_the_preset_that_took_the_file() {
+        let tmp = TempDir::new();
+        let (mut lib, _) = stale(&tmp);
+        lib.save("a/b", PluginKind::Fx, &snapshot(0.3), true)
+            .unwrap();
+        assert_eq!(names(&lib), ["a/b", "a_b"]);
+        assert_eq!(load(&lib, "a_b").unwrap().snapshot, snapshot(0.2));
+        assert_eq!(load(&lib, "a/b").unwrap().snapshot, snapshot(0.3));
+    }
+
+    #[test]
+    fn an_entry_whose_file_changed_is_not_deleted() {
+        let tmp = TempDir::new();
+        let mut lib = tmp.library();
+        let good = r#"{"version":3,"params":{}}"#;
+        type Case = (String, fn(&PresetError) -> bool);
+        let changed: [Case; 3] = [
+            // The same name, saved by the other plugin.
+            (file(1, "Pad", good).replace("\"fx\"", "\"synth\""), |e| {
+                matches!(e, PresetError::NotInLibrary)
+            }),
+            (file(2, "Pad", good), |e| matches!(e, PresetError::Newer)),
+            ("{".into(), |e| matches!(e, PresetError::Damaged)),
+        ];
+        let path = tmp.0.join(format!("Pad{SUFFIX}"));
+        for (text, expected) in changed {
+            fs::write(&path, file(1, "Pad", good)).unwrap();
+            lib.refresh();
+            let entry = lib.list()[0].clone();
+            fs::write(&path, &text).unwrap();
+            let err = lib.delete(&entry).unwrap_err();
+            assert!(expected(&err), "{text}: {err:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        // A change of case is still the same preset.
+        fs::write(&path, file(1, "Pad", good)).unwrap();
+        lib.refresh();
+        let entry = lib.list()[0].clone();
+        fs::write(&path, file(1, "PAD", good)).unwrap();
+        lib.delete(&entry).unwrap();
+        assert!(tmp.files().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_not_mistaken_for_an_empty_one() {
+        let tmp = TempDir::new();
+        let dir = tmp.0.join("library");
+        let mut lib = Library::open(dir.clone());
+        assert!(lib.list_error().is_none(), "a missing folder is fine");
+        fs::write(&dir, "").unwrap();
+        lib.refresh();
+        assert!(matches!(lib.list_error(), Some(PresetError::Io(_))));
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        lib.refresh();
+        assert!(lib.list_error().is_none());
     }
 
     #[test]
