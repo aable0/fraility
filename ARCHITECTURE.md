@@ -25,6 +25,7 @@ Source -> Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop Sequen
 - `dirt.rs`: Dirt 1 and Dirt 2: five analog circuits (4x oversampled, loudness-matched), three crush modes, Mix, Stereo Offset.
 - `oversample.rs`: 4x linear-phase half-band oversampler, constant latency `LATENCY` (19 samples).
 - `reverb.rs`: Lush Reverb: 8-line FDN, Sway, rooms below Size 0.4, Shimmer, Freeze, Play Over.
+- `follow.rs`: chord cues for Follow: `CueGate` (note-ons, strums merged) and `OnsetDetector` (hits in audio). Not wired into the engine yet.
 - `texture/`: Texture stage. `mod.rs` wiring and drift, `grain.rs` grain cloud, `tape.rs` wow, Age and Blur, `beds.rs` noise beds, `tests.rs`.
 - `sculpt.rs`: Sculpt EQ (low cut, mid boost, high cut).
 - `chop.rs`: Chop Sequencer: sample-exact host-synced clock, gain followers, the ring player (Stutter, Reverse, Tape Stop, Smear).
