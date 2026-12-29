@@ -807,17 +807,25 @@ fn top_bar(
 /// the plugin's preset extras. Others, such as the FX's Input Gain and
 /// Dry/Wet, are never touched. Allocates (on click).
 pub(super) fn preset_ids(spec: &EditorSpec) -> Vec<&'static str> {
-    let any = FACTORY.first().map(|p| (p.voicing)());
     let mut ids: Vec<&'static str> = spec
         .wall
         .targets(&spec.wall.engine_params())
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    if let Some(v) = any {
-        ids.extend((spec.preset_extra)(&v).into_iter().map(|(id, _)| id));
-    }
+    ids.extend(extra_ids(spec));
     ids
+}
+
+/// The plugin's own params that presets set (the synth's source).
+pub(super) fn extra_ids(spec: &EditorSpec) -> Vec<&'static str> {
+    let Some(v) = FACTORY.first().map(|p| (p.voicing)()) else {
+        return Vec::new();
+    };
+    (spec.preset_extra)(&v)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

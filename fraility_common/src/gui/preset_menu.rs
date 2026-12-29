@@ -4,7 +4,7 @@
 //! The preset folder is read when the menu opens and written on a click,
 //! never per frame.
 
-use super::editor::{preset_ids, EditorSpec, EditorState, Menu};
+use super::editor::{extra_ids, preset_ids, EditorSpec, EditorState, Menu};
 use super::store::GuiParamStore;
 use super::theme::{self, mono, ACID, AMBER, CYAN, MAGENTA, RAILING, RAILING_DIM, WELL};
 use super::widgets::{elide, flat_button, mark, SWITCH_H};
@@ -219,7 +219,9 @@ fn loaded(state: &mut EditorState, name: &str) {
 
 /// A preset of the user's own puts back everything they heard, Follow and
 /// Melt included. Params this plugin's presets never set, such as the FX's
-/// Input Gain, are dropped.
+/// Input Gain, are dropped. One from the other plugin sets the shared wall
+/// only: whatever it holds for this plugin's own params was added by
+/// migration, not saved by the user.
 fn load_yours(setter: &ParamSetter, state: &mut EditorState, spec: &EditorSpec, entry: &Entry) {
     let Some(library) = &mut state.presets.library else {
         return;
@@ -234,17 +236,23 @@ fn load_yours(setter: &ParamSetter, state: &mut EditorState, spec: &EditorSpec, 
         }
     };
     let mut snapshot = preset.snapshot;
-    let ids_here = preset_ids(spec);
+    let mut ids_here = preset_ids(spec);
+    let mut kept = Vec::new();
+    if preset.kind != spec.kind {
+        kept = extra_ids(spec);
+        ids_here.retain(|id| !kept.contains(id));
+    }
     snapshot
         .params
         .retain(|id, _| ids_here.contains(&id.as_str()));
     let wall = spec.wall;
     let nudge = spec.scale.nudge();
     let store = GuiParamStore::new(setter.raw_context, spec.params, &wall.patterns, nudge);
-    state.history.record(
+    state.history.record_keeping(
         &format!("PRESET {}", preset.name.to_uppercase()),
         wall.ab.active(),
         &store,
+        &kept,
     );
     let freeze = snapshot.params.get(ids::RV_FREEZE);
     let freeze = freeze.is_some_and(|v| *v > 0.5);

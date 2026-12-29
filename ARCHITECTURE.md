@@ -79,7 +79,7 @@ Persisted with the project:
 The user's own presets live outside the project, one `*.fraility.json` file each, shared by both plugins: `$XDG_DATA_HOME/fraility/presets` or `~/.local/share/fraility/presets` on Linux, `%APPDATA%\Fraility\Presets` on Windows. A file is `{"format":1,"plugin":"synth"|"fx","name":...,"snapshot":...}`, where the snapshot is the A/B `Snapshot` and migrates the same way. Files are untrusted: over 256 KiB, damaged or newer ones are left out and never written over, and values are clamped.
 
 - The editor reads the folder when the preset menu opens and writes it on a click, never per frame and never on the audio thread. `EditorState::with_preset_dir` injects the folder; a default `EditorState` has none, so tests cannot reach the user's.
-- A save is `Snapshot::capture` of the live state. A load writes the params the plugin's presets can set (the wall, and the synth source in the synth), Follow and Melt included, and the patterns; the FX's Input Gain, Dry/Wet and Sidechain stay, and a preset without a synth source leaves it alone.
+- A save is `Snapshot::capture` of the live state. A load writes the params the plugin's presets can set (the wall, and the synth source in the synth), Follow and Melt included, and the patterns; the FX's Input Gain, Dry/Wet and Sidechain stay. A preset from the other plugin sets the shared wall params only, so an FX preset leaves the synth source alone whatever migration added to it.
 
 Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - nih-plug restores only the params a state contains. Every `LEGACY_PARAMS` row the state lacks gets its legacy value, the one that reproduces the old sound (new features load switched off).

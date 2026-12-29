@@ -1014,70 +1014,89 @@ mod tests {
     }
 
     /// A preset saved in the FX has no synth source: the wall loads and the
-    /// source stays. One saved here restores it, and Undo takes it back.
+    /// source stays, on load and on Undo. An old one gets a Sub value from
+    /// migration, which must not be applied either. One saved here restores
+    /// the source, and Undo takes it back.
     #[test]
     fn your_presets_set_the_synth_source_only_if_they_have_one() {
         use fraility_common::ab::{Snapshot, SNAPSHOT_VERSION};
         use fraility_common::gui::testing::{Gesture, Harness, RecordingContext, TempDir};
         use fraility_common::user_presets::{Library, PluginKind};
 
-        let dir = TempDir::create();
-        let mut params = FrailitySynthParams::default();
-        let mix = params.osc_mix.name().to_owned();
-        let drop = params.drop_source.name().to_owned();
-        let mut snapshot = Snapshot {
-            version: SNAPSHOT_VERSION,
-            ..Snapshot::default()
-        };
-        snapshot.params.insert("d1_drive".into(), 0.8);
-        let mut library = Library::open(dir.0.clone());
-        library
-            .save("Wall only", PluginKind::Fx, &snapshot, false)
-            .unwrap();
-        snapshot.params.insert("osc_mix".into(), 0.9);
-        snapshot.params.insert("drop_src".into(), 1.0);
-        library
-            .save("With source", PluginKind::Synth, &snapshot, false)
-            .unwrap();
+        let range = || FloatRange::Linear { min: 0.0, max: 1.0 };
+        for version in [3, SNAPSHOT_VERSION] {
+            let dir = TempDir::create();
+            let mut params = FrailitySynthParams {
+                sub_level: FloatParam::new("Sub", 0.5, range()),
+                ..FrailitySynthParams::default()
+            };
+            let mix = params.osc_mix.name().to_owned();
+            let sub = params.sub_level.name().to_owned();
+            let drop = params.drop_source.name().to_owned();
+            let mut snapshot = Snapshot {
+                version,
+                ..Snapshot::default()
+            };
+            snapshot.params.insert("d1_drive".into(), 0.8);
+            let mut library = Library::open(dir.0.clone());
+            library
+                .save("Wall only", PluginKind::Fx, &snapshot, false)
+                .unwrap();
+            snapshot.version = SNAPSHOT_VERSION;
+            snapshot.params.insert("osc_mix".into(), 0.9);
+            snapshot.params.insert("drop_src".into(), 1.0);
+            library
+                .save("With source", PluginKind::Synth, &snapshot, false)
+                .unwrap();
 
-        let feed = fraility_common::UiFeed::new();
-        let recorder = RecordingContext::default();
-        let status = gui::EngineStatus::default();
-        let mut state = gui::EditorState::with_preset_dir(Some(dir.0.clone()));
-        let size = gui::window_size(gui::SYNTH_SOURCE_W);
-        let mut h = Harness::new(size, |ctx| gui::build(ctx, &mut state));
-        let written = |log: &[Gesture]| -> Vec<(String, f32)> {
-            log.iter()
-                .filter_map(|g| match g {
-                    Gesture::Set(name, v) => Some((name.clone(), *v)),
-                    _ => None,
-                })
-                .collect()
-        };
-        let mut ui = |ctx: &nih_plug_egui::egui::Context| {
-            let setter = ParamSetter::new(&recorder);
-            editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
-        };
-        h.press("FACTORY PRESETS ▾", &mut ui);
-        h.press("YOURS Wall only", &mut ui);
-        let loaded = written(&recorder.take());
-        assert_eq!(loaded, [("Dirt 1 Drive".to_owned(), 0.8)]);
+            let feed = fraility_common::UiFeed::new();
+            let recorder = RecordingContext::default();
+            let status = gui::EngineStatus::default();
+            let mut state = gui::EditorState::with_preset_dir(Some(dir.0.clone()));
+            let size = gui::window_size(gui::SYNTH_SOURCE_W);
+            let mut h = Harness::new(size, |ctx| gui::build(ctx, &mut state));
+            let written = |log: &[Gesture]| -> Vec<(String, f32)> {
+                log.iter()
+                    .filter_map(|g| match g {
+                        Gesture::Set(name, v) => Some((name.clone(), *v)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            macro_rules! ui {
+                () => {
+                    |ctx: &nih_plug_egui::egui::Context| {
+                        let setter = ParamSetter::new(&recorder);
+                        editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
+                    }
+                };
+            }
+            h.press("FACTORY PRESETS ▾", ui!());
+            h.press("YOURS Wall only", ui!());
+            let loaded = written(&recorder.take());
+            let names: Vec<&String> = loaded.iter().map(|(n, _)| n).collect();
+            assert!(names.iter().any(|n| *n == "Dirt 1 Drive"), "{names:?}");
+            for source in [&mix, &sub, &drop] {
+                assert!(!names.contains(&source), "v{version}: {names:?}");
+            }
+            // The user turns Sub down after the load; Undo leaves it there.
+            params.sub_level = FloatParam::new("Sub", 0.2, range());
+            h.press("UNDO 1", ui!());
+            let undone = written(&recorder.take());
+            assert!(!undone.iter().any(|(n, _)| *n == sub), "{undone:?}");
 
-        h.press("WALL ONLY ▾", &mut ui);
-        h.press("YOURS With source", &mut ui);
-        let loaded = written(&recorder.take());
-        assert!(loaded.contains(&(mix.clone(), 0.9)), "{loaded:?}");
-        assert!(loaded.contains(&(drop, 1.0)), "{loaded:?}");
+            h.press("FACTORY PRESETS ▾", ui!());
+            h.press("YOURS With source", ui!());
+            let loaded = written(&recorder.take());
+            assert!(loaded.contains(&(mix.clone(), 0.9)), "{loaded:?}");
+            assert!(loaded.contains(&(drop, 1.0)), "{loaded:?}");
 
-        // The host has applied the load.
-        let before = params.osc_mix.value();
-        params.osc_mix = FloatParam::new("Osc Mix", 0.9, FloatRange::Linear { min: 0.0, max: 1.0 });
-        let mut ui = |ctx: &nih_plug_egui::egui::Context| {
-            let setter = ParamSetter::new(&recorder);
-            editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
-        };
-        h.press("UNDO 2", &mut ui);
-        let undone = written(&recorder.take());
-        assert!(undone.contains(&(mix, before)), "{undone:?}");
+            // The host has applied the load.
+            let before = params.osc_mix.value();
+            params.osc_mix = FloatParam::new("Osc Mix", 0.9, range());
+            h.press("UNDO 1", ui!());
+            let undone = written(&recorder.take());
+            assert!(undone.contains(&(mix, before)), "{undone:?}");
+        }
     }
 }
