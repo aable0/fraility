@@ -148,6 +148,7 @@ fn grain_size_01(ms: f32) -> f32 {
 /// Parameter IDs that code outside the `Params` derive needs (Mutate).
 pub mod ids {
     pub const D1_ANALOG: &str = "d1_analog";
+    pub const RV_FREEZE: &str = "rv_freeze";
     pub const RV_SHIMMER: &str = "rv_shimmer";
     pub const DROP_TRIM: &str = "drop_trim";
     pub const SC_AMOUNT: &str = "sc_amount";

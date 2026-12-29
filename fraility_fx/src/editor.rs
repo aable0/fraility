@@ -6,6 +6,7 @@ use fraility_common::gui::theme::{AMBER, CYAN, RAILING, RAILING_DIM};
 use fraility_common::gui::widgets::{knob, plate, readout, Ctl, SWITCH_H};
 use fraility_common::gui::{self, EditorSpec, EditorState, EngineStatus};
 use fraility_common::presets::Voicing;
+use fraility_common::user_presets::PluginKind;
 use fraility_common::UiFeed;
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui::{vec2, Align, Context, Layout, Ui};
@@ -32,6 +33,8 @@ pub fn draw(
         scale: &params.ui_scale,
         sidechain: Some(&params.sidechain_amount),
         preset_extra: &extra,
+        kind: PluginKind::Fx,
+        scratch: &|| Box::new(FrailityFxParams::default()),
     };
     gui::draw(
         ctx,

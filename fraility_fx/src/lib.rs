@@ -8,6 +8,7 @@
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 use fraility_common::formatters as fmt;
+use fraility_common::user_presets::Library;
 use fraility_common::{
     gui, host_transport, sidechain, FeedWriter, UiFeed, WallParams, PROCESS_STATUS,
     SIDECHAIN_NAMES, SIDECHAIN_PORTS,
@@ -177,7 +178,7 @@ impl Plugin for FrailityFx {
         let status = self.status.clone();
         let inner = create_egui_editor(
             self.params.editor_state.clone(),
-            gui::EditorState::default(),
+            gui::EditorState::with_preset_dir(Library::default_dir()),
             gui::build,
             move |ctx, setter, state| editor::draw(ctx, setter, state, &params, &feed, &status),
         )?;
@@ -322,6 +323,80 @@ mod tests {
             );
             assert_every_param_reached(&h.ctx, &params, h.screen());
             assert!(recorder.take().is_empty());
+        }
+    }
+
+    /// A synth preset loads its wall here; Input Gain, Dry/Wet and
+    /// Sidechain stay the user's, on load and on Undo. An old preset gets a
+    /// Sidechain value from migration, which must not be applied either.
+    #[test]
+    fn your_presets_leave_the_fx_knobs_alone() {
+        use fraility_common::ab::{Snapshot, SNAPSHOT_VERSION};
+        use fraility_common::gui::testing::{Gesture, Harness, RecordingContext, TempDir};
+        use fraility_common::user_presets::{Library, PluginKind};
+
+        for version in [3, SNAPSHOT_VERSION] {
+            let dir = TempDir::create();
+            let range = FloatRange::Linear { min: 0.0, max: 1.0 };
+            let mut params = FrailityFxParams {
+                sidechain_amount: FloatParam::new("Sidechain", 0.5, range),
+                ..FrailityFxParams::default()
+            };
+            let kept = [
+                params.input_gain.name().to_owned(),
+                params.dry_wet.name().to_owned(),
+                params.sidechain_amount.name().to_owned(),
+            ];
+            let mut snapshot = Snapshot {
+                version,
+                ..Snapshot::default()
+            };
+            snapshot.params.insert("d1_drive".into(), 0.8);
+            snapshot.params.insert("osc_mix".into(), 0.9);
+            if version == SNAPSHOT_VERSION {
+                for id in ["in_gain", "dry_wet", "sc_amount"] {
+                    snapshot.params.insert(id.into(), 0.9);
+                }
+            }
+            Library::open(dir.0.clone())
+                .save("From synth", PluginKind::Synth, &snapshot, false)
+                .unwrap();
+
+            let feed = fraility_common::UiFeed::new();
+            let recorder = RecordingContext::default();
+            let status = gui::EngineStatus::default();
+            let mut state = gui::EditorState::with_preset_dir(Some(dir.0.clone()));
+            let size = gui::window_size(gui::FX_SOURCE_W);
+            let mut h = Harness::new(size, |ctx| gui::build(ctx, &mut state));
+            let mut ui = |ctx: &nih_plug_egui::egui::Context| {
+                let setter = ParamSetter::new(&recorder);
+                editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
+            };
+            h.press("FACTORY PRESETS ▾", &mut ui);
+            h.press("YOURS From synth", &mut ui);
+            let written = |log: &[Gesture]| -> Vec<String> {
+                log.iter()
+                    .filter_map(|g| match g {
+                        Gesture::Set(name, _) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let loaded = written(&recorder.take());
+            assert!(loaded.contains(&"Dirt 1 Drive".to_owned()), "{loaded:?}");
+            assert!(!loaded.iter().any(|n| kept.contains(n)), "{loaded:?}");
+
+            // The user turns them after the load; Undo leaves them there.
+            params.input_gain =
+                FloatParam::new("Input Gain", 0.3, FloatRange::Linear { min: 0.0, max: 1.0 });
+            let mut ui = |ctx: &nih_plug_egui::egui::Context| {
+                let setter = ParamSetter::new(&recorder);
+                editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
+            };
+            h.press("UNDO 1", &mut ui);
+            assert!(state.history.is_empty());
+            let undone = written(&recorder.take());
+            assert!(!undone.iter().any(|n| kept.contains(n)), "{undone:?}");
         }
     }
 

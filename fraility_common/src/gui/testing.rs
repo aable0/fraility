@@ -2,12 +2,15 @@
 //! frame driver over a bare `egui::Context`, with synthetic pointer input.
 //! No window or GPU is involved.
 
+use super::widgets::{reached, record_reach};
 use nih_plug::prelude::{GuiContext, ParamPtr, Params, PluginApi, PluginState};
 use nih_plug_egui::egui::{
     pos2, vec2, Context, Event, FullOutput, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
     RawInput, Rect, Vec2,
 };
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// One host-facing parameter call, by param name.
@@ -212,6 +215,15 @@ impl Harness {
         self.frame(&mut ui);
     }
 
+    /// Clicks the button drawn with `label` (needs `record_reach` once).
+    pub fn press(&mut self, label: &str, mut ui: impl FnMut(&Context)) {
+        record_reach(&self.ctx);
+        self.frame(&mut ui);
+        let at = reached(&self.ctx).button(label);
+        let at = at.unwrap_or_else(|| panic!("{label} is not on screen"));
+        self.click(at.center(), ui);
+    }
+
     /// Two quick clicks, then an idle frame.
     pub fn double_click(&mut self, pos: Pos2, mut ui: impl FnMut(&Context)) {
         self.move_to(pos);
@@ -234,6 +246,30 @@ impl Harness {
         self.button(pos, PointerButton::Secondary, false);
         self.frame(&mut ui);
         self.frame(&mut ui);
+    }
+}
+
+/// A preset folder of a test's own, removed afterwards. Editor tests must
+/// never use the user's real one; a default `EditorState` has none at all.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn create() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fraility-editor-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

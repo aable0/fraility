@@ -9,6 +9,7 @@
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 use fraility_common::formatters as fmt;
+use fraility_common::user_presets::Library;
 use fraility_common::{gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS};
 use fraility_dsp::follow::{ChordCues, CueGate, CueSource};
 use fraility_dsp::synth::{
@@ -490,7 +491,7 @@ impl Plugin for FrailitySynth {
         let status = self.status.clone();
         let inner = create_egui_editor(
             self.params.editor_state.clone(),
-            gui::EditorState::default(),
+            gui::EditorState::with_preset_dir(Library::default_dir()),
             gui::build,
             move |ctx, setter, state| editor::draw(ctx, setter, state, &params, &feed, &status),
         )?;
@@ -1010,5 +1011,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A preset saved in the FX has no synth source: the wall loads and the
+    /// source stays. One saved here restores it, and Undo takes it back.
+    #[test]
+    fn your_presets_set_the_synth_source_only_if_they_have_one() {
+        use fraility_common::ab::{Snapshot, SNAPSHOT_VERSION};
+        use fraility_common::gui::testing::{Gesture, Harness, RecordingContext, TempDir};
+        use fraility_common::user_presets::{Library, PluginKind};
+
+        let dir = TempDir::create();
+        let mut params = FrailitySynthParams::default();
+        let mix = params.osc_mix.name().to_owned();
+        let drop = params.drop_source.name().to_owned();
+        let mut snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            ..Snapshot::default()
+        };
+        snapshot.params.insert("d1_drive".into(), 0.8);
+        let mut library = Library::open(dir.0.clone());
+        library
+            .save("Wall only", PluginKind::Fx, &snapshot, false)
+            .unwrap();
+        snapshot.params.insert("osc_mix".into(), 0.9);
+        snapshot.params.insert("drop_src".into(), 1.0);
+        library
+            .save("With source", PluginKind::Synth, &snapshot, false)
+            .unwrap();
+
+        let feed = fraility_common::UiFeed::new();
+        let recorder = RecordingContext::default();
+        let status = gui::EngineStatus::default();
+        let mut state = gui::EditorState::with_preset_dir(Some(dir.0.clone()));
+        let size = gui::window_size(gui::SYNTH_SOURCE_W);
+        let mut h = Harness::new(size, |ctx| gui::build(ctx, &mut state));
+        let written = |log: &[Gesture]| -> Vec<(String, f32)> {
+            log.iter()
+                .filter_map(|g| match g {
+                    Gesture::Set(name, v) => Some((name.clone(), *v)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut ui = |ctx: &nih_plug_egui::egui::Context| {
+            let setter = ParamSetter::new(&recorder);
+            editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
+        };
+        h.press("FACTORY PRESETS ▾", &mut ui);
+        h.press("YOURS Wall only", &mut ui);
+        let loaded = written(&recorder.take());
+        assert_eq!(loaded, [("Dirt 1 Drive".to_owned(), 0.8)]);
+
+        h.press("WALL ONLY ▾", &mut ui);
+        h.press("YOURS With source", &mut ui);
+        let loaded = written(&recorder.take());
+        assert!(loaded.contains(&(mix.clone(), 0.9)), "{loaded:?}");
+        assert!(loaded.contains(&(drop, 1.0)), "{loaded:?}");
+
+        // The host has applied the load.
+        let before = params.osc_mix.value();
+        params.osc_mix = FloatParam::new("Osc Mix", 0.9, FloatRange::Linear { min: 0.0, max: 1.0 });
+        let mut ui = |ctx: &nih_plug_egui::egui::Context| {
+            let setter = ParamSetter::new(&recorder);
+            editor::draw(ctx, &setter, &mut state, &params, &feed, &status);
+        };
+        h.press("UNDO 2", &mut ui);
+        let undone = written(&recorder.take());
+        assert!(undone.contains(&(mix, before)), "{undone:?}");
     }
 }

@@ -29,7 +29,7 @@ const FORMAT: u64 = 1;
 const SUFFIX: &str = ".fraility.json";
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_FILES: usize = 1000;
-const MAX_NAME_CHARS: usize = 48;
+pub(crate) const MAX_NAME_CHARS: usize = 48;
 
 /// The plugin a preset was saved from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
