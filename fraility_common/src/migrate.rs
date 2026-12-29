@@ -65,6 +65,9 @@ pub const LEGACY_PARAMS: &[(&str, Legacy)] = &[
     (ids::DROP_TRIM, Legacy::Float(0.0)),
     // 0.2.0: the sidechain pocket (Fraility FX only; skipped where absent).
     (ids::SC_AMOUNT, Legacy::Float(0.0)),
+    // Follow (snapshot version 4). Off; Melt is the new-instance default.
+    (ids::RV_FOLLOW, Legacy::Bool(false)),
+    (ids::RV_MELT, Legacy::Float(0.6)),
 ];
 
 /// An enum param whose variants were appended in some version.
@@ -409,6 +412,38 @@ mod tests {
         assert_eq!(a.params[ids::D1_ANALOG], n(AnalogChoice::AmpSag));
         assert_eq!(a.params[ids::D2_ANALOG], n(AnalogChoice::ShoegazeFuzz));
         assert_eq!(a.params[ids::TX_GRAIN], 0.3);
+    }
+
+    /// A version 3 snapshot (no Follow yet) loads with Follow off and the
+    /// default Melt.
+    #[test]
+    fn version_3_snapshots_load_with_follow_off() {
+        use crate::ab::Snapshot;
+        let w = WallParams::default();
+        let snap = Snapshot {
+            version: 3,
+            params: [(ids::D1_ANALOG.to_owned(), 1.0)].into_iter().collect(),
+            steps: Default::default(),
+        };
+        let slots = AbSlots {
+            active: AbSlot::B,
+            stored: [Some(snap), None],
+        };
+        let mut state: PluginState = serde_json::from_str(STATE_010).unwrap();
+        state.version = "0.2.0".into();
+        state.fields = w.serialize_fields();
+        state
+            .fields
+            .insert(AB_KEY.into(), serde_json::to_string(&slots).unwrap());
+        migrate_state(&mut state, &WallParams::default());
+        let a = load(&state).ab.slots().stored[0].clone().unwrap();
+        assert_eq!(a.version, 4);
+        assert_eq!(a.params[ids::RV_FOLLOW], 0.0);
+        assert_eq!(a.params[ids::RV_MELT], 0.6);
+        // Nothing else is re-converted.
+        assert_eq!(a.params[ids::D1_ANALOG], 1.0);
+        assert_eq!(plain(&state, ids::RV_FOLLOW), "Bool(false)");
+        assert_eq!(plain(&state, ids::RV_MELT), "F32(0.6)");
     }
 
     #[test]

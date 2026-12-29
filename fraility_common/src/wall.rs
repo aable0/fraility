@@ -13,6 +13,7 @@ use fraility_dsp::{
     PatternSlot, PocketParams, ReverbParams, SculptParams, TextureParams,
 };
 use nih_plug::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalogChoice {
@@ -151,6 +152,8 @@ pub mod ids {
     pub const DROP_TRIM: &str = "drop_trim";
     pub const SC_AMOUNT: &str = "sc_amount";
     pub const RV_PLAY_OVER: &str = "rv_play_over";
+    pub const RV_FOLLOW: &str = "rv_follow";
+    pub const RV_MELT: &str = "rv_melt";
     pub const D1_DRIVE: &str = "d1_drive";
     pub const D1_DIGITAL: &str = "d1_digital";
     pub const D2_ANALOG: &str = "d2_analog";
@@ -259,6 +262,10 @@ pub struct WallParams {
     pub reverb_shimmer: FloatParam,
     #[id = "rv_play_over"]
     pub reverb_play_over: BoolParam,
+    #[id = "rv_follow"]
+    pub reverb_follow: BoolParam,
+    #[id = "rv_melt"]
+    pub reverb_melt: FloatParam,
 
     #[id = "tx_grain"]
     pub grain: FloatParam,
@@ -333,6 +340,9 @@ pub struct WallParams {
     /// A/B State Compare slots.
     #[persist = "ab"]
     pub ab: AbStore,
+
+    /// One-shot request to the audio thread; not saved.
+    recatch: AtomicBool,
 }
 
 impl Default for WallParams {
@@ -346,9 +356,8 @@ impl Default for WallParams {
             freeze,
             shimmer,
             play_over,
-            // No host params yet.
-            follow: _,
-            melt: _,
+            follow,
+            melt,
         } = d.reverb;
         let tx = d.texture;
         Self {
@@ -366,6 +375,14 @@ impl Default for WallParams {
             reverb_freeze: BoolParam::new("Reverb Freeze", freeze),
             reverb_shimmer: percent("Reverb Shimmer", shimmer),
             reverb_play_over: BoolParam::new("Reverb Play Over", play_over),
+            reverb_follow: BoolParam::new("Reverb Follow", follow),
+            reverb_melt: FloatParam::new(
+                "Reverb Melt",
+                melt,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_value_to_string(fmt::v2s_melt())
+            .with_string_to_value(fmt::s2v_melt()),
 
             grain: percent("Grain", tx.grain),
             grain_size: FloatParam::new(
@@ -456,6 +473,7 @@ impl Default for WallParams {
 
             patterns: PatternBank::from_patterns(&d.chop.patterns),
             ab: AbStore::default(),
+            recatch: AtomicBool::new(false),
         }
     }
 }
@@ -474,7 +492,8 @@ impl WallParams {
                 freeze: self.reverb_freeze.value(),
                 shimmer: self.reverb_shimmer.value(),
                 play_over: self.reverb_play_over.value(),
-                ..ReverbParams::NEUTRAL
+                follow: self.reverb_follow.value(),
+                melt: self.reverb_melt.value(),
             },
             texture: TextureParams {
                 grain: self.grain.value(),
@@ -521,6 +540,17 @@ impl WallParams {
         }
     }
 
+    /// Asks the engine to follow the next chord once, even with Follow off
+    /// (a Freeze preset was loaded).
+    pub fn request_recatch(&self) {
+        self.recatch.store(true, Ordering::Release);
+    }
+
+    /// The audio thread takes a pending re-catch request.
+    pub fn take_recatch(&self) -> bool {
+        self.recatch.swap(false, Ordering::Acquire)
+    }
+
     /// The pattern slot currently selected by the `ch_slot` parameter.
     pub fn active_slot(&self) -> PatternSlot {
         self.chop_slot.value().into()
@@ -542,7 +572,7 @@ impl WallParams {
             ]
         }
         let (rv, tx, eq, ch, mp) = (&e.reverb, &e.texture, &e.sculpt, &e.chop, &e.pocket);
-        let mut out = Vec::with_capacity(48);
+        let mut out = Vec::with_capacity(64);
         out.extend(dirt(
             &self.dirt1,
             &e.dirt1,
@@ -584,6 +614,11 @@ impl WallParams {
                 "rv_play_over",
                 self.reverb_play_over.preview_normalized(rv.play_over),
             ),
+            (
+                "rv_follow",
+                self.reverb_follow.preview_normalized(rv.follow),
+            ),
+            ("rv_melt", self.reverb_melt.preview_normalized(rv.melt)),
             ("tx_grain", self.grain.preview_normalized(tx.grain)),
             (
                 "tx_gsize",
@@ -675,6 +710,8 @@ mod tests {
             "rv_freeze",
             "rv_shimmer",
             "rv_play_over",
+            "rv_follow",
+            "rv_melt",
             "tx_grain",
             "tx_gsize",
             "tx_gdens",
@@ -728,6 +765,8 @@ mod tests {
             ids::CH_DEPTH,
             ids::CH_SWING,
             ids::CH_TAIL,
+            ids::RV_FOLLOW,
+            ids::RV_MELT,
         ] {
             assert!(ids.contains(id), "{id}");
         }
@@ -750,6 +789,39 @@ mod tests {
         for (id, v) in targets {
             let default = unsafe { map[id].default_normalized_value() };
             assert!((v - default).abs() < 1e-5, "{id}: {v} vs {default}");
+        }
+    }
+
+    #[test]
+    fn a_recatch_request_is_taken_once_and_not_saved() {
+        let p = WallParams::default();
+        assert!(!p.take_recatch());
+        p.request_recatch();
+        let fields = p.serialize_fields();
+        assert_eq!(fields.len(), WallParams::default().serialize_fields().len());
+        assert!(p.take_recatch());
+        assert!(!p.take_recatch());
+    }
+
+    #[test]
+    fn follow_reaches_the_engine_and_melt_reads_as_a_time() {
+        let p = WallParams {
+            reverb_follow: BoolParam::new("Reverb Follow", true),
+            reverb_melt: percent("Reverb Melt", 0.25),
+            ..Default::default()
+        };
+        let rv = p.engine_params().reverb;
+        assert!(rv.follow);
+        assert_eq!(rv.melt, 0.25);
+
+        let p = WallParams::default();
+        let text = |n| p.reverb_melt.normalized_value_to_string(n, true);
+        assert_eq!(text(0.0), "50 ms");
+        assert_eq!(text(0.6), "1.20 s");
+        assert_eq!(text(1.0), "10.00 s");
+        for typed in ["500 ms", "0.5 s"] {
+            let n = p.reverb_melt.string_to_normalized_value(typed).unwrap();
+            assert_eq!(text(n), "500 ms", "{typed}");
         }
     }
 

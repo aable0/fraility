@@ -44,8 +44,8 @@ Source -> Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop Sequen
 - `migrate.rs`: loading projects saved by older versions: `LEGACY_PARAMS`, `APPENDED_ENUMS`.
 - `mutate.rs`: Mutate as a pure function of state, options and seed.
 - `audible.rs`: which params can be heard right now (dims controls, steers Mutate).
-- `history.rs`: 16-level undo for Mutate and preset loads, per A/B slot, not saved.
-- `presets.rs`: the 18 factory presets (`FACTORY`), `load_preset`, `render`.
+- `history.rs`: 16-level undo for Mutate and preset loads, per A/B slot, not saved. It never restores Follow, and undoing a preset load leaves Melt too.
+- `presets.rs`: the 18 factory presets (`FACTORY`), `load_preset` (which leaves `PLAYING_PARAMS`, Follow and Melt, as they are), `render`.
 - `formatters.rs`: value and string formatters.
 - `gui/`: the shared egui editor. `editor.rs` layout and stage panels, `chop.rs` sequencer strip, `widgets.rs` knobs and switches, `scope.rs`, `curves.rs` EQ and decay displays, `scale.rs` window scale and fit, `status.rs` Freeze state, `store.rs` `GuiParamStore`, `theme.rs`, `texture.rs` panel grain, `testing.rs` headless test harness.
 - `examples/render_presets.rs`: renders every factory preset to `target/demos/presets/`.
@@ -78,7 +78,7 @@ Persisted with the project:
 Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - nih-plug restores only the params a state contains. Every `LEGACY_PARAMS` row the state lacks gets its legacy value, the one that reproduces the old sound (new features load switched off).
 - A 0.1.0 `patterns` field (2 bits per step) becomes `steps`. A state with neither loads the 0.1.0 factory patterns.
-- A/B snapshots older than `SNAPSHOT_VERSION` (now 3) get the legacy rows (normalized) and re-normalized enum values for `APPENDED_ENUMS`, then are marked current. Snapshots at the current version are left alone.
+- A/B snapshots older than `SNAPSHOT_VERSION` (now 4) get the legacy rows (normalized) and re-normalized enum values for `APPENDED_ENUMS`, then are marked current. Snapshots at the current version are left alone.
 - Applying a snapshot skips IDs it does not contain, so such a param keeps its live value.
 
 ## Latency
@@ -94,13 +94,13 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - Freeze ramps the tank's feedback to exactly 1 and mutes its input; the frozen loop is lossless. A host `reset()` keeps a fully frozen tank.
 - Freeze on over silence or an inaudible tail is armed: the reverb runs until the tank is audible for a moment, then locks. The editor shows FREEZE, ARMED or FROZEN from `EngineReport`.
 - Play Over sends new input to a second, live tank while frozen. It sleeps when unused.
-- Follow (`ReverbParams::follow`, `melt`; no host params yet) changes the frozen chord at a cue. Cues are note offsets or, by default, hits the engine finds in its input after Input Gain (`OnsetDetector`, which runs only while Follow is on or a re-catch is pending).
+- Follow (params `rv_follow` and `rv_melt`) changes the frozen chord at a cue. The synth passes note offsets (a `CueGate` it advances between note events); the FX leaves the default, hits the engine finds in its input after Input Gain (`OnsetDetector`, which runs only while Follow is on or a re-catch is pending).
 - The two tanks have roles, `held` (the reverb and the wall) and spare (asleep, Play Over's layer, or a chord change). At a cue the spare one is cleared and captures the input. It locks 1.5 s after the cue, or once at least 150 ms have passed and the input has fallen by 30 dB. The first chord of an armed Freeze locks by the same rule while Follow is on.
 - The melt keeps the wall's power: the new chord fades in over the Melt time and the old one leaves only as fast as the new one replaces its power. A make-up gain (at most 9 dB either way) matches the new chord to a reference loudness (`Reference`): that of the chord Freeze locked onto, or, when Freeze was pressed over a tail, that of the tail or the first new chord, whichever is louder. The first change fixes it until Freeze goes off, so the wall does not creep, and a chord out of the gain's reach sits lower or higher without moving it. When both are done the roles swap and the old tank is cleared: one tank runs between changes.
 - A cue during a change ends it in 60 ms, then starts the next capture. A capture that was never audible, or is more than 20 dB below the reference, is dropped and the old chord stays. Freeze off keeps the newest audible chord as the live reverb, and the make-up gain returns to 1. A host `reset()` keeps the newest locked tank.
 - While Follow is on, Play Over has no effect. A layer still ringing at a cue fades out in 60 ms before its tank is reused.
-- A re-catch (`BlockInputs::recatch`) is Follow for one cue, whatever its loudness. Freeze off clears it, and so does an armed Freeze locking. It survives a host reset.
-- `SynthParams::release_cap_ms` caps releases, so an old chord does not bleed into the next capture.
+- A re-catch (`BlockInputs::recatch`) is Follow for one cue, whatever its loudness. `load_preset` asks for one when the preset has Freeze on (`WallParams::request_recatch`, a one-shot atomic that `process()` takes for one block). Freeze off clears it, and so does an armed Freeze locking. It survives a host reset.
+- While Freeze and Follow are both on, the synth caps releases at 150 ms (`SynthParams::release_cap_ms`), so an old chord does not bleed into the next capture.
 
 ## Tests
 
@@ -111,7 +111,7 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - `fraility_common/tests/presets.rs`: every factory preset rendered through a fresh synth: no NaN, no clipping, no silence, loudness within 1.75 dB of the median, every pair distinct, Freeze presets lock the first chord.
 - Param-ID stability: `wall.rs` `param_ids_are_stable` (the exact wall set), the synth's `param_ids_are_unique_and_stable` and the FX's `defaults_and_ids` (plugin IDs present, no duplicates), and `targets_cover_every_param_and_match_the_defaults`.
 - Migration: `migrate.rs` tests (a 0.1.0 state, version 1 and 2 snapshots, new state untouched) and `old_state_migrates_through_filter_state` in each plugin. `STATE_010` in `migrate.rs` and the saved-state fixtures under `tests/fixtures/` pin that saved projects keep loading.
-- Saved projects: `tests/saved_state.rs` in each plugin loads `tests/fixtures/state-0.2.0.json` through the plugin's own state filter and compares every parameter, step and A/B slot with `expected-0.2.0.json`. The checker is shared in `fraility_common/tests/support/saved_state.rs`. The fixtures were generated from the 0.2.0 code; they are never edited, and each release adds a new pair.
+- Saved projects: `tests/saved_state.rs` in each plugin loads `tests/fixtures/state-0.2.0.json` through the plugin's own state filter and compares every parameter, step and A/B slot with `expected-0.2.0.json`; a param added since must load at its `LEGACY_PARAMS` value. The checker is shared in `fraility_common/tests/support/saved_state.rs`. The fixtures were generated from the 0.2.0 code; they are never edited, and each release adds a new pair.
 - Editor: `fraility_common/tests/editor.rs` and `editor_fits_every_scale_and_reaches_every_param` in each plugin: every scale and forced window size fits, every param is on screen with a tooltip, controls, A/B, Mutate, Undo and preset menus work.
 - `fraility_dsp/examples/render_demos.rs` and `fraility_common/examples/render_presets.rs` write WAVs for listening; render_demos also checks for silence, clipping and clicks.
 
@@ -121,7 +121,7 @@ Renaming any of these breaks saved projects and automation.
 
 Wall params (both plugins):
 - Dirt 1 and 2: `d1_analog d1_drive d1_digital d1_crush d1_mix d1_offset`, `d2_analog d2_drive d2_digital d2_crush d2_mix d2_offset`
-- Reverb: `rv_size rv_mix rv_tone rv_sway rv_freeze rv_shimmer rv_play_over`
+- Reverb: `rv_size rv_mix rv_tone rv_sway rv_freeze rv_shimmer rv_play_over rv_follow rv_melt`
 - Texture: `tx_grain tx_gsize tx_gdens tx_gpitch tx_grev tx_gspread tx_wow tx_age tx_blur tx_noise tx_bed drift_amt drift_rate`
 - Sculpt EQ: `eq_lo eq_mid eq_gain eq_hi`
 - Chop: `ch_rate ch_slot ch_smooth ch_glide ch_depth ch_swing ch_tail drop_trim`
@@ -140,7 +140,7 @@ Also permanent: enum variant `#[id]` strings and order, `StepMode` codes, the `S
 ## Known limits
 
 - Pattern edits and A/B switches are not params, so they do not mark the host project as changed (a nih-plug TODO in `params/persist.rs`). Touching any knob does.
-- Loading a Freeze preset over an already frozen tank keeps the old chord until Freeze is turned off and on.
+- Loading a Freeze preset over an already frozen tank keeps the old chord until the next chord is played: the re-catch needs a cue.
 - The synth has no sidechain: nih-plug's VST3 `setBusArrangements` (pinned rev, `wrapper.rs` line 744) reads past the host's array for a plugin with an aux input and no main input. The FX keeps its 0.1 layout (no aux) as a second layout.
 - `1 Bar` and `2 Bars` are 4 and 8 quarter notes (`ChopRate::steps_per_beat`), whatever the time signature.
 - After a transport reset, the first Reverse or Smear step plays silence until the ring has audio.

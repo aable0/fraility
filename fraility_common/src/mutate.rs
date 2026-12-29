@@ -6,7 +6,8 @@
 //! is anything that cannot be heard right now (see [`crate::audible`]):
 //! - **Dirt 1 / 2:** drive nudges; the circuit flips only while it drives,
 //!   the crush mode only while Crush is up (Crush itself nudges then)
-//! - **Reverb:** sway, and size and tone unless frozen; Shimmer if in use
+//! - **Reverb:** sway, and size and tone unless frozen; Shimmer if in use;
+//!   Melt while Follow is on (Follow itself, like Freeze, never moves)
 //! - **Texture:** the textures in use nudge (grain details only while Grain
 //!   is up, the bed type only while the bed plays); sometimes one more
 //!   texture fades in at a low amount
@@ -259,6 +260,9 @@ pub fn mutate(e: &EngineParams, opts: &MutateOptions, seed: u32) -> EngineParams
         }
         nudge01(&mut rv.sway, &mut rng, k);
         nudge_on(&mut rv.shimmer, &mut rng, k);
+        if rv.follow {
+            nudge01(&mut rv.melt, &mut rng, k);
+        }
     }
 
     let tx = &mut out.texture;
@@ -443,7 +447,9 @@ mod tests {
         let mut muted = d;
         muted.dirt1.mix = 0.0;
         muted.reverb.mix = 0.0;
-        vec![d, busy, slot_b, muted]
+        let mut following = busy;
+        following.reverb.follow = true;
+        vec![d, busy, slot_b, muted, following]
     }
 
     #[test]
@@ -508,6 +514,7 @@ mod tests {
                 // Untouched: mix levels, freeze, pocket, chop settings.
                 assert_eq!(state.reverb.mix, out.reverb.mix);
                 assert_eq!(state.reverb.freeze, out.reverb.freeze);
+                assert_eq!(state.reverb.follow, out.reverb.follow);
                 assert_eq!(state.pocket, out.pocket);
                 assert_eq!(
                     (state.chop.rate, state.chop.slot, state.chop.depth),
@@ -539,6 +546,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mutate_moves_melt_only_while_following() {
+        let mut e = EngineParams::default();
+        let melts = |e: &EngineParams| {
+            (0..200)
+                .filter(|seed| {
+                    mutate(e, &MutateOptions::default(), *seed).reverb.melt != e.reverb.melt
+                })
+                .count()
+        };
+        assert_eq!(melts(&e), 0);
+        e.reverb.follow = true;
+        assert!(melts(&e) > 150);
     }
 
     #[test]

@@ -10,17 +10,20 @@
 
 use fraility_common::formatters as fmt;
 use fraility_common::{gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS};
-use fraility_dsp::follow::{ChordCues, CueSource};
+use fraility_dsp::follow::{ChordCues, CueGate, CueSource};
 use fraility_dsp::synth::{
     DropSource, NoiseMode, OscParams, SynthParams, SynthSource, Waveform, ATTACK_RANGE_MS,
     DECAY_RANGE_MS, DETUNE_RANGE_CENTS, MAX_UNISON, OCTAVE_RANGE, RELEASE_RANGE_MS,
 };
-use fraility_dsp::{BlockInputs, HeldNotes, WallEngine};
+use fraility_dsp::{BlockInputs, HeldNotes, Transport, WallEngine};
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
 use std::sync::Arc;
 
 mod editor;
+
+/// Longest release while Freeze and Follow are both on.
+const FOLLOW_RELEASE_CAP_MS: f32 = 150.0;
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveChoice {
@@ -79,6 +82,8 @@ mirror!(DropChoice <=> DropSource { DrySynth, RawNoise });
 pub struct FrailitySynth {
     params: Arc<FrailitySynthParams>,
     source: SynthSource,
+    /// Turns note-ons into chord cues for Follow.
+    cue_gate: CueGate,
     engine: WallEngine,
     /// Scope, playhead and limiter feed for the editor.
     feed: FeedWriter,
@@ -250,7 +255,10 @@ impl FrailitySynthParams {
             attack_ms: self.attack.value(),
             decay_ms: self.decay.value(),
             sustain: self.sustain.value(),
-            release_cap_ms: None,
+            // A frozen wall already holds the old chord; a long release
+            // would bleed into Follow's capture of the next one.
+            release_cap_ms: (self.wall.reverb_freeze.value() && self.wall.reverb_follow.value())
+                .then_some(FOLLOW_RELEASE_CAP_MS),
             release_ms: self.release.value(),
             sub_level: self.sub_level.value(),
         }
@@ -310,6 +318,7 @@ impl Default for FrailitySynth {
         Self {
             params: Arc::new(FrailitySynthParams::default()),
             source: SynthSource::new(),
+            cue_gate: CueGate::default(),
             engine: WallEngine::new(),
             feed: FeedWriter::new(UiFeed::new()),
             status: Arc::new(gui::EngineStatus::default()),
@@ -319,9 +328,14 @@ impl Default for FrailitySynth {
 }
 
 impl FrailitySynth {
-    fn handle_event(&mut self, event: NoteEvent<()>) {
+    /// Applies one event. Returns whether it is a note that starts a new
+    /// chord.
+    fn handle_event(&mut self, event: NoteEvent<()>) -> bool {
         match event {
-            NoteEvent::NoteOn { note, velocity, .. } => self.source.note_on(note, velocity),
+            NoteEvent::NoteOn { note, velocity, .. } => {
+                self.source.note_on(note, velocity);
+                return velocity > 0.0 && self.cue_gate.accept();
+            }
             NoteEvent::NoteOff { note, .. } => self.source.note_off(note),
             NoteEvent::Choke { note, .. } => self.source.choke(note),
             NoteEvent::MidiPitchBend { value, .. } => self.source.pitch_bend(value),
@@ -333,6 +347,106 @@ impl FrailitySynth {
                 _ => {}
             },
             _ => {}
+        }
+        false
+    }
+
+    /// Renders the source for the engine chunk `start..end` of the host
+    /// buffer, applying note events at their timings (`next_event` is the
+    /// first pending one, `more` yields the rest). Returns the chunk's chord
+    /// cues, as offsets from `start`.
+    fn render_chunk(
+        &mut self,
+        start: usize,
+        end: usize,
+        next_event: &mut Option<NoteEvent<()>>,
+        mut more: impl FnMut() -> Option<NoteEvent<()>>,
+    ) -> ChordCues {
+        let mut cues = ChordCues::NONE;
+        let mut pos = start;
+        while pos < end {
+            while let Some(event) = *next_event {
+                if event.timing() as usize > pos {
+                    break;
+                }
+                if self.handle_event(event) {
+                    cues.push(pos - start);
+                }
+                *next_event = more();
+            }
+            let sub_end = next_event.map_or(end, |e| (e.timing() as usize).clamp(pos + 1, end));
+            self.source.render(pos - start, sub_end - start);
+            self.cue_gate.advance(sub_end - pos);
+            pos = sub_end;
+        }
+        cues
+    }
+
+    /// One host buffer: everything `process` does besides talking to the host.
+    fn run(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        transport: &Transport,
+        mut events: impl FnMut() -> Option<NoteEvent<()>>,
+    ) {
+        // Taken before the params are read, and true for one engine block.
+        let mut recatch = self.params.wall.take_recatch();
+        let engine_params = self.params.wall.engine_params();
+        let drop_source: DropSource = self.params.drop_source.value().into();
+        let synth_params = self.params.synth_params();
+        self.source.set_params(&synth_params);
+        let editor_open = self.params.editor_state.is_open();
+
+        let num_samples = left.len().min(right.len());
+        let section_len = self.source.max_block().max(1);
+        let mut next_event = events();
+
+        // Sections fit the preallocated buses; inside each, rendering is
+        // split at note-event timings so notes start sample-accurately.
+        let mut start = 0;
+        while start < num_samples {
+            let end = (start + section_len).min(num_samples);
+            let cues = self.render_chunk(start, end, &mut next_event, &mut events);
+
+            let (Some(l), Some(r)) = (left.get_mut(start..end), right.get_mut(start..end)) else {
+                break;
+            };
+            self.source.mix_into(l, r);
+            let inputs = BlockInputs {
+                drop_tap: Some(self.source.drop_tap(drop_source, end - start)),
+                // The Tuned noise bed rings at the sounding notes.
+                notes: HeldNotes::from_notes(
+                    self.source.sounding_notes(),
+                    synth_params.osc1.octave,
+                ),
+                // The sub skips the wall and follows the step level.
+                sub: Some(self.source.sub_bus(end - start)),
+                sidechain: None,
+                // Always from notes; the onset detector is the FX's.
+                cues: CueSource::Notes(cues),
+                recatch: std::mem::take(&mut recatch),
+            };
+            // The mod wheel adds Grain and Blur (nothing at rest).
+            let mut params = engine_params;
+            params.texture = params.texture.with_mod_wheel(self.source.mod_wheel());
+            let report = self.engine.process_block_with(
+                l,
+                r,
+                &inputs,
+                &params,
+                &transport.advanced_by(start, self.sample_rate),
+            );
+            if editor_open {
+                self.feed.push(l, r, &report);
+                self.status.publish(&report);
+            }
+            start = end;
+        }
+        // Events timed past the end of the buffer (should not happen).
+        while let Some(event) = next_event {
+            self.handle_event(event);
+            next_event = events();
         }
     }
 }
@@ -396,6 +510,7 @@ impl Plugin for FrailitySynth {
         let max_block = buffer_config.max_buffer_size as usize;
         self.sample_rate = buffer_config.sample_rate;
         self.source.initialize(buffer_config.sample_rate, max_block);
+        self.cue_gate.initialize(buffer_config.sample_rate);
         self.engine.initialize(buffer_config.sample_rate, max_block);
         self.feed.initialize(buffer_config.sample_rate);
         context.set_latency_samples(self.engine.latency_samples());
@@ -404,6 +519,7 @@ impl Plugin for FrailitySynth {
 
     fn reset(&mut self) {
         self.source.reset();
+        self.cue_gate.reset();
         self.engine.reset();
     }
 
@@ -414,79 +530,12 @@ impl Plugin for FrailitySynth {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let transport = host_transport(context.transport());
-        let engine_params = self.params.wall.engine_params();
-        let drop_source: DropSource = self.params.drop_source.value().into();
-        let synth_params = self.params.synth_params();
-        self.source.set_params(&synth_params);
-        let editor_open = self.params.editor_state.is_open();
-
-        let num_samples = buffer.samples();
-        let section_len = self.source.max_block().max(1);
-        let mut next_event = context.next_event();
         let channels = buffer.as_slice();
         let [left, right, ..] = channels else {
             while context.next_event().is_some() {}
             return PROCESS_STATUS;
         };
-
-        // Sections fit the preallocated buses; inside each, rendering is
-        // split at note-event timings so notes start sample-accurately.
-        let mut start = 0;
-        while start < num_samples {
-            let end = (start + section_len).min(num_samples);
-            let mut pos = start;
-            while pos < end {
-                while let Some(event) = next_event {
-                    if event.timing() as usize > pos {
-                        break;
-                    }
-                    self.handle_event(event);
-                    next_event = context.next_event();
-                }
-                let sub_end = next_event.map_or(end, |e| (e.timing() as usize).clamp(pos + 1, end));
-                self.source.render(pos - start, sub_end - start);
-                pos = sub_end;
-            }
-
-            let (Some(l), Some(r)) = (left.get_mut(start..end), right.get_mut(start..end)) else {
-                break;
-            };
-            self.source.mix_into(l, r);
-            let inputs = BlockInputs {
-                drop_tap: Some(self.source.drop_tap(drop_source, end - start)),
-                // The Tuned noise bed rings at the sounding notes.
-                notes: HeldNotes::from_notes(
-                    self.source.sounding_notes(),
-                    synth_params.osc1.octave,
-                ),
-                // The sub skips the wall and follows the step level.
-                sub: Some(self.source.sub_bus(end - start)),
-                sidechain: None,
-                // Not wired yet; never the onset detector of the FX.
-                cues: CueSource::Notes(ChordCues::NONE),
-                recatch: false,
-            };
-            // The mod wheel adds Grain and Blur (nothing at rest).
-            let mut params = engine_params;
-            params.texture = params.texture.with_mod_wheel(self.source.mod_wheel());
-            let report = self.engine.process_block_with(
-                l,
-                r,
-                &inputs,
-                &params,
-                &transport.advanced_by(start, self.sample_rate),
-            );
-            if editor_open {
-                self.feed.push(l, r, &report);
-                self.status.publish(&report);
-            }
-            start = end;
-        }
-        // Events timed past the end of the buffer (should not happen).
-        while let Some(event) = next_event {
-            self.handle_event(event);
-            next_event = context.next_event();
-        }
+        self.run(left, right, &transport, || context.next_event());
         PROCESS_STATUS
     }
 }
@@ -568,6 +617,8 @@ mod tests {
             "sub_lvl",
             "d1_drive",
             "ch_slot",
+            "rv_follow",
+            "rv_melt",
         ] {
             assert!(ids.iter().any(|i| i == id), "{id}");
         }
@@ -704,6 +755,157 @@ mod tests {
         assert_eq!(p("tx_bed"), r#"String("vinyl")"#);
         assert_eq!(p("sub_lvl"), "F32(0.0)");
         assert!(!state.params.contains_key("sc_amount"));
-        assert!(state.fields["ab"].contains("\"version\":3"));
+        assert!(state.fields["ab"].contains("\"version\":4"));
+    }
+
+    const SR: f32 = 48_000.0;
+
+    struct NoInit;
+    impl InitContext<FrailitySynth> for NoInit {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn execute(&self, _: ()) {}
+        fn set_latency_samples(&self, _: u32) {}
+        fn set_current_voice_capacity(&self, _: u32) {}
+    }
+
+    /// A plugin initialized as a host would, after `set` changed its params.
+    fn plugin(set: impl FnOnce(&mut FrailitySynthParams)) -> FrailitySynth {
+        let mut p = FrailitySynth::default();
+        set(Arc::get_mut(&mut p.params).expect("sole owner"));
+        let config = BufferConfig {
+            sample_rate: SR,
+            min_buffer_size: None,
+            max_buffer_size: 512,
+            process_mode: ProcessMode::Realtime,
+        };
+        assert!(p.initialize(&FrailitySynth::AUDIO_IO_LAYOUTS[0], &config, &mut NoInit));
+        p
+    }
+
+    fn note(timing: u32, note: u8, velocity: f32) -> NoteEvent<()> {
+        NoteEvent::NoteOn {
+            timing,
+            voice_id: None,
+            channel: 0,
+            note,
+            velocity,
+        }
+    }
+
+    /// The cues of the chunk `start..start + 512` with `events` in it.
+    fn cues(p: &mut FrailitySynth, start: usize, events: &[NoteEvent<()>]) -> Vec<usize> {
+        let mut events = events.iter().copied();
+        let mut next = events.next();
+        p.render_chunk(start, start + 512, &mut next, || events.next())
+            .iter()
+            .collect()
+    }
+
+    /// One cue per chord, at the note's offset in the engine chunk, counted
+    /// by the samples rendered between notes.
+    #[test]
+    fn note_ons_cue_at_their_offsets_in_the_chunk() {
+        let mut p = plugin(|_| {});
+        // 100, then a strum note.
+        assert_eq!(
+            cues(&mut p, 0, &[note(100, 57, 0.8), note(200, 60, 0.8)]),
+            [100]
+        );
+        for k in 1..13 {
+            assert!(cues(&mut p, k * 512, &[]).is_empty());
+        }
+        // 7000 is within 150 ms (7200 samples) of the cue at 100.
+        assert!(cues(&mut p, 13 * 512, &[note(7000, 62, 0.8)]).is_empty());
+        // 7301 is not; a note with velocity 0 is a note off.
+        assert_eq!(
+            cues(
+                &mut p,
+                14 * 512,
+                &[note(7200, 62, 0.0), note(7301, 64, 0.8)]
+            ),
+            [7301 - 14 * 512]
+        );
+        // A host reset forgets the last chord.
+        p.reset();
+        assert_eq!(cues(&mut p, 0, &[note(10, 65, 0.8)]), [10]);
+    }
+
+    #[test]
+    fn releases_are_capped_only_while_frozen_and_following() {
+        for (freeze, follow) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut p = FrailitySynthParams::default();
+            p.wall.reverb_freeze = BoolParam::new("Reverb Freeze", freeze);
+            p.wall.reverb_follow = BoolParam::new("Reverb Follow", follow);
+            let want = (freeze && follow).then_some(150.0);
+            assert_eq!(p.synth_params().release_cap_ms, want, "{freeze} {follow}");
+        }
+    }
+
+    /// Level of the tone at `hz`, +-6 Hz, in `x`.
+    fn tone(x: &[f32], hz: f32) -> f32 {
+        (-6..=6)
+            .map(|d| {
+                let w = std::f32::consts::TAU * (hz + d as f32) / SR;
+                let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+                    let a = w * i as f32;
+                    (re + v * a.cos(), im + v * a.sin())
+                });
+                re * re + im * im
+            })
+            .sum()
+    }
+
+    /// Plays A3 and then E flat 4 into a frozen, fully wet wall and returns
+    /// how much louder the second note is than the first at the end, in dB.
+    fn second_chord_in_the_wall(follow: bool, recatch: bool) -> f32 {
+        let mut p = plugin(|p| {
+            p.wall.reverb_freeze = BoolParam::new("Reverb Freeze", true);
+            p.wall.reverb_follow = BoolParam::new("Reverb Follow", follow);
+            let full = FloatRange::Linear { min: 0.0, max: 1.0 };
+            p.wall.reverb_mix = FloatParam::new("Reverb Mix", 1.0, full);
+            p.wall.chop_depth = FloatParam::new("Chop Depth", 0.0, full);
+        });
+        let at = |s: f32| (s * SR) as usize;
+        let events = [
+            (at(0.0), 57, 0.8),
+            (at(1.5), 57, 0.0),
+            (at(3.0), 63, 0.8),
+            (at(4.5), 63, 0.0),
+        ];
+        let (mut l, mut r) = (vec![0.0; at(9.0)], vec![0.0; at(9.0)]);
+        let transport = fraility_dsp::Transport::default();
+        // Host buffers longer than the engine's chunks.
+        for (k, (l, r)) in l.chunks_mut(1_024).zip(r.chunks_mut(1_024)).enumerate() {
+            let start = k * 1_024;
+            if recatch && start == at(2.5) / 1_024 * 1_024 {
+                p.params.wall.request_recatch();
+            }
+            let end = start + l.len();
+            let mut due = events
+                .iter()
+                .filter(|e| (start..end).contains(&e.0))
+                .map(|&(t, n, v)| note((t - start) as u32, n, v));
+            p.run(l, r, &transport, || due.next());
+        }
+        let tail = &l[at(8.0)..];
+        10.0 * (tone(tail, 311.13) / tone(tail, 220.0)).log10()
+    }
+
+    #[test]
+    fn a_new_note_moves_the_frozen_wall_only_with_follow_or_a_recatch() {
+        let held = second_chord_in_the_wall(false, false);
+        assert!(held < -15.0, "the wall should keep A: {held} dB");
+        let followed = second_chord_in_the_wall(true, false);
+        assert!(
+            followed > 15.0,
+            "Follow should move to E flat: {followed} dB"
+        );
+        let recaught = second_chord_in_the_wall(false, true);
+        assert!(
+            recaught > 15.0,
+            "a re-catch should move to E flat: {recaught} dB"
+        );
     }
 }

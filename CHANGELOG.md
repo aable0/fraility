@@ -4,6 +4,16 @@ All notable changes to Fraility Synth and Fraility FX. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- Follow, a switch next to Freeze. While a chord is frozen, the next chord you play melts into the wall and replaces it, so you can play a whole progression as one endless wall. On the FX, a clear new hit in your input does it. While Follow is on, Play Over has no effect, and the synth shortens long releases.
+- Melt sets how long that change takes, from 50 ms to 10 s.
+- Follow and Melt are yours to set: loading a factory preset and Mutate leave Follow as it is, and loading a preset leaves Melt too.
+
+### Changed
+
+- Loading a preset that uses Freeze over an already frozen chord now catches the next chord you play. You no longer need to turn Freeze off first.
+
 ## [0.2.0] - 2026-12-19
 
 The first public release. VST3 and CLAP for Windows and Linux.

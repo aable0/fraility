@@ -23,11 +23,24 @@ impl History {
     /// Records the state of `slot` (the active one) before an action
     /// called `label`.
     pub fn record(&mut self, label: &str, slot: AbSlot, store: &impl ParamStore) {
+        self.record_keeping(label, slot, store, &[]);
+    }
+
+    /// [`Self::record`] for an action that never writes the params in `kept`:
+    /// Undo leaves them as they are by then.
+    pub fn record_keeping(
+        &mut self,
+        label: &str,
+        slot: AbSlot,
+        store: &impl ParamStore,
+        kept: &[&str],
+    ) {
         if self.entries.len() >= UNDO_LEVELS {
             self.entries.remove(0);
         }
-        self.entries
-            .push((slot, label.to_owned(), Snapshot::capture(store)));
+        let mut snapshot = Snapshot::capture(store);
+        snapshot.params.retain(|id, _| !kept.contains(&id.as_str()));
+        self.entries.push((slot, label.to_owned(), snapshot));
     }
 
     /// Restores the state before `slot`'s newest action and returns its
@@ -109,6 +122,18 @@ mod tests {
         }
         assert_eq!(h.len(), UNDO_LEVELS);
         assert_eq!(h.last_label(AbSlot::A), Some("20"));
+    }
+
+    #[test]
+    fn an_entry_can_leave_some_params_out() {
+        let store = FakeStore::with(&[("d1_drive", 0.3), ("rv_melt", 0.6)]);
+        let mut h = History::default();
+        h.record_keeping("PRESET", AbSlot::A, &store, &["rv_melt"]);
+        store.set("d1_drive", 0.9);
+        store.set("rv_melt", 0.2);
+        h.undo(AbSlot::A, &store, |_| true);
+        assert_eq!(store.get("d1_drive"), 0.3);
+        assert_eq!(store.get("rv_melt"), 0.2);
     }
 
     /// Fault: one stack for both A/B slots, so Undo after switching to B

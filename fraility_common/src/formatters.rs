@@ -1,7 +1,7 @@
 //! Value <-> string formatters for parameters nih-plug has no formatter for.
 //! These run on the GUI/host thread only.
 
-use fraility_dsp::reverb::{rt60_for_size, size_for_rt60};
+use fraility_dsp::reverb::{melt_seconds, rt60_for_size, size_for_rt60};
 use std::sync::Arc;
 
 type V2s<T> = Arc<dyn Fn(T) -> String + Send + Sync>;
@@ -65,6 +65,22 @@ pub fn s2v_ms_then_s() -> S2v<f32> {
         } else {
             s.parse().ok()
         }
+    })
+}
+
+/// Melt (`0..=1`) shown as the time a chord change takes.
+pub fn v2s_melt() -> V2s<f32> {
+    let time = v2s_ms_then_s();
+    Arc::new(move |melt| time(melt_seconds(melt) * 1_000.0))
+}
+
+pub fn s2v_melt() -> S2v<f32> {
+    let time = s2v_ms_then_s();
+    // The inverse of `melt_seconds`, which is exponential.
+    let (lo, hi) = (melt_seconds(0.0), melt_seconds(1.0));
+    Arc::new(move |s| {
+        let ms = time(s)?;
+        Some(((ms / 1_000.0 / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0))
     })
 }
 
