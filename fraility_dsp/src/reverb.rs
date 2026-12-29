@@ -143,6 +143,10 @@ const MAKE_UP_MAX: f32 = 7.943_282;
 /// A capture this far below the wall (-20 dB, power) is a stray noise, not a
 /// chord: even with the make-up gain the wall would all but vanish.
 const STRAY_CAPTURE: f32 = 0.01;
+/// A chord this far above the reference (12 dB, power) shows that the reference
+/// was wrong: noise or a faint tail, not playing. The synth's whole velocity
+/// range is about 10.5 dB, so an accent stays below it.
+const NEW_REFERENCE: f32 = 15.848_932;
 /// The old chord's gain is the root of the power left to it, which would end
 /// in a corner (a click); this rounds it off.
 const LEAVE_ROUND: f32 = 0.2;
@@ -566,8 +570,22 @@ enum Reference {
     Tail,
     /// Fixed by the first change. It stays while chords come and go that the
     /// make-up gain cannot bring all the way, so the wall neither creeps nor
-    /// stays down after a quiet one.
+    /// stays down after a quiet one. Only a chord more than 12 dB louder
+    /// replaces it (`NEW_REFERENCE`).
     Fixed(f32),
+}
+
+/// A change cut short: how far it is through its last `HURRY_MS`, and where it
+/// was when they began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hurry {
+    at: f32,
+    step: f32,
+    pos: f32,
+    rise: f32,
+    /// None before the lock (the old tank blew up): the capture goes on, only
+    /// the new chord's fade-in is cut short.
+    settle: Option<f32>,
 }
 
 /// Where a chord change is heading, with its speed (progress per sample).
@@ -576,7 +594,7 @@ enum Pace {
     /// Forward at the Melt knob's speed.
     Melt,
     /// Forward to the end: another cue came, or Freeze went off.
-    Hurry(f32),
+    Hurry(Hurry),
     /// Back to the old chord: the capture was empty or a stray noise.
     Drop(f32),
 }
@@ -640,6 +658,9 @@ struct Melt {
     target: f32,
     rise: f32,
     rise_step: f32,
+    /// The chord is its own reference: the power gain it had at its lock,
+    /// from where it goes to 1.
+    natural: Option<f32>,
     /// Started by a re-catch, which takes a chord however quiet.
     recatch: bool,
 }
@@ -659,6 +680,7 @@ impl Melt {
             target: 0.0,
             rise: 0.0,
             rise_step: 0.0,
+            natural: None,
             recatch: cue.recatch,
         }
     }
@@ -671,14 +693,24 @@ impl Melt {
         matches!(self.pace, Pace::Drop(_))
     }
 
-    /// Goes to the end within `len` samples.
+    /// Goes to the end within `len` samples, picking up speed gently: a fade
+    /// that changes its speed at once ticks.
     fn hurry(&mut self, len: u32) {
-        self.pace = Pace::Hurry((1.0 - self.pos) / len as f32);
-        self.rise_step = (1.0 - self.rise) / len as f32;
-        self.settle(len);
-        if let Some(s) = &mut self.settle {
-            s.step = s.step.max((1.0 - s.pos) / len as f32);
+        if matches!(self.pace, Pace::Hurry(h) if h.settle.is_some()) {
+            return;
         }
+        self.settle(len);
+        self.rush(len);
+    }
+
+    fn rush(&mut self, len: u32) {
+        self.pace = Pace::Hurry(Hurry {
+            at: 0.0,
+            step: 1.0 / len as f32,
+            pos: self.pos,
+            rise: self.rise,
+            settle: self.settle.map(|s| s.pos),
+        });
     }
 
     /// Starts handing the whole wall to the new chord.
@@ -691,33 +723,72 @@ impl Melt {
         }
     }
 
+    /// Decides at the lock, once, whether the chord (of loudness `new`) is to
+    /// be matched to the reference or replaces it. It is only then that all of
+    /// the chord has been heard; until then it is turned down like any other,
+    /// and the way back up takes the rest of the Melt time, at least 100 ms
+    /// per dB.
+    fn choose_reference(&mut self, new: f32) {
+        if new > NEW_REFERENCE * self.target {
+            let r = share(self.wall, new);
+            let gain = make_up(r * self.level(), new);
+            // (`gains` takes the share `r` of it again.)
+            self.natural = Some((gain * gain / r).min(1.0));
+            self.target = new;
+            self.rise = 0.0;
+        }
+    }
+
     /// One sample further. Returns whether the change is over.
     #[inline]
     fn advance(&mut self, melt_step: f32, settle_len: u32) -> bool {
         if self.pace == Pace::Melt && self.rise < 1.0 {
             // 100 ms per dB, up to the reach of the make-up gain.
-            let far = if self.wall > 0.0 && self.target > 0.0 {
+            let far = if let Some(start) = self.natural {
+                -10.0 * start.log10()
+            } else if self.wall > 0.0 && self.target > 0.0 {
                 10.0 * (self.target / self.wall).log10().abs()
             } else {
                 0.0
             };
             let len = settle_len as f32 * (far / 3.0).clamp(1.0, 3.0);
-            self.rise_step = melt_step.min(1.0 / len);
+            self.rise_step = if self.natural.is_none() {
+                melt_step.min(1.0 / len)
+            } else if self.pos < 1.0 {
+                // Up when the fade is, not a whole Melt time from here.
+                ((1.0 - self.rise) * melt_step / (1.0 - self.pos)).min(1.0 / len)
+            } else {
+                1.0 / len
+            };
         }
         self.rise = (self.rise + self.rise_step).min(1.0);
-        self.pos = match self.pace {
-            Pace::Melt => self.pos + melt_step,
-            Pace::Hurry(step) => self.pos + step,
-            Pace::Drop(step) => self.pos - step,
+        if let Some(s) = &mut self.settle {
+            s.pos = (s.pos + s.step).min(1.0);
         }
-        .clamp(0.0, 1.0);
-        let settled = match &mut self.settle {
-            Some(s) => {
-                s.pos = (s.pos + s.step).min(1.0);
-                s.pos >= 1.0
+        match &mut self.pace {
+            Pace::Melt => self.pos += melt_step,
+            Pace::Drop(step) => self.pos -= *step,
+            Pace::Hurry(h) => {
+                h.at = (h.at + h.step).min(1.0);
+                // On at its own speed until the hurry overtakes it. The fades
+                // end flat by themselves, the level has to be led there.
+                let gain = h.at * h.at;
+                let flat = gain * (3.0 - 2.0 * h.at);
+                self.pos = (self.pos + melt_step).max(h.pos + (1.0 - h.pos) * gain);
+                self.rise = self.rise.max(h.rise + (1.0 - h.rise) * flat);
+                if let (Some(s), Some(from)) = (&mut self.settle, h.settle) {
+                    s.pos = s.pos.max(from + (1.0 - from) * gain);
+                }
+                if h.at >= 1.0 {
+                    (self.pos, self.rise) = (1.0, 1.0);
+                    if h.settle.is_none() {
+                        self.pace = Pace::Melt;
+                    }
+                }
             }
-            None => false,
-        };
+        }
+        self.pos = self.pos.clamp(0.0, 1.0);
+        let settled = self.settle.is_some_and(|s| s.pos >= 1.0);
         if self.is_dropping() {
             self.pos <= 0.0
         } else {
@@ -728,7 +799,11 @@ impl Melt {
     /// Loudness of the wall at this point of the change.
     #[inline]
     fn level(&self) -> f32 {
-        if self.wall <= 0.0 || self.target <= 0.0 || self.rise >= 1.0 {
+        if self.rise >= 1.0 || self.target <= 0.0 {
+            self.target
+        } else if let Some(start) = self.natural {
+            self.target * start.powf(1.0 - self.rise)
+        } else if self.wall <= 0.0 {
             self.target
         } else {
             self.wall * (self.target / self.wall).powf(self.rise)
@@ -1135,6 +1210,10 @@ impl LushReverb {
             // One that was leaving for a capture may stay after all.
             Spare::Layer { .. } => spare.gain.set_target(1.0, self.hurry_len),
             Spare::Melt(m) if !m.is_dropping() && (m.settle.is_some() || is_chord(m, spare)) => {
+                if m.settle.is_none() {
+                    // Freeze may be back before the change has ended.
+                    m.choose_reference(spare.loudness.mean);
+                }
                 m.hurry(self.hurry_len);
                 spare.unlock(freeze_len, gain_len);
                 return;
@@ -1206,6 +1285,7 @@ impl LushReverb {
                     if m.settle.is_none() {
                         self.room_quiet = false;
                         spare.lock(self.freeze_len);
+                        m.choose_reference(spare.loudness.mean);
                     }
                     m.hurry(self.hurry_len);
                 } else {
@@ -1292,12 +1372,15 @@ impl LushReverb {
         };
         m.watch.tick(input, self.input_coeff);
         let [held, spare] = roles(&mut self.tanks, self.held);
-        // (A tank that blew up is empty; the wall was as loud as before.)
-        if held.level > TANK_EMPTY {
+        // (A tank that blew up is empty; the wall was as loud as before. And a
+        // capture on its way out keeps its gain, even if Freeze locks the wall
+        // again meanwhile and starts to measure it anew.)
+        if held.level > TANK_EMPTY && !m.is_dropping() {
             m.wall = held.wall_loudness();
         }
         if !m.is_dropping() {
             m.target = match self.reference {
+                _ if m.natural.is_some() => spare.loudness.mean,
                 Reference::Wall => m.wall,
                 Reference::Tail => m.wall.max(spare.loudness.mean),
                 Reference::Fixed(loudness) => loudness,
@@ -1310,6 +1393,7 @@ impl LushReverb {
                 if is_chord(m, spare) {
                     self.room_quiet = false;
                     spare.lock(self.freeze_len);
+                    m.choose_reference(new);
                     // A chord too quiet for the make-up gain takes the wall
                     // down with it: 100 ms per dB, not a jump.
                     let short = 10.0 * (share(m.wall, new) * MAKE_UP_MAX).min(1.0).log10();
@@ -1546,7 +1630,7 @@ impl LushReverb {
         let held_wet = held.tick(inject, &ctl, &self.lfo_inc).unwrap_or_else(|| {
             // It blew up and cleared itself: the new chord comes in at once.
             if let Spare::Melt(m) = &mut self.spare {
-                m.pace = Pace::Hurry(1.0 / self.hurry_len as f32);
+                m.rush(self.hurry_len);
             }
             [0.0; 2]
         });

@@ -533,7 +533,7 @@ mod tests {
     use super::*;
     use crate::params::*;
     use crate::pocket::CEILING_DB;
-    use crate::test_util::{peak, rms, sine, Noise, SR};
+    use crate::test_util::{peak, rms, sine, spike, Noise, SR};
     use crate::util::db_to_gain;
 
     fn engine(max_block: usize) -> WallEngine {
@@ -1905,6 +1905,48 @@ mod tests {
         e.reset();
         let apart = play(&mut e, SECOND);
         assert!(apart > 20.0, "missed: {apart:.1} dB");
+    }
+
+    /// The FX waits armed over a noisy input. The noise locks Freeze, but it
+    /// does not set the level: the chords are as loud as without it.
+    #[test]
+    fn noise_before_the_first_chord_does_not_set_the_level() {
+        let p = followed(true);
+        for noise_s in [0.6, 4.0] {
+            let at: Vec<(f32, f32)> = [FIRST, SECOND, FIRST, SECOND, FIRST]
+                .iter()
+                .enumerate()
+                .map(|(i, root)| (noise_s + 4.0 * i as f32, *root))
+                .collect();
+            let n = ((noise_s + 20.0) * SR) as usize;
+            let walls = |noise_db: Option<f32>| {
+                let mut src = hits(n, &at, 1.2);
+                if let Some(level) = noise_db {
+                    // (`rms` of `Noise` is 0.577 of its amplitude.)
+                    let amp = crate::util::db_to_gain(level) / 0.577;
+                    let len = (noise_s * SR) as usize;
+                    src[..len].copy_from_slice(&Noise::new(9).block(len, amp));
+                }
+                let (y, _) = follow_run(&p, &src, 256, None, None);
+                let levels: Vec<f32> = at
+                    .iter()
+                    .map(|(t, _)| {
+                        let end = ((t + 4.0) * SR) as usize;
+                        20.0 * rms(&y[end - SR as usize..end]).log10()
+                    })
+                    .collect();
+                let (click, _) = spike(&y[(noise_s * SR) as usize..]);
+                eprintln!("noise {noise_db:?} for {noise_s} s: {levels:.1?} dB, click {click:.2}");
+                assert!(click < 2.0, "click {click}");
+                levels
+            };
+            let fresh = walls(None);
+            for level in [-50.0, -40.0] {
+                for (a, b) in walls(Some(level)).iter().zip(&fresh) {
+                    assert!((a - b).abs() < 3.0, "{level} dBFS: {a:.1} / {b:.1} dB");
+                }
+            }
+        }
     }
 
     /// A re-catch with Follow off waits for the next hit. The chord that is

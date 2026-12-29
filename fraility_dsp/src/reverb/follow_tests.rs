@@ -2,7 +2,7 @@
 //! it is off.
 
 use super::*;
-use crate::test_util::{peak, rms, Noise, SR};
+use crate::test_util::{peak, rms, spike, Noise, SR};
 use crate::util::db_to_gain;
 
 /// Four detuned saws through a hard tanh: a sustained fuzzed chord.
@@ -276,21 +276,6 @@ fn spread(levels: &[f32]) -> (f32, f32) {
     (sorted[0] - median, sorted[sorted.len() - 1] - median)
 }
 
-/// The largest second difference relative to its 10 ms surroundings (the
-/// measure of `size_sweep_is_click_free`), and where it is.
-fn spike(y: &[f32]) -> (f32, usize) {
-    let d2: Vec<f32> = y
-        .windows(3)
-        .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
-        .collect();
-    (480..d2.len() - 480)
-        .map(|i| {
-            let around = d2[i - 480..i - 2].iter().chain(&d2[i + 3..i + 480]);
-            (d2[i] / around.fold(1e-7_f32, |m, v| m.max(*v)), i)
-        })
-        .fold((0.0, 0), |m, v| if v.0 > m.0 { v } else { m })
-}
-
 fn assert_no_click(what: &str, y: &[f32]) {
     let (ratio, at) = spike(y);
     eprintln!("{what}: spike ratio {ratio:.2} at {:.3} s", at as f32 / SR);
@@ -437,6 +422,173 @@ fn a_quiet_chord_does_not_pull_the_wall_down_for_good() {
     }
 }
 
+/// Freeze locked onto something faint: an intro chord 18 dB down, or a noise
+/// that was there before the playing. The first normal chord sets the level
+/// anew, as loud as with a fresh Freeze.
+#[test]
+fn a_faint_first_wall_does_not_set_the_level() {
+    let faint = |rig: &mut Rig, noise: Option<f32>| match noise {
+        None => play(rig, 3, -18.0),
+        // (`rms` of `Noise` is 0.577 of its amplitude.)
+        Some(level) => {
+            let src = Noise::new(5).block(secs(2.0), db_to_gain(level) / 0.577);
+            rig.chord(&src)
+        }
+    };
+    for melt in [0.0, 0.6, 0.8] {
+        for noise in [None, Some(-50.0), Some(-40.0)] {
+            let mut rig = Rig::new(ReverbParams { melt, ..FOLLOW });
+            let mut fresh = Rig::new(ReverbParams { melt, ..FOLLOW });
+            faint(&mut rig, noise);
+            assert_eq!(rig.r.freeze_state(), (false, true));
+            for chord in 0..3 {
+                let mut y = play(&mut rig, chord, 0.0);
+                play(&mut fresh, chord, 0.0);
+                let off = rig.level(4.0) - fresh.level(4.0);
+                y.truncate(secs(4.0));
+                eprintln!("melt {melt}, noise {noise:?}, chord {chord}: {off:+.1} dB");
+                assert!(off.abs() < 3.0, "chord {chord}: {off:+.1} dB");
+                assert_no_click("after a faint wall", &y);
+            }
+            assert_eq!(rig.changes, 3);
+        }
+    }
+}
+
+/// The same with low sines, over which a click stands out, for chords that
+/// end by themselves, by the next cue, or are held.
+#[test]
+fn a_new_reference_is_click_free() {
+    for melt in [0.0, 0.3, 0.6, 1.0] {
+        for (held, slot) in [(0.1, 2.5), (0.4, 0.4), (1.0, 2.5), (2.5, 3.0)] {
+            let p = ReverbParams {
+                sway: 0.0,
+                melt,
+                ..FOLLOW
+            };
+            let mut rig = Rig::new(p);
+            rig.chord(&sines(LOW_2, 2.0, 0.2 * db_to_gain(-24.0)));
+            let mut y = rig.run(&silence(0.5), &[]);
+            for chord in [LOW, LOW_3] {
+                y.extend(rig.chord(&sines(chord, held, 0.2)));
+                y.extend(rig.run(&silence(slot - held), &[]));
+            }
+            y.extend(rig.run(&silence(1.0), &[]));
+            assert_no_click(&format!("melt {melt}, held {held} s"), &y);
+        }
+    }
+}
+
+/// A chord cut short by the next cue sets the level anew as well: the quieter
+/// one after it is brought up to it.
+#[test]
+fn a_chord_cut_short_can_be_the_new_reference() {
+    let last = |faint: bool| {
+        let mut rig = Rig::new(FOLLOW);
+        if faint {
+            play(&mut rig, 3, -18.0);
+        }
+        rig.chord(&stab(0, 0.6, 0.6));
+        play(&mut rig, 1, -8.0);
+        rig.level(4.0)
+    };
+    let off = last(true) - last(false);
+    assert!(off.abs() < 3.0, "{off:+.1} dB");
+}
+
+/// So does one that Freeze off, for a moment, cuts short before its lock.
+#[test]
+fn a_new_reference_survives_a_freeze_toggle() {
+    let mut fresh = Rig::new(FOLLOW);
+    play(&mut fresh, 0, 0.0);
+    let normal = fresh.level(4.0);
+    let mut rig = Rig::new(FOLLOW);
+    play(&mut rig, 3, -24.0);
+    let mut y = rig.chord(&stab(0, 1.0, 1.0));
+    rig.p.freeze = false;
+    y.extend(rig.run(&silence(0.03), &[]));
+    rig.p.freeze = true;
+    y.extend(rig.run(&silence(1.0), &[]));
+    assert_eq!((rig.changes, rig.r.freeze_state()), (1, (false, true)));
+    let off = rig.level(4.0) - normal;
+    assert!(off.abs() < 3.0, "{off:+.1} dB");
+    assert_no_click("freeze off and on", &y);
+}
+
+/// Freeze off drops a stray capture, and is on again before that has faded:
+/// locking the wall anew does not move the fading one's gain.
+#[test]
+fn freeze_back_on_during_a_dropped_capture_is_click_free() {
+    let p = ReverbParams {
+        sway: 0.0,
+        melt: 0.0,
+        ..FOLLOW
+    };
+    let mut rig = Rig::new(p);
+    rig.chord(&sines(LOW_3, 2.0, 0.2 * db_to_gain(-18.0)));
+    let mut y = Vec::new();
+    for (chord, level, held, rest) in [
+        (LOW, 0.0, 1.0, 0.3),
+        (LOW_2, -24.0, 0.4, 0.3),
+        (LOW_3, 0.0, 0.4, 0.3),
+        (LOW, -8.0, 0.4, 0.3),
+        (LOW_2, -24.0, 0.25, 0.0),
+    ] {
+        y.extend(rig.chord(&sines(chord, held, 0.2 * db_to_gain(level))));
+        y.extend(rig.run(&silence(rest), &[]));
+    }
+    rig.p.freeze = false;
+    y.extend(rig.run(&silence(0.03), &[]));
+    assert!(matches!(&rig.r.spare, Spare::Melt(m) if m.is_dropping()));
+    rig.p.freeze = true;
+    y.extend(rig.run(&silence(0.5), &[]));
+    assert_no_click("freeze back on", &y);
+}
+
+/// The old tank blew up during a capture: the new chord fades in at once, but
+/// its lock still hands over the level gently.
+#[test]
+fn a_rushed_capture_still_settles() {
+    let cue = Cue {
+        age: 0,
+        recatch: false,
+    };
+    let mut m = Melt::new(cue, 1);
+    (m.wall, m.target) = (1.0, 1.0);
+    let advance = |m: &mut Melt| m.advance(1e-6, secs(0.3) as u32);
+    m.rush(secs(0.06) as u32);
+    for _ in 0..secs(0.1) {
+        assert!(!advance(&mut m));
+    }
+    assert_eq!(m.pos, 1.0);
+    let before = m.gains(0.1);
+    m.settle(secs(0.3) as u32);
+    advance(&mut m);
+    assert!((m.gains(0.1).1 - before.1).abs() < 1e-3);
+    assert!((0..secs(0.31)).any(|_| advance(&mut m)), "never ends");
+}
+
+/// An accent is no new reference: up to 12 dB louder, a chord is brought to
+/// the wall and the later ones keep to it.
+#[test]
+fn an_accent_does_not_move_the_wall() {
+    let mut rig = Rig::new(FOLLOW);
+    play(&mut rig, 1, -8.0);
+    let wall = rig.level(4.0);
+    for (chord, level) in [(1, 0.0), (2, -8.0), (1, 1.5), (3, -8.0)] {
+        let y = play(&mut rig, chord, level);
+        assert_no_click("accent", &y);
+        let off = rig.level(4.0) - wall;
+        eprintln!("chord {chord} at {level:+} dB: {off:+.1} dB");
+        assert!(off.abs() < 1.5, "chord {chord} at {level} dB: {off:+.1} dB");
+    }
+    // The same chord more than 12 dB above it is one.
+    let y = play(&mut rig, 1, 6.0);
+    assert_no_click("new reference", &y);
+    let off = rig.level(4.0) - wall;
+    assert!((off - 14.0).abs() < 1.5, "{off:+.1} dB");
+}
+
 /// Freeze pressed over what is left of a tail: the first chord sets the
 /// level, as loud as with a fresh Freeze, and the later ones keep to it.
 #[test]
@@ -483,6 +635,40 @@ fn a_loud_tail_sets_the_level() {
         play(&mut rig, chord, level);
         let off = rig.level(4.0) - wall;
         assert!(off.abs() < 1.5, "chord {chord}: {off:+.1} dB");
+    }
+}
+
+/// The old chord's gain reaches 0 without a corner: its slope never moves by
+/// more than a small part of the fade's own. (A bare root ends at full slope.)
+#[test]
+fn the_old_chord_leaves_without_a_corner() {
+    let step = 1.0 / (MELT_MIN_S * SR);
+    for ratio in [0.1, 0.5, 1.0, 2.0, 8.0] {
+        // The change ends by itself, or is cut short.
+        for hurry_at in [None, Some(300)] {
+            let cue = Cue {
+                age: 0,
+                recatch: false,
+            };
+            let mut m = Melt::new(cue, 1);
+            (m.wall, m.target) = (1.0, 1.0);
+            m.settle(secs(0.3) as u32);
+            let mut old = vec![m.gains(ratio).0; 2];
+            for i in 0..secs(1.0) {
+                if hurry_at == Some(i) {
+                    m.hurry(secs(0.06) as u32);
+                }
+                m.advance(step, secs(0.3) as u32);
+                old.push(m.gains(ratio).0);
+            }
+            assert_eq!(old[old.len() - 1], 0.0);
+            let worst = old
+                .windows(3)
+                .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs() / (FRAC_PI_2 * step))
+                .fold(0.0, f32::max);
+            eprintln!("new/old {ratio}, hurry {hurry_at:?}: {worst:.4} of the slope");
+            assert!(worst < 0.05, "new/old {ratio}, hurry {hurry_at:?}: {worst}");
+        }
     }
 }
 
