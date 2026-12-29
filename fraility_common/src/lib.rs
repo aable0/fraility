@@ -6,6 +6,7 @@
 //! - [`ab`]: A/B State Compare
 //! - [`mutate`]: constrained randomization
 //! - [`migrate`]: loading state saved by older versions
+//! - [`user_presets`]: the user's own preset files
 //! - [`gui`]: the shared egui editor, widgets and param store
 //!
 //! The DSP itself lives in the dependency-free `fraility_dsp` crate.
@@ -19,6 +20,7 @@ pub mod migrate;
 pub mod mutate;
 pub mod patterns;
 pub mod presets;
+pub mod user_presets;
 pub mod wall;
 
 pub use fraility_dsp::feed::{FeedWriter, UiFeed};

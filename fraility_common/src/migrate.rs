@@ -152,6 +152,19 @@ pub fn migrate_state(state: &mut PluginState, scratch: &dyn Params) {
     }
 }
 
+/// Converts one serialized [`Snapshot`](crate::ab::Snapshot), as
+/// [`migrate_state`] does the A/B slots. A current one passes through.
+pub(crate) fn migrate_snapshot(snapshot: Value, scratch: &dyn Params) -> Value {
+    let map = scratch
+        .param_map()
+        .into_iter()
+        .map(|(id, ptr, _)| (id, ptr))
+        .collect();
+    let mut ab = serde_json::json!({ "stored": [snapshot] });
+    migrate_ab(&mut ab, &map);
+    ab["stored"][0].take()
+}
+
 fn convert_v1(bits: [u32; PATTERN_SLOTS]) -> PatternBits {
     bits.map(|b| pack_pattern(&pattern_from_v1(b)))
 }

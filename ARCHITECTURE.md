@@ -46,6 +46,7 @@ Source -> Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop Sequen
 - `audible.rs`: which params can be heard right now (dims controls, steers Mutate).
 - `history.rs`: 16-level undo for Mutate and preset loads, per A/B slot, not saved. It never restores Follow, and undoing a preset load leaves Melt too.
 - `presets.rs`: the 18 factory presets (`FACTORY`), `load_preset` (which leaves `PLAYING_PARAMS`, Follow and Melt, as they are), `render`.
+- `user_presets.rs`: the user's own presets, one JSON file each (`Library`); older snapshots are converted through `migrate` on load. GUI thread only.
 - `formatters.rs`: value and string formatters. Every float param parses typed text through one of these, which refuse NaN and infinity.
 - `gui/`: the shared egui editor. `editor.rs` layout and stage panels, `chop.rs` sequencer strip, `widgets.rs` knobs and switches, `scope.rs`, `curves.rs` EQ and decay displays, `scale.rs` window scale and fit, `status.rs` Freeze state, `store.rs` `GuiParamStore`, `nudge.rs` marking the project changed, `theme.rs`, `texture.rs` panel grain, `testing.rs` headless test harness.
 - `examples/render_presets.rs`: renders every factory preset to `target/demos/presets/`.
