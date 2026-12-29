@@ -36,7 +36,7 @@ use crate::wall::{DirtGroup, WallParams};
 use fraility_dsp::feed::{Column, UiFeed};
 use fraility_dsp::reverb::rt60_for_size;
 use fraility_dsp::{EngineParams, PATTERN_PRESETS};
-use nih_plug::prelude::{FloatParam, ParamSetter, Params};
+use nih_plug::prelude::{FloatParam, Param, ParamSetter, Params};
 use nih_plug_egui::egui::{
     self, pos2, vec2, Align, Align2, Color32, Context, Frame, Id, Key, LayerId, Layout, Mesh,
     Order, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder,
@@ -193,7 +193,6 @@ pub struct EditorState {
     last_beat_at: f64,
     frame: u64,
     overflow: Vec<String>,
-    nudge: Nudge,
     pub seq: SeqState,
     pub history: History,
     pub mutate: MutateOptions,
@@ -216,7 +215,6 @@ impl Default for EditorState {
             last_beat_at: f64::NEG_INFINITY,
             frame: 0,
             overflow: Vec::new(),
-            nudge: Nudge::default(),
             seq: SeqState::default(),
             history: History::default(),
             mutate: MutateOptions::default(),
@@ -298,8 +296,8 @@ pub fn draw(
     let (w, h) = window_size(spec.source_width);
     let design = vec2(w as f32, h as f32);
     let mut overflow = Vec::new();
-    // Every pattern edit this frame shows up as a difference at the end.
-    let patterns_before = wall.patterns.bits();
+    let nudge = spec.scale.nudge();
+    nudge.frame(spec.feed.heartbeat(), wall.dirt2.stereo_offset.as_ptr());
     let mut ep = wall.engine_params();
     if let Some(sc) = spec.sidechain {
         ep.pocket.sidechain = sc.value();
@@ -383,6 +381,7 @@ pub fn draw(
                 &layout,
                 playhead,
                 seq,
+                nudge,
                 (anchor, &mut toggle_menu),
                 drop_source,
             ));
@@ -395,13 +394,8 @@ pub fn draw(
             menus(ui, setter, state, spec, full);
         });
     state.overflow = overflow;
-    if wall.patterns.bits() != patterns_before {
-        state.nudge.mark();
-    }
     let pointer_down = ctx.input(|i| i.pointer.any_down());
-    state
-        .nudge
-        .flush(pointer_down, setter, &wall.dirt2.stereo_offset);
+    nudge.flush(pointer_down, setter.raw_context);
 }
 
 fn update_meters(state: &mut EditorState, feed: &UiFeed, time: f64) {
@@ -612,14 +606,8 @@ fn top_bar(
         RAILING_DIM,
     );
 
-    let store = || {
-        GuiParamStore::new(
-            setter.raw_context,
-            spec.params,
-            &wall.patterns,
-            &state.nudge.told,
-        )
-    };
+    let nudge = spec.scale.nudge();
+    let store = || GuiParamStore::new(setter.raw_context, spec.params, &wall.patterns, nudge);
     let [row1, row2] = layout.controls();
     let mut spilled = title_rect.right() + 2.0 * split > row1.left();
     spilled |= child(ui, row1, |ui| {
@@ -654,7 +642,7 @@ fn top_bar(
                 let target = if i == 0 { AbSlot::A } else { AbSlot::B };
                 if target != active {
                     wall.ab.switch_to(target, &store());
-                    state.nudge.mark();
+                    nudge.mark();
                     // The other slot's state is not this preset.
                     state.preset = None;
                 }
@@ -665,9 +653,9 @@ fn top_bar(
             if flat_button(ui, vec2(64.0, SWITCH_H + 4.0), &label, CYAN, false)
                 .on_hover_text("Copy the active state into the other slot")
                 .clicked()
+                && wall.ab.copy(from, from.other(), &store())
             {
-                wall.ab.copy(from, from.other(), &store());
-                state.nudge.mark();
+                nudge.mark();
             }
             let active = wall.ab.active();
             let undo = match state.history.depth(active) {
@@ -687,10 +675,13 @@ fn top_bar(
                 .clicked()
             {
                 let restores = undoable_ids(spec);
-                if let Some(label) = state
+                if let Some((label, moved)) = state
                     .history
                     .undo(active, &store(), |id| restores.contains(&id))
                 {
+                    if moved {
+                        nudge.mark();
+                    }
                     state.notice = format!("UNDID {label}");
                     state.preset = None;
                 }
@@ -714,7 +705,9 @@ fn top_bar(
                 state
                     .history
                     .record("MUTATE", wall.ab.active(), &store());
-                apply_mutation(wall, &store(), &state.mutate, seed_from_clock());
+                if apply_mutation(wall, &store(), &state.mutate, seed_from_clock()) {
+                    nudge.mark();
+                }
                 state.notice = "MUTATED".to_owned();
                 state.preset = None;
             }
@@ -755,7 +748,7 @@ fn top_bar(
                 if let Some(&s) = SCALES.get(i) {
                     if s != spec.scale.percent() {
                         spec.scale.set_percent(s);
-                        state.nudge.mark();
+                        nudge.mark();
                     }
                 }
             }
@@ -816,14 +809,8 @@ fn menus(
         return;
     }
     let wall = spec.wall;
-    let store = || {
-        GuiParamStore::new(
-            setter.raw_context,
-            spec.params,
-            &wall.patterns,
-            &state.nudge.told,
-        )
-    };
+    let nudge = spec.scale.nudge();
+    let store = || GuiParamStore::new(setter.raw_context, spec.params, &wall.patterns, nudge);
     const ITEM_H: f32 = 20.0;
     const COL_W: f32 = 176.0;
     let (anchor, cols, rows) = match menu {
@@ -903,7 +890,9 @@ fn menus(
                     &s,
                 );
                 let extra = (spec.preset_extra)(&(p.voicing)());
-                load_preset(p, wall, &s, &extra);
+                if load_preset(p, wall, &s, &extra) {
+                    nudge.mark();
+                }
                 state.preset = Some(p.name);
                 state.notice = format!("LOADED {}", p.name.to_uppercase());
                 state.menu = None;
@@ -938,7 +927,9 @@ fn menus(
                     wall.ab.active(),
                     &s,
                 );
-                s.patterns().set_pattern(wall.active_slot(), &p.steps);
+                if s.patterns().set_pattern(wall.active_slot(), &p.steps) {
+                    nudge.mark();
+                }
                 state.notice = format!("PATTERN {}", p.name.to_uppercase());
                 state.menu = None;
             }
@@ -1535,6 +1526,7 @@ fn chop_panel(
     layout: &EditorLayout,
     playhead: Option<usize>,
     seq: &mut SeqState,
+    nudge: &Nudge,
     (anchor, toggle_menu): (&mut Rect, &mut bool),
     drop_source: impl FnOnce(&mut Ui),
 ) -> Option<String> {
@@ -1666,14 +1658,16 @@ fn chop_panel(
         });
     });
 
-    sequencer(
+    if sequencer(
         ui,
         layout.steps(),
         &wall.patterns,
         wall.active_slot(),
         playhead,
         seq,
-    );
+    ) {
+        nudge.mark();
+    }
     spilled.then(|| "CHOP SEQUENCER".to_owned())
 }
 

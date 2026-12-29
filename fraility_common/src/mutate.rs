@@ -382,15 +382,23 @@ fn flip_steps(pattern: &mut Pattern, flips: usize, rng: &mut Rng) {
 
 /// Reads the live state, mutates it and writes the result back: changed
 /// params through `store`, the active pattern straight into the bank.
-pub fn apply_mutation(wall: &WallParams, store: &impl ParamStore, opts: &MutateOptions, seed: u32) {
+/// Returns whether a step changed.
+pub fn apply_mutation(
+    wall: &WallParams,
+    store: &impl ParamStore,
+    opts: &MutateOptions,
+    seed: u32,
+) -> bool {
     let mut before = wall.engine_params();
     before.chop.patterns = store.patterns().load();
     let after = mutate(&before, opts, seed);
     write_changes(wall, store, &before, &after);
     let slot = after.chop.slot;
-    if let Some(p) = after.chop.patterns.get(slot.index()) {
-        store.patterns().set_pattern(slot, p);
-    }
+    after
+        .chop
+        .patterns
+        .get(slot.index())
+        .is_some_and(|p| store.patterns().set_pattern(slot, p))
 }
 
 /// Writes the params whose targets differ between `before` and `after`.

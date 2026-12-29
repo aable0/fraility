@@ -60,13 +60,14 @@ pub struct FactoryPreset {
 }
 
 /// Writes the preset's wall params and patterns, plus `extra` (the
-/// plugin's own params, already normalized) through `store`.
+/// plugin's own params, already normalized) through `store`. Returns whether
+/// a step changed.
 pub fn load_preset(
     preset: &FactoryPreset,
     wall: &WallParams,
     store: &impl ParamStore,
     extra: &[(&'static str, f32)],
-) {
+) -> bool {
     let v = (preset.voicing)();
     for (id, value) in wall
         .targets(&v.engine)
@@ -75,9 +76,11 @@ pub fn load_preset(
     {
         store.write_param(id, value);
     }
+    let mut moved = false;
     for (slot, pattern) in PatternSlot::ALL.iter().zip(v.engine.chop.patterns) {
-        store.patterns().set_pattern(*slot, &pattern);
+        moved |= store.patterns().set_pattern(*slot, &pattern);
     }
+    moved
 }
 
 // ---------------------------------------------------------------------------

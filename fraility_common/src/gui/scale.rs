@@ -21,6 +21,7 @@
 //! [`fit`] scales the content down to fit (or centres it in a larger
 //! window) through an egui layer transform, which also maps the input.
 
+use super::nudge::Nudge;
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::{Editor, GuiContext, ParamPtr, ParentWindowHandle};
 use nih_plug_egui::egui::emath::TSTransform;
@@ -64,6 +65,8 @@ struct ScaleInner {
     /// mid-drag, the editor ends them, so no host is left with a parameter
     /// held "touched".
     gestures: Mutex<Vec<ParamPtr>>,
+    /// Edits not yet reported to the host; here for the same reason.
+    nudge: Nudge,
 }
 
 /// The persisted window scale (`#[persist = "ui-scale"]`); clones share
@@ -77,6 +80,7 @@ impl Default for UiScale {
             percent: AtomicU32::new(DEFAULT_SCALE),
             applied: AtomicU32::new(DEFAULT_SCALE),
             gestures: Mutex::new(Vec::new()),
+            nudge: Nudge::default(),
         }))
     }
 }
@@ -106,6 +110,10 @@ impl UiScale {
     /// Whether a chosen scale waits for the editor to reopen.
     pub fn pending(&self) -> bool {
         self.percent() != self.applied()
+    }
+
+    pub(super) fn nudge(&self) -> &Nudge {
+        &self.0.nudge
     }
 
     fn gestures(&self) -> std::sync::MutexGuard<'_, Vec<ParamPtr>> {
@@ -156,6 +164,8 @@ impl Drop for ScaledWindow {
     fn drop(&mut self) {
         drop(self.inner.take());
         self.scale.end_open_gestures(&*self.context);
+        // Closed in the middle of a paint: its release will never come.
+        self.scale.nudge().send(&*self.context);
     }
 }
 
@@ -263,6 +273,8 @@ impl Editor for ScaledEditor {
     }
 
     fn param_values_changed(&self) {
+        // The host loaded a state (or undid one).
+        self.scale.nudge().forget();
         self.inner.param_values_changed();
     }
 }
@@ -348,6 +360,36 @@ mod tests {
             "{log:?}"
         );
         assert!(!scale.gesture_closed(drive.as_ptr()), "already ended");
+    }
+
+    #[test]
+    fn dropping_the_window_mid_paint_still_tells_the_host() {
+        use crate::gui::testing::{Gesture, RecordingContext};
+        use nih_plug::prelude::{BoolParam, Param};
+        let switch = BoolParam::new("Switch", false);
+        let scale = UiScale::new();
+        let recorder = Arc::new(RecordingContext::default());
+        // A frame with the button held: the edit is marked, not yet sent.
+        scale.nudge().frame(0, switch.as_ptr());
+        scale.nudge().mark();
+        scale.nudge().flush(true, &*recorder);
+        assert_eq!(recorder.take(), []);
+        let window = || ScaledWindow {
+            inner: None,
+            scale: scale.clone(),
+            context: recorder.clone(),
+        };
+        drop(window());
+        assert_eq!(
+            recorder.take(),
+            [
+                Gesture::Begin("Switch".into()),
+                Gesture::Set("Switch".into(), 0.0),
+                Gesture::End("Switch".into()),
+            ]
+        );
+        drop(window());
+        assert_eq!(recorder.take(), [], "sent once");
     }
 
     #[test]

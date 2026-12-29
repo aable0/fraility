@@ -1,10 +1,10 @@
 //! A [`ParamStore`] over nih-plug's `GuiContext`, used by A/B and Mutate.
 
+use super::nudge::Nudge;
 use crate::ab::ParamStore;
 use crate::patterns::PatternBank;
 use nih_plug::prelude::{GuiContext, ParamPtr, Params};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Writes parameters as host-visible gestures (begin/set/end), so A/B and
 /// Mutate show up in the host's automation and undo like a knob move.
@@ -12,17 +12,17 @@ pub struct GuiParamStore<'a> {
     context: &'a dyn GuiContext,
     map: Vec<(String, ParamPtr)>,
     patterns: &'a PatternBank,
-    wrote: &'a AtomicBool,
+    nudge: &'a Nudge,
 }
 
 impl<'a> GuiParamStore<'a> {
     /// `params` is the plugin's top-level params, so A/B covers everything.
-    /// `wrote` is set once a param is written. Allocates (GUI thread only).
+    /// `nudge` hears of every param written. Allocates (GUI thread only).
     pub fn new(
         context: &'a dyn GuiContext,
         params: &dyn Params,
         patterns: &'a PatternBank,
-        wrote: &'a AtomicBool,
+        nudge: &'a Nudge,
     ) -> Self {
         Self {
             context,
@@ -32,7 +32,7 @@ impl<'a> GuiParamStore<'a> {
                 .map(|(id, ptr, _)| (id, ptr))
                 .collect(),
             patterns,
-            wrote,
+            nudge,
         }
     }
 }
@@ -60,7 +60,7 @@ impl ParamStore for GuiParamStore<'_> {
             self.context.raw_begin_set_parameter(ptr);
             self.context.raw_set_parameter_normalized(ptr, normalized);
             self.context.raw_end_set_parameter(ptr);
-            self.wrote.store(true, Ordering::Relaxed);
+            self.nudge.wrote(ptr, normalized);
         }
     }
 

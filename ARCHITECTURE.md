@@ -131,7 +131,7 @@ Also permanent: enum variant `#[id]` strings and order, `StepMode` codes, the `S
 
 ## Known limits
 
-- Pattern edits, A/B switches and copies and the window scale are not params, and nih-plug has no call to mark the project changed (a TODO in `params/persist.rs`). After such an edit the editor writes Dirt 2 Stereo Offset's own value back (`gui/nudge.rs`), which can record an automation point on that switch if automation recording is armed. REAPER 7.86 on Linux (VST3 and CLAP) then marks the project changed, unless nothing saved differs. Other hosts are untested.
+- Pattern edits, A/B switches and copies and the window scale are not params, and nih-plug has no call to mark the project changed (a TODO in `params/persist.rs`). After such an edit the editor writes Dirt 2 Stereo Offset's own value back (`gui/nudge.rs`), which can record an automation point on that switch if automation recording is armed; with the track in latch or write mode the gesture may start writing automation for it. REAPER 7.86 on Linux (VST3 and CLAP) then marks the project changed, unless nothing saved differs. Other hosts are untested.
 - Loading a Freeze preset over an already frozen tank keeps the old chord until Freeze is turned off and on.
 - The synth has no sidechain: nih-plug's VST3 `setBusArrangements` (pinned rev, `wrapper.rs` line 744) reads past the host's array for a plugin with an aux input and no main input. The FX keeps its 0.1 layout (no aux) as a second layout.
 - `1 Bar` and `2 Bars` are 4 and 8 quarter notes (`ChopRate::steps_per_beat`), whatever the time signature.
