@@ -346,6 +346,9 @@ impl Default for WallParams {
             freeze,
             shimmer,
             play_over,
+            // No host params yet.
+            follow: _,
+            melt: _,
         } = d.reverb;
         let tx = d.texture;
         Self {
@@ -471,6 +474,7 @@ impl WallParams {
                 freeze: self.reverb_freeze.value(),
                 shimmer: self.reverb_shimmer.value(),
                 play_over: self.reverb_play_over.value(),
+                ..ReverbParams::NEUTRAL
             },
             texture: TextureParams {
                 grain: self.grain.value(),

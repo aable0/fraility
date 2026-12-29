@@ -99,6 +99,11 @@ pub struct ReverbParams {
     pub shimmer: f32,
     /// While frozen, new input plays into a second, live reverb layer.
     pub play_over: bool,
+    /// While frozen, a new chord (a cue, see `follow.rs`) melts the wall into
+    /// it. Play Over has no effect meanwhile.
+    pub follow: bool,
+    /// How long a chord change takes, `0..=1` (0.05 s up to 10 s).
+    pub melt: f32,
 }
 
 impl ReverbParams {
@@ -110,6 +115,8 @@ impl ReverbParams {
         freeze: false,
         shimmer: 0.0,
         play_over: false,
+        follow: false,
+        melt: 0.6,
     };
 }
 
@@ -123,6 +130,8 @@ impl Default for ReverbParams {
             freeze: false,
             shimmer: 0.0,
             play_over: true,
+            follow: false,
+            melt: 0.6,
         }
     }
 }

@@ -581,6 +581,7 @@ mod tests {
                 freeze: false,
                 shimmer: 1.0,
                 play_over: true,
+                ..ReverbParams::NEUTRAL
             },
             texture: TextureParams {
                 grain: 1.0,

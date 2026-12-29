@@ -36,13 +36,25 @@
 //! sleeps, costing nothing). Leaving Freeze closes its input as the first tank
 //! reopens, and its tail rings out. Reset keeps the frozen tank and clears the
 //! live one.
+//!
+//! **Follow.** While frozen, a cue ("a new chord starts here", see `follow.rs`)
+//! opens the spare tank to the input (the *capture*). It locks 1.5 s later, or
+//! once the playing stops, and the wall melts from the old chord to the new
+//! one: the new tank fades in over the Melt time and the old one leaves only
+//! as fast as the new one replaces its power. A make-up gain, kept for as long
+//! as the new tank stays frozen, holds the wall at the old chord's level. Then
+//! the tanks swap roles and the old one is cleared, so between changes one
+//! tank runs. A cue during a change hurries it to its end first. A re-catch is
+//! Follow for a single cue. Follow and Play Over share the spare tank, so Play
+//! Over has no effect while Follow is on.
 
 use crate::biquad::{Biquad, Coeffs};
+use crate::follow::ChordCues;
 use crate::params::ReverbParams;
 use crate::util::{
     flush_denormal, lowpass_coeff, ms_to_samples, param01, sanitize, DelayLine, Ramp, Smoother,
 };
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 const N: usize = 8;
 /// FDN line lengths at 48 kHz (mutually prime, ~40-100 ms).
@@ -109,6 +121,33 @@ const BUTTERWORTH4_Q: [f32; 2] = [0.541_196_1, 1.306_563];
 const SHIMMER_GUARD: f32 = 2.0;
 /// Play Over (and Shimmer amount) fades.
 const LAYER_FADE_MS: f32 = 30.0;
+/// Melt time range, seconds.
+const MELT_MIN_S: f32 = 0.05;
+const MELT_MAX_S: f32 = 10.0;
+/// A capture locks this long after its cue...
+const CAPTURE_MS: f32 = 1_500.0;
+/// ...or once the input has fallen 30 dB below its peak, but not before this.
+/// Cues closer together than this are one chord.
+const CAPTURE_MIN_MS: f32 = 150.0;
+const CAPTURE_OVER: f32 = 0.031_622_776;
+/// Release of the input follower that watches for that fall.
+const INPUT_FOLLOW_MS: f32 = 10.0;
+/// After the lock the new chord takes over the wall's full level in this time.
+const SETTLE_MS: f32 = 300.0;
+/// Time for a change cut short by the next cue or by Freeze off, for a dropped
+/// capture and for a Play Over layer that has to leave.
+const HURRY_MS: f32 = 60.0;
+/// Limit of the make-up gain either way (9 dB), as a power ratio.
+const MAKE_UP_MAX: f32 = 7.943_282;
+/// A capture this far below the wall (-20 dB, power) is a stray noise, not a
+/// chord: even with the make-up gain the wall would all but vanish.
+const STRAY_CAPTURE: f32 = 0.01;
+/// The old chord's gain is the root of the power left to it, which would end
+/// in a corner (a click); this rounds it off.
+const LEAVE_ROUND: f32 = 0.2;
+/// Averaging time of a tank's loudness while it runs and once it is locked.
+const METER_LIVE_MS: f32 = 50.0;
+const METER_LOCKED_MS: f32 = 1_000.0;
 
 /// RT60 decay time in seconds for a Size / Decay value in `0..=1`
 /// (0.25 s up to 60 s, exponential). Used by the plugins to display Size.
@@ -123,6 +162,12 @@ pub fn size_for_rt60(rt60_s: f32) -> f32 {
     }
     let rt = rt60_s.clamp(RT60_MIN, RT60_MAX);
     (rt / RT60_MIN).ln() / (RT60_MAX / RT60_MIN).ln()
+}
+
+/// Melt time in seconds for a Melt value in `0..=1` (0.05 s up to 10 s,
+/// exponential). Used by the plugins to display Melt.
+pub fn melt_seconds(melt: f32) -> f32 {
+    MELT_MIN_S * (MELT_MAX_S / MELT_MIN_S).powf(param01(melt))
 }
 
 /// Line and diffuser length scale for a Size: 0.15 at 0, exponential up to
@@ -254,8 +299,23 @@ struct ShimmerCoeffs {
     lp: f32,
 }
 
+/// Running mean of a power over the last `cap` samples or so.
+#[derive(Debug, Clone, Copy, Default)]
+struct Meter {
+    mean: f32,
+    n: u32,
+}
+
+impl Meter {
+    #[inline]
+    fn tick(&mut self, power: f32, cap: u32) {
+        self.n = (self.n + 1).min(cap.max(1));
+        self.mean = flush_denormal(self.mean + (power - self.mean) / self.n as f32);
+    }
+}
+
 /// One FDN tank with its own delays, decay gains, level and shimmer.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Tank {
     lines: [DelayLine; N],
     damp: [f32; N],
@@ -274,6 +334,39 @@ struct Tank {
     shimmer: Shifter,
     /// Last wet output (the shimmer's input), before `OUTPUT_SCALE`.
     wet: [f32; 2],
+    /// 1 while locked by Freeze, 0 while running.
+    freeze: Ramp,
+    /// Output gain: Follow's make-up gain while locked, else 1.
+    gain: Ramp,
+    /// Mean square of `wet` (measured for a while after a lock, and during a
+    /// capture).
+    loudness: Meter,
+    /// Loudness of the wall this chord was matched to (0: not matched, its own
+    /// loudness counts). Handed on from chord to chord instead of measured
+    /// again, so the wall does not creep over many changes.
+    matched: f32,
+}
+
+impl Default for Tank {
+    fn default() -> Self {
+        Self {
+            lines: Default::default(),
+            damp: [0.0; N],
+            lfo_phase: [0.0; N],
+            delay: [0.0; N],
+            hold: None,
+            gains: [0.0; N],
+            comp: 0.0,
+            stale: false,
+            level: 0.0,
+            shimmer: Shifter::default(),
+            wet: [0.0; 2],
+            freeze: Ramp::new(0.0),
+            gain: Ramp::new(1.0),
+            loudness: Meter::default(),
+            matched: 0.0,
+        }
+    }
 }
 
 impl Tank {
@@ -284,14 +377,55 @@ impl Tank {
         self.damp = [0.0; N];
         self.level = 0.0;
         self.wet = [0.0; 2];
+        self.loudness = Meter::default();
+        self.matched = 0.0;
         self.shimmer.clear();
         for (i, phase) in self.lfo_phase.iter_mut().enumerate() {
             *phase = i as f32 / N as f32;
         }
     }
 
-    fn latch(&mut self) {
+    /// Clears the tank and hands it back unlocked at unity gain.
+    fn vacate(&mut self) {
+        self.clear();
+        self.hold = None;
+        self.freeze.snap(0.0);
+        self.gain.snap(1.0);
+    }
+
+    fn lock(&mut self, len: u32) {
+        self.freeze.set_target(1.0, len);
         self.hold = Some(self.delay.map(f32::round));
+        // A gain on its way back to 1 stays where it is.
+        self.gain.snap(self.gain.value());
+    }
+
+    /// Runs again, and the make-up gain goes.
+    fn unlock(&mut self, freeze_len: u32, gain_len: u32) {
+        self.freeze.set_target(0.0, freeze_len);
+        self.hold = None;
+        self.gain.set_target(1.0, gain_len);
+        self.matched = 0.0;
+    }
+
+    fn is_locked(&self) -> bool {
+        self.freeze.value() >= 1.0 && self.freeze.target() >= 1.0
+    }
+
+    #[inline]
+    fn power(&self) -> f32 {
+        0.5 * (self.wet[0] * self.wet[0] + self.wet[1] * self.wet[1])
+    }
+
+    /// Loudness of this tank in the wall.
+    #[inline]
+    fn wall_loudness(&self) -> f32 {
+        if self.matched > 0.0 {
+            self.matched
+        } else {
+            let gain = self.gain.value();
+            self.loudness.mean * gain * gain
+        }
     }
 
     /// Glides the delays towards `base * scale` (or the latched delays).
@@ -432,17 +566,240 @@ struct TickCtl {
     level_coeff: f32,
 }
 
+/// Where a chord change is heading, with its speed (progress per sample).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pace {
+    /// Forward at the Melt knob's speed.
+    Melt,
+    /// Forward to the end: another cue came, or Freeze went off.
+    Hurry(f32),
+    /// Back to the old chord: the capture was empty or a stray noise.
+    Drop(f32),
+}
+
+/// The new chord taking over the wall's full level (after its lock).
+#[derive(Debug, Clone, Copy)]
+struct Settle {
+    /// Share of the wall the old chord still held at the start.
+    left: f32,
+    pos: f32,
+    step: f32,
+}
+
+/// Listens to the reverb's input from a cue on, for the chord to end.
+#[derive(Debug, Clone, Copy)]
+struct Watch {
+    /// Samples since the cue.
+    age: u32,
+    /// Input peak follower and its highest value so far.
+    input: f32,
+    peak: f32,
+}
+
+impl Watch {
+    fn new(age: u32) -> Self {
+        Self {
+            age,
+            input: 0.0,
+            peak: 0.0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, input: f32, coeff: f32) {
+        self.age = self.age.saturating_add(1);
+        self.input = flush_denormal(input.max(self.input * coeff));
+        self.peak = self.peak.max(self.input);
+    }
+
+    /// The playing has stopped (30 dB below its peak).
+    #[inline]
+    fn is_over(&self, min_age: u32) -> bool {
+        self.age >= min_age && self.input < self.peak * CAPTURE_OVER
+    }
+}
+
+/// A chord change: the spare tank takes over from the held one.
+#[derive(Debug, Clone, Copy)]
+struct Melt {
+    watch: Watch,
+    /// Fade-in progress of the new chord, `0..=1`.
+    pos: f32,
+    pace: Pace,
+    settle: Option<Settle>,
+    /// Fades the capture's input in.
+    open: Ramp,
+    /// The new tank has been audible.
+    heard: bool,
+    /// Loudness of the wall, which the new chord is brought to.
+    wall: f32,
+    /// Started by a re-catch, which takes a chord however quiet.
+    recatch: bool,
+}
+
+impl Melt {
+    fn new(cue: Cue, open_len: u32) -> Self {
+        let mut open = Ramp::new(0.0);
+        open.set_target(1.0, open_len);
+        Self {
+            watch: Watch::new(cue.age),
+            pos: 0.0,
+            pace: Pace::Melt,
+            settle: None,
+            open,
+            heard: false,
+            wall: 0.0,
+            recatch: cue.recatch,
+        }
+    }
+
+    fn drop_capture(&mut self, len: u32) {
+        self.pace = Pace::Drop(self.pos.max(1.0e-3) / len as f32);
+    }
+
+    fn is_dropping(&self) -> bool {
+        matches!(self.pace, Pace::Drop(_))
+    }
+
+    /// Goes to the end within `len` samples.
+    fn hurry(&mut self, new: f32, len: u32) {
+        self.pace = Pace::Hurry((1.0 - self.pos) / len as f32);
+        self.settle(new, len);
+        if let Some(s) = &mut self.settle {
+            s.step = s.step.max((1.0 - s.pos) / len as f32);
+        }
+    }
+
+    /// Starts handing the whole wall to the new chord.
+    fn settle(&mut self, new: f32, len: u32) {
+        if self.settle.is_none() {
+            self.settle = Some(Settle {
+                left: 1.0 - share(self.wall, new),
+                pos: 0.0,
+                step: 1.0 / len as f32,
+            });
+        }
+    }
+
+    /// One sample further. Returns whether the change is over.
+    #[inline]
+    fn advance(&mut self, melt_step: f32) -> bool {
+        self.pos = match self.pace {
+            Pace::Melt => self.pos + melt_step,
+            Pace::Hurry(step) => self.pos + step,
+            Pace::Drop(step) => self.pos - step,
+        }
+        .clamp(0.0, 1.0);
+        let settled = match &mut self.settle {
+            Some(s) => {
+                s.pos = (s.pos + s.step).min(1.0);
+                s.pos >= 1.0
+            }
+            None => false,
+        };
+        if self.is_dropping() {
+            self.pos <= 0.0
+        } else {
+            settled && self.pos >= 1.0
+        }
+    }
+
+    /// Output gains `(old, new)`, from the loudness of the new tank. The
+    /// powers add up to the wall's: the new chord has the share `r * fade^2`
+    /// and the old one keeps the rest.
+    #[inline]
+    fn gains(&self, new: f32) -> (f32, f32) {
+        let r = match &self.settle {
+            Some(s) if s.pos >= 1.0 => 1.0,
+            Some(s) => {
+                let c = (s.pos * FRAC_PI_2).cos();
+                1.0 - s.left * c * c
+            }
+            None => share(self.wall, new),
+        };
+        let fade = if self.pos >= 1.0 {
+            1.0
+        } else {
+            (self.pos * FRAC_PI_2).sin()
+        };
+        let left = (1.0 - r * fade * fade).max(0.0);
+        let round = LEAVE_ROUND;
+        let old = ((left + round * round).sqrt() - round) / ((1.0 + round * round).sqrt() - round);
+        (old, fade * make_up(r * self.wall, new))
+    }
+}
+
+/// The two tanks as `[held, spare]`.
+#[inline]
+fn roles(tanks: &mut [Tank; 2], held: usize) -> [&mut Tank; 2] {
+    let [a, b] = tanks;
+    if held == 0 {
+        [a, b]
+    } else {
+        [b, a]
+    }
+}
+
+/// Whether a capture caught a chord that may replace the wall.
+#[inline]
+fn is_chord(m: &Melt, new: &Tank) -> bool {
+    m.heard && (m.recatch || new.loudness.mean >= STRAY_CAPTURE * m.wall)
+}
+
+/// How much of the wall's power the new chord can replace by itself: about
+/// `min(1, new / wall)`, without the corner (which would click).
+#[inline]
+fn share(wall: f32, new: f32) -> f32 {
+    if wall <= 0.0 {
+        return 1.0;
+    }
+    let ratio = (new / wall).min(100.0);
+    let square = ratio * ratio;
+    ratio / (1.0 + square * square).sqrt().sqrt()
+}
+
+/// Gain that brings power `have` to `want`, within the make-up limits; 1 when
+/// there is nothing to match.
+#[inline]
+fn make_up(want: f32, have: f32) -> f32 {
+    if want > 0.0 && have > 0.0 {
+        (want / have).clamp(1.0 / MAKE_UP_MAX, MAKE_UP_MAX).sqrt()
+    } else {
+        1.0
+    }
+}
+
+/// An accepted cue whose capture waits for the spare tank to be free.
+#[derive(Debug, Clone, Copy)]
+struct Cue {
+    /// Samples since the cue.
+    age: u32,
+    recatch: bool,
+}
+
+/// What the tank that does not hold the wall is doing.
+#[derive(Debug, Clone, Copy)]
+enum Spare {
+    /// Clear, and not running.
+    Asleep,
+    /// Play Over's live layer: fed, or still ringing (for so many samples
+    /// unfed and silent).
+    Layer { quiet: u32 },
+    /// Catching the new chord and melting it in.
+    Melt(Melt),
+}
+
 #[derive(Debug, Clone)]
 pub struct LushReverb {
     sample_rate: f32,
     /// Full-size loop read delays (`length - 1`).
     base: [f32; N],
-    /// Tank A (the frozen one) and B (Play Over's live layer).
     tanks: [Tank; 2],
-    /// Tank B is running (fed, or still ringing), and how long it has been
-    /// unfed and silent.
-    b_on: bool,
-    b_quiet: u32,
+    /// The tank that is the reverb, and the wall while frozen. The other one
+    /// is the spare.
+    held: usize,
+    spare: Spare,
+    queued: Option<Cue>,
     diffusers: [[Allpass; 4]; 2],
     lfo_inc: [f32; N],
     max_depth: f32,
@@ -452,9 +809,20 @@ pub struct LushReverb {
     sway: Smoother,
     shimmer: Smoother,
     play_over: Ramp,
-    freeze: Ramp,
     freeze_len: u32,
     layer_len: u32,
+    follow: bool,
+    /// Follow the next cue even with Follow off.
+    recatch: bool,
+    /// Melt progress per sample.
+    melt_step: f32,
+    hurry_len: u32,
+    settle_len: u32,
+    capture_len: u32,
+    capture_min: u32,
+    input_coeff: f32,
+    meter_live: u32,
+    meter_locked: u32,
     last_size: f32,
     /// The room (delays, gains) is at rest: skip its per-sample update.
     room_quiet: bool,
@@ -474,8 +842,12 @@ pub struct LushReverb {
     armed: bool,
     arm_count: u32,
     arm_need: u32,
-    /// Freeze parameter as last seen by `set_params`.
+    /// Follow is on and a cue came while armed: the first chord, which locks
+    /// as soon as it ends (the tank would lose level until `arm_need`).
+    first: Option<Watch>,
+    /// Freeze and Play Over parameters as last seen by `set_params`.
     freeze_param: bool,
+    play_over_param: bool,
     /// `reset()` kept a frozen tank.
     kept: bool,
     tank_level_coeff: f32,
@@ -495,8 +867,9 @@ impl LushReverb {
             sample_rate: 44_100.0,
             base: [1.0; N],
             tanks: Default::default(),
-            b_on: false,
-            b_quiet: 0,
+            held: 0,
+            spare: Spare::Asleep,
+            queued: None,
             diffusers: Default::default(),
             lfo_inc: [0.0; N],
             max_depth: 0.0,
@@ -506,9 +879,18 @@ impl LushReverb {
             sway: Smoother::new(0.0),
             shimmer: Smoother::new(0.0),
             play_over: Ramp::new(0.0),
-            freeze: Ramp::new(0.0),
             freeze_len: 1,
             layer_len: 1,
+            follow: false,
+            recatch: false,
+            melt_step: 1.0,
+            hurry_len: 1,
+            settle_len: 1,
+            capture_len: 1,
+            capture_min: 1,
+            input_coeff: 0.0,
+            meter_live: 1,
+            meter_locked: 1,
             last_size: f32::NAN,
             room_quiet: false,
             last_tone: f32::NAN,
@@ -523,7 +905,9 @@ impl LushReverb {
             armed: false,
             arm_count: 0,
             arm_need: 1,
+            first: None,
             freeze_param: false,
+            play_over_param: false,
             kept: false,
             tank_level_coeff: 0.0,
             #[cfg(test)]
@@ -604,33 +988,47 @@ impl LushReverb {
         }
         self.freeze_len = ms_to_samples(FREEZE_FADE_MS, sample_rate).max(1);
         self.layer_len = ms_to_samples(LAYER_FADE_MS, sample_rate).max(1);
+        self.hurry_len = ms_to_samples(HURRY_MS, sample_rate).max(1);
+        self.settle_len = ms_to_samples(SETTLE_MS, sample_rate).max(1);
+        self.capture_len = ms_to_samples(CAPTURE_MS, sample_rate).max(1);
+        self.capture_min = ms_to_samples(CAPTURE_MIN_MS, sample_rate).max(1);
+        self.input_coeff = crate::util::time_coeff(INPUT_FOLLOW_MS, sample_rate);
+        self.meter_live = ms_to_samples(METER_LIVE_MS, sample_rate).max(1);
+        self.meter_locked = ms_to_samples(METER_LOCKED_MS, sample_rate).max(1);
         self.bright_coeff = lowpass_coeff(3_000.0, sample_rate);
         self.arm_need = ms_to_samples(ARM_FILL_MS, sample_rate).max(1);
         self.tank_level_coeff = crate::util::time_coeff(TANK_LEVEL_MS, sample_rate);
         // The lines were just reallocated: nothing is left to keep.
-        self.tanks[0].level = 0.0;
-        self.freeze.snap(0.0);
+        for tank in &mut self.tanks {
+            tank.vacate();
+        }
         self.reset();
     }
 
     /// Clears the reverb, except that a fully frozen (locked) tank is kept
-    /// together with its Sway phases and latched delays. The Play Over layer
-    /// is always cleared. Without a kept tank, Freeze re-arms.
+    /// together with its Sway phases and latched delays: in the middle of a
+    /// chord change the newest one. The other tank (the rest of a change, the
+    /// Play Over layer) is always cleared. Without a kept tank, Freeze re-arms.
+    /// A pending re-catch stays: hosts reset when playback starts.
     pub fn reset(&mut self) {
-        let keep = self.freeze.value() >= 1.0
-            && self.freeze.target() >= 1.0
-            && !self.armed
-            && self.tanks[0].level > TANK_EMPTY;
-        let [a, b] = &mut self.tanks;
-        if !keep {
-            a.clear();
-            a.hold = None;
-        } else {
-            a.shimmer.clear();
+        if let Spare::Melt(m) = self.spare {
+            if self.tanks[1 - self.held].is_locked() {
+                self.swap_tanks(m.wall);
+            }
         }
-        b.clear();
-        b.hold = None;
-        self.b_on = false;
+        self.tanks[1 - self.held].vacate();
+        self.spare = Spare::Asleep;
+        self.queued = None;
+        let keep = self.freeze_param
+            && !self.armed
+            && self.tanks[self.held].is_locked()
+            && self.tanks[self.held].level > TANK_EMPTY;
+        if keep {
+            self.tanks[self.held].shimmer.clear();
+        } else {
+            self.tanks[self.held].vacate();
+            self.held = 0;
+        }
         for diffs in &mut self.diffusers {
             for ap in diffs {
                 ap.line.clear();
@@ -655,23 +1053,244 @@ impl LushReverb {
     /// `(armed, frozen)`: Freeze is waiting for signal, or the tank is
     /// locked (or fading into the lock).
     pub fn freeze_state(&self) -> (bool, bool) {
-        (self.armed, self.freeze.target() >= 1.0)
+        let frozen = match self.spare {
+            Spare::Melt(_) => self.freeze_param,
+            _ => self.tanks[self.held].freeze.target() >= 1.0,
+        };
+        (self.armed, frozen)
     }
 
-    /// Whether the Play Over layer is running (it costs CPU only then).
+    /// Whether the second tank is running, for the Play Over layer or for a
+    /// chord change (it costs CPU only then).
     pub fn live_layer_running(&self) -> bool {
-        self.b_on
+        !matches!(self.spare, Spare::Asleep)
     }
 
     fn arm(&mut self) {
         self.armed = true;
         self.arm_count = 0;
+        self.first = None;
     }
 
+    /// Locks the held tank.
     fn lock(&mut self) {
         self.room_quiet = false;
-        self.freeze.set_target(1.0, self.freeze_len);
-        self.tanks[0].latch();
+        let (len, live) = (self.freeze_len, self.meter_live);
+        let tank = &mut self.tanks[self.held];
+        tank.lock(len);
+        // Until it is measured: the lines add up as noise would.
+        tank.loudness = Meter {
+            mean: N as f32 * tank.level,
+            n: live,
+        };
+    }
+
+    /// Freeze goes off. In the middle of a chord change the new chord becomes
+    /// the live reverb and the old one fades out.
+    fn unfreeze(&mut self) {
+        self.armed = false;
+        self.recatch = false;
+        self.queued = None;
+        let (freeze_len, gain_len) = (self.freeze_len, self.settle_len);
+        let [held, spare] = roles(&mut self.tanks, self.held);
+        match &mut self.spare {
+            Spare::Asleep => {}
+            // One that was leaving for a capture may stay after all.
+            Spare::Layer { .. } => spare.gain.set_target(1.0, self.hurry_len),
+            Spare::Melt(m) if m.heard && !m.is_dropping() => {
+                m.hurry(spare.loudness.mean, self.hurry_len);
+                spare.unlock(freeze_len, gain_len);
+                return;
+            }
+            Spare::Melt(m) => {
+                m.drop_capture(self.hurry_len);
+                m.open.set_target(0.0, freeze_len);
+            }
+        }
+        held.unlock(freeze_len, gain_len);
+    }
+
+    /// Freeze goes on.
+    fn freeze(&mut self) {
+        // Within the few ms a change needs to end after Freeze went off, the
+        // chord it ends on.
+        if let Spare::Melt(m) = &self.spare {
+            if m.is_dropping() {
+                self.lock();
+            } else {
+                self.room_quiet = false;
+                self.tanks[1 - self.held].lock(self.freeze_len);
+            }
+        } else if self.tanks[self.held].level > AUDIBLE_TANK {
+            self.lock();
+        } else {
+            self.arm();
+        }
+    }
+
+    /// Asks for the next cue to change the frozen chord even with Follow off,
+    /// once. Freeze going off cancels it, and so does an armed Freeze locking
+    /// onto a chord.
+    pub fn request_recatch(&mut self) {
+        self.recatch = true;
+    }
+
+    pub fn recatch_pending(&self) -> bool {
+        self.recatch
+    }
+
+    /// A new chord starts with the next sample.
+    fn cue(&mut self) {
+        if !self.freeze_param || !(self.follow || self.recatch) || self.queued.is_some() {
+            return;
+        }
+        if self.armed {
+            // The first chord is what Freeze waits for; a second one melts.
+            if !self.follow || self.first.is_some_and(|w| w.age < self.capture_min) {
+                return;
+            }
+            if self.tanks[self.held].level <= AUDIBLE_TANK {
+                self.first = Some(Watch::new(0));
+                return;
+            }
+            self.armed = false;
+            self.lock();
+        }
+        let spare = &mut self.tanks[1 - self.held];
+        match &mut self.spare {
+            Spare::Asleep => {}
+            Spare::Layer { .. } => spare.gain.set_target(0.0, self.hurry_len),
+            Spare::Melt(m) if m.watch.age < self.capture_min => return,
+            Spare::Melt(m) if m.is_dropping() => {}
+            Spare::Melt(m) => {
+                if m.settle.is_some() || is_chord(m, spare) {
+                    if m.settle.is_none() {
+                        self.room_quiet = false;
+                        spare.lock(self.freeze_len);
+                    }
+                    m.hurry(spare.loudness.mean, self.hurry_len);
+                } else {
+                    m.drop_capture(self.hurry_len);
+                }
+            }
+        }
+        self.queued = Some(Cue {
+            age: 0,
+            recatch: self.recatch,
+        });
+        self.recatch = false;
+        self.start_queued();
+    }
+
+    /// Starts the queued capture once the spare tank is free.
+    fn start_queued(&mut self) {
+        let Some(cue) = self.queued else {
+            return;
+        };
+        match self.spare {
+            Spare::Asleep => {}
+            // A layer that has faded out, or has not been heard yet.
+            Spare::Layer { .. } => {
+                let layer = &mut self.tanks[1 - self.held];
+                if layer.gain.value() > 0.0 && layer.level > TANK_EMPTY {
+                    return;
+                }
+                layer.vacate();
+            }
+            Spare::Melt(_) => return,
+        }
+        self.queued = None;
+        self.spare = Spare::Melt(Melt::new(cue, self.layer_len));
+        self.wake_spare();
+        // On whole-sample delays from the start: moving there at the lock, as
+        // a room's fractional ones would, is a faint tick at every chord.
+        let tank = &mut self.tanks[1 - self.held];
+        tank.delay = tank.delay.map(f32::round);
+        tank.hold = Some(tank.delay);
+        self.aim_layer();
+    }
+
+    /// Readies the (clear) spare tank to run at the current Size and Tone.
+    fn wake_spare(&mut self) {
+        self.room_quiet = false;
+        let size = self.size.value();
+        let tank = &mut self.tanks[1 - self.held];
+        tank.snap(&self.base, room_scale(size));
+        tank.update_gains(rt60_for_size(size), self.sample_rate, self.damp_coeff);
+    }
+
+    /// Play Over feeds its layer only while neither Follow nor a chord change
+    /// needs the tank.
+    fn aim_layer(&mut self) {
+        let free = !self.follow && !matches!(self.spare, Spare::Melt(_));
+        let target = if self.play_over_param && free {
+            1.0
+        } else {
+            0.0
+        };
+        self.play_over.set_target(target, self.layer_len);
+    }
+
+    /// The new chord's tank takes the held role, at its make-up gain.
+    fn swap_tanks(&mut self, wall: f32) {
+        let new = &mut self.tanks[1 - self.held];
+        let gain = make_up(wall, new.loudness.mean);
+        new.gain.snap(gain);
+        new.matched = new.loudness.mean * gain * gain;
+        self.held = 1 - self.held;
+    }
+
+    /// Watches a capture and moves a chord change on by one sample.
+    #[inline]
+    fn run_melt(&mut self, input: f32) {
+        if let Some(cue) = &mut self.queued {
+            cue.age = cue.age.saturating_add(1);
+        }
+        let Spare::Melt(m) = &mut self.spare else {
+            if self.queued.is_some() {
+                self.start_queued();
+            }
+            return;
+        };
+        m.watch.tick(input, self.input_coeff);
+        let [held, spare] = roles(&mut self.tanks, self.held);
+        // (A tank that blew up is empty; the wall was as loud as before.)
+        if held.level > TANK_EMPTY {
+            m.wall = held.wall_loudness();
+        }
+        if m.settle.is_none() && !m.is_dropping() {
+            m.heard |= spare.level > AUDIBLE_TANK;
+            if m.watch.is_over(self.capture_min) || m.watch.age >= self.capture_len {
+                let new = spare.loudness.mean;
+                if is_chord(m, spare) {
+                    self.room_quiet = false;
+                    spare.lock(self.freeze_len);
+                    // A chord too quiet for the make-up gain takes the wall
+                    // down with it: 100 ms per dB, not a jump.
+                    let short = 10.0 * (share(m.wall, new) * MAKE_UP_MAX).min(1.0).log10();
+                    let len = self.settle_len as f32 * (-short / 3.0).max(1.0);
+                    m.settle(new, len as u32);
+                } else {
+                    m.drop_capture(self.hurry_len);
+                }
+            }
+        }
+        if !m.advance(self.melt_step) {
+            return;
+        }
+        let (done, wall) = (!m.is_dropping(), m.wall);
+        self.spare = Spare::Asleep;
+        if done {
+            self.swap_tanks(wall);
+            if !self.freeze_param {
+                let len = self.settle_len;
+                self.tanks[self.held].gain.set_target(1.0, len);
+                self.tanks[self.held].matched = 0.0;
+            }
+        }
+        self.tanks[1 - self.held].vacate();
+        self.start_queued();
+        self.aim_layer();
     }
 
     pub fn set_params(&mut self, p: &ReverbParams) {
@@ -682,7 +1301,13 @@ impl LushReverb {
         self.tone.set_target(param01(p.tone));
         self.sway.set_target(param01(p.sway));
         self.shimmer.set_target(param01(p.shimmer));
-        let play_over = if p.play_over { 1.0 } else { 0.0 };
+        self.follow = p.follow;
+        self.play_over_param = p.play_over;
+        self.melt_step = 1.0 / (melt_seconds(p.melt) * self.sample_rate);
+        if !p.freeze && self.freeze_param {
+            self.unfreeze();
+        }
+        self.aim_layer();
         if self.needs_snap {
             self.needs_snap = false;
             self.size.snap_to_target();
@@ -690,11 +1315,15 @@ impl LushReverb {
             self.tone.snap_to_target();
             self.sway.snap_to_target();
             self.shimmer.snap_to_target();
-            self.play_over.snap(play_over);
+            self.play_over.snap(self.play_over.target());
             let lock = p.freeze && self.kept;
-            self.freeze.snap(if lock { 1.0 } else { 0.0 });
-            if !lock {
-                self.tanks[0].hold = None;
+            let tank = &mut self.tanks[self.held];
+            if lock {
+                tank.freeze.snap(1.0);
+            } else {
+                tank.freeze.snap(0.0);
+                tank.gain.snap(1.0);
+                tank.hold = None;
             }
             if p.freeze && !lock {
                 self.arm();
@@ -707,19 +1336,8 @@ impl LushReverb {
             for ap in self.diffusers.iter_mut().flatten() {
                 ap.delay = ap.base * scale;
             }
-        } else {
-            self.play_over.set_target(play_over, self.layer_len);
-            if !p.freeze {
-                self.armed = false;
-                self.freeze.set_target(0.0, self.freeze_len);
-                self.tanks[0].hold = None;
-            } else if !self.freeze_param {
-                if self.tanks[0].level > AUDIBLE_TANK {
-                    self.lock();
-                } else {
-                    self.arm();
-                }
-            }
+        } else if p.freeze && !self.freeze_param {
+            self.freeze();
         }
         self.freeze_param = p.freeze;
     }
@@ -733,6 +1351,22 @@ impl LushReverb {
         let (sr, a) = (self.sample_rate, self.damp_coeff);
         for tank in &mut self.tanks {
             tank.update_comp(sr, a);
+        }
+    }
+
+    /// [`Self::process_block`] with the chord cues of this block.
+    pub fn process_block_cued(&mut self, left: &mut [f32], right: &mut [f32], cues: &ChordCues) {
+        let n = left.len().min(right.len());
+        let mut from = 0;
+        for at in cues.iter().chain([n]) {
+            let to = at.clamp(from, n);
+            if let (Some(l), Some(r)) = (left.get_mut(from..to), right.get_mut(from..to)) {
+                self.process_block(l, r);
+            }
+            if at < n {
+                self.cue();
+            }
+            from = to;
         }
     }
 
@@ -763,9 +1397,9 @@ impl LushReverb {
                 step * ap.base / self.base[N - 1],
             );
         }
-        let b_on = self.b_on;
+        let (held, both) = (self.held, self.live_layer_running());
         for (i, tank) in self.tanks.iter_mut().enumerate() {
-            if i == 0 || b_on {
+            if i == held || both {
                 moved |= tank.follow(&self.base, scale, step);
             }
         }
@@ -801,23 +1435,41 @@ impl LushReverb {
         if self.armed {
             // The tank must stay audible for the whole fill time: any dip
             // below the threshold starts the count over.
-            if self.tanks[0].level > AUDIBLE_TANK {
+            if self.tanks[self.held].level > AUDIBLE_TANK {
                 self.arm_count += 1;
             } else {
                 self.arm_count = 0;
             }
-            if self.arm_count >= self.arm_need {
+            let first_over = match &mut self.first {
+                Some(watch) => {
+                    watch.tick(dry_l.abs().max(dry_r.abs()), self.input_coeff);
+                    self.arm_count > 0 && watch.is_over(self.capture_min)
+                }
+                None => false,
+            };
+            if self.arm_count >= self.arm_need || first_over {
                 self.armed = false;
+                self.recatch = false;
                 self.lock();
             }
         }
-        let frozen = self.freeze.tick();
+        if self.queued.is_some() || matches!(self.spare, Spare::Melt(_)) {
+            self.run_melt(dry_l.abs().max(dry_r.abs()));
+        }
+        let [held, spare] = roles(&mut self.tanks, self.held);
+        let frozen = held.freeze.tick();
+        let new_frozen = spare.freeze.tick();
 
-        // Tank A takes the input as it unfreezes, tank B (Play Over) as A
-        // freezes; the diffusers drain while neither does.
-        let in_a = 1.0 - frozen;
-        let in_b = frozen * play_over;
-        let in_gain = in_a + in_b;
+        // The held tank takes the input as it unfreezes, the spare one while
+        // it captures, or (Play Over) as the held one freezes; the diffusers
+        // drain while none does.
+        let in_held = 1.0 - frozen;
+        let in_layer = frozen * play_over;
+        let in_new = match &mut self.spare {
+            Spare::Melt(m) => m.open.tick() * (1.0 - new_frozen),
+            _ => 0.0,
+        };
+        let in_gain = in_held + in_layer + in_new;
         let depth = sway * self.max_depth;
 
         // Input diffusion.
@@ -828,19 +1480,11 @@ impl LushReverb {
             }
         }
 
-        let fed = in_b > 0.0 && (x[0] != 0.0 || x[1] != 0.0);
-        if fed && !self.b_on {
+        let fed = in_layer > 0.0 && (x[0] != 0.0 || x[1] != 0.0);
+        if fed && matches!(self.spare, Spare::Asleep) {
             // Wakes from silence: the lines are clear, start at the target.
-            self.b_on = true;
-            self.b_quiet = 0;
-            let b = &mut self.tanks[1];
-            self.room_quiet = false;
-            b.snap(&self.base, room_scale(self.size.value()));
-            b.update_gains(
-                rt60_for_size(self.size.value()),
-                self.sample_rate,
-                self.damp_coeff,
-            );
+            self.spare = Spare::Layer { quiet: 0 };
+            self.wake_spare();
         }
 
         let ctl = TickCtl {
@@ -850,45 +1494,56 @@ impl LushReverb {
             level_coeff: self.tank_level_coeff,
         };
         let sc = self.shimmer_c;
-        let [a, b] = &mut self.tanks;
+        let [held, spare] = roles(&mut self.tanks, self.held);
         // Shimmer return of each tank (its last wet, an octave up).
-        let shim_a = shimmer_return(a, shimmer * in_a, &sc);
-        let inj = in_a * INPUT_SCALE * a.comp;
-        let inject = [(x[0] + shim_a[0]) * inj, (x[1] + shim_a[1]) * inj];
-        let Some(mut wet) = a.tick(inject, &ctl, &self.lfo_inc) else {
-            return (dry_l, dry_r);
-        };
+        let shim = shimmer_return(held, shimmer * in_held, &sc);
+        let inj = in_held * INPUT_SCALE * held.comp;
+        let inject = [(x[0] + shim[0]) * inj, (x[1] + shim[1]) * inj];
+        let held_wet = held.tick(inject, &ctl, &self.lfo_inc).unwrap_or_else(|| {
+            // It blew up and cleared itself: the new chord comes in at once.
+            if let Spare::Melt(m) = &mut self.spare {
+                m.pace = Pace::Hurry(1.0 / self.hurry_len as f32);
+            }
+            [0.0; 2]
+        });
+        if frozen >= 1.0 && held.loudness.n < self.meter_locked {
+            held.loudness.tick(held.power(), self.meter_locked);
+        }
+        let mut held_gain = held.gain.tick();
         #[cfg(test)]
         {
-            self.tank_peak = self.tank_peak.max(a.peak_last());
+            self.tank_peak = self.tank_peak.max(held.peak_last());
         }
 
-        if self.b_on {
-            let shim_b = shimmer_return(b, shimmer, &sc);
-            let inj = INPUT_SCALE * b.comp;
-            let inject = [
-                (x[0] * in_b + shim_b[0]) * inj,
-                (x[1] * in_b + shim_b[1]) * inj,
-            ];
-            let ctl_b = TickCtl { frozen: 0.0, ..ctl };
-            match b.tick(inject, &ctl_b, &self.lfo_inc) {
-                Some(w) => {
-                    wet[0] += w[0];
-                    wet[1] += w[1];
-                }
-                None => self.b_on = false,
+        let mut spare_wet = [0.0; 2];
+        let mut spare_gain = spare.gain.tick();
+        if !matches!(self.spare, Spare::Asleep) {
+            let (feed, amount) = match self.spare {
+                Spare::Melt(_) => (in_new, shimmer * (1.0 - new_frozen)),
+                _ => (in_layer, shimmer),
+            };
+            let shim = shimmer_return(spare, amount, &sc);
+            let inj = INPUT_SCALE * spare.comp;
+            let inject = [(x[0] * feed + shim[0]) * inj, (x[1] * feed + shim[1]) * inj];
+            let ctl = TickCtl {
+                frozen: new_frozen,
+                ..ctl
+            };
+            if let Spare::Melt(m) = &self.spare {
+                let share;
+                (share, spare_gain) = m.gains(spare.loudness.mean);
+                held_gain *= share;
             }
-            // Asleep once unfed and silent for two passes of the longest line.
-            if !fed && b.level < TANK_EMPTY {
-                self.b_quiet += 1;
-                if self.b_quiet as f32 > 2.0 * self.base[N - 1] {
-                    b.clear();
-                    self.b_on = false;
-                }
-            } else {
-                self.b_quiet = 0;
+            match spare.tick(inject, &ctl, &self.lfo_inc) {
+                Some(w) => spare_wet = w,
+                None => self.lose_spare(held_gain),
             }
+            self.tend_spare(fed);
         }
+        let wet = [
+            held_wet[0] * held_gain + spare_wet[0] * spare_gain,
+            held_wet[1] * held_gain + spare_wet[1] * spare_gain,
+        ];
 
         let mut out = [0.0_f32; 2];
         for k in 0..2 {
@@ -902,6 +1557,58 @@ impl LushReverb {
             dry_l + mix * (out[0] - dry_l),
             dry_r + mix * (out[1] - dry_r),
         )
+    }
+
+    /// The spare tank blew up and cleared itself. A chord change is off: the
+    /// held tank, now at `held_gain`, comes back up.
+    #[cold]
+    fn lose_spare(&mut self, held_gain: f32) {
+        let melting = matches!(self.spare, Spare::Melt(_));
+        self.spare = Spare::Asleep;
+        self.tanks[1 - self.held].vacate();
+        if melting {
+            let (freeze_len, hurry_len) = (self.freeze_len, self.hurry_len);
+            let tank = &mut self.tanks[self.held];
+            let gain = tank.gain.target();
+            tank.gain.snap(held_gain);
+            tank.gain.set_target(gain, hurry_len);
+            if !self.freeze_param {
+                tank.unlock(freeze_len, hurry_len);
+            }
+            self.aim_layer();
+        }
+    }
+
+    /// After the spare tank's tick: measures a new chord, and puts a layer to
+    /// sleep that is unfed and silent for two passes of the longest line.
+    #[inline]
+    fn tend_spare(&mut self, fed: bool) {
+        let tank = &mut self.tanks[1 - self.held];
+        #[cfg(test)]
+        {
+            self.tank_peak = self.tank_peak.max(tank.peak_last());
+        }
+        match &mut self.spare {
+            Spare::Asleep => {}
+            Spare::Melt(m) => {
+                let cap = match m.settle {
+                    Some(_) => self.meter_locked,
+                    None => self.meter_live,
+                };
+                tank.loudness.tick(tank.power(), cap);
+            }
+            Spare::Layer { quiet } => {
+                if fed || tank.level >= TANK_EMPTY {
+                    *quiet = 0;
+                    return;
+                }
+                *quiet += 1;
+                if *quiet as f32 > 2.0 * self.base[N - 1] {
+                    tank.vacate();
+                    self.spare = Spare::Asleep;
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1008,6 +1715,7 @@ mod tests {
         freeze: false,
         shimmer: 0.0,
         play_over: false,
+        ..ReverbParams::NEUTRAL
     };
 
     #[test]
@@ -1103,6 +1811,7 @@ mod tests {
             freeze: false,
             shimmer: 0.0,
             play_over: false,
+            ..ReverbParams::NEUTRAL
         });
         let mut noise = Noise::new(13);
         for _ in 0..30 {
@@ -1177,6 +1886,7 @@ mod fault_tests {
             freeze: false,
             shimmer: 0.0,
             play_over: false,
+            ..ReverbParams::NEUTRAL
         }
     }
 
@@ -1388,6 +2098,9 @@ mod fault_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod follow_tests;
 
 #[cfg(test)]
 mod layer_tests {
