@@ -123,7 +123,7 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 
 ## Permanent IDs
 
-Renaming any of these breaks saved projects and automation.
+Renaming any of these breaks saved projects, automation or presets.
 
 Wall params (both plugins):
 - Dirt 1 and 2: `d1_analog d1_drive d1_digital d1_crush d1_mix d1_offset`, `d2_analog d2_drive d2_digital d2_crush d2_mix d2_offset`
@@ -138,6 +138,8 @@ Synth only: `osc1_wave osc1_oct osc2_wave osc2_oct osc_mix osc_lvl uni_voices un
 FX only: `in_gain dry_wet sc_amount`
 
 Persisted fields: `steps ab editor-state ui-scale`
+
+User preset files: the suffix `.fraility.json` and the keys `format`, `plugin` (`synth` or `fx`), `name` and `snapshot`.
 
 Plugin IDs: synth `CLAP_ID = "com.fraility.synth"`, `VST3_CLASS_ID = *b"FrailitySynthPlg"`; FX `CLAP_ID = "com.fraility.fx"`, `VST3_CLASS_ID = *b"FrailityFxPlugin"`.
 

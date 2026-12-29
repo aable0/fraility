@@ -1108,9 +1108,17 @@ fn a_mutate_that_only_moves_steps_tells_the_host() {
 
 /// Every text painted in one frame.
 fn painted(rig: &mut Rig, h: &mut Harness) -> Vec<String> {
-    fn walk(shape: &Shape, out: &mut Vec<String>) {
+    painted_at(rig, h)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// The same, with where each one is.
+fn painted_at(rig: &mut Rig, h: &mut Harness) -> Vec<(String, Rect)> {
+    fn walk(shape: &Shape, out: &mut Vec<(String, Rect)>) {
         match shape {
-            Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
             Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
             _ => {}
         }
@@ -1558,12 +1566,19 @@ fn long_names_are_shortened_and_shown_in_full_in_the_tooltip() {
 
 #[test]
 fn the_menu_fits_every_scale_and_scrolls() {
-    let many: Vec<String> = (0..200).map(|i| format!("Preset {i:03}")).collect();
+    // The longest names there are.
+    let many: Vec<String> = (0..200)
+        .map(|i| format!("{i:03} {}", "W".repeat(44)))
+        .collect();
     for count in [0, 1, 200] {
         for source_w in [gui::SYNTH_SOURCE_W, gui::FX_SOURCE_W] {
             let mut rig = Rig::new(source_w);
             let names: Vec<&str> = many.iter().take(count).map(String::as_str).collect();
-            put_plain(&rig, &names);
+            // Half from the other plugin, so their rows carry a tag too.
+            for (i, name) in names.iter().enumerate() {
+                let kind = [PluginKind::Fx, PluginKind::Synth][i % 2];
+                put(&rig, name, kind, &preset_with(&rig, &[]));
+            }
             let design = rig.design();
             let full = Rect::from_min_size(Pos2::ZERO, vec2(design.0 as f32, design.1 as f32));
             for scale in SCALES {
@@ -1584,6 +1599,18 @@ fn the_menu_fits_every_scale_and_scrolls() {
                     }
                 }
                 assert!(reach.button("SAVE").is_some());
+                // No name is painted into the delete buttons or past them.
+                let buttons = reach.buttons.iter();
+                let delete = buttons
+                    .filter(|(l, _)| l.starts_with("DELETE "))
+                    .map(|(_, r)| r.left())
+                    .fold(f32::INFINITY, f32::min);
+                let rows = painted_at(&mut rig, &mut h);
+                let rows: Vec<_> = rows.iter().filter(|(t, _)| t.contains("WW")).collect();
+                assert_eq!(rows.is_empty(), count == 0);
+                for (text, r) in rows {
+                    assert!(r.right() <= delete + 0.5, "{scale}: {text} {r:?}");
+                }
             }
         }
     }
@@ -1765,4 +1792,17 @@ fn a_pasted_line_break_becomes_a_space() {
     h.paste("Night\nPad\t2\r\n", rig.ui());
     press(&mut rig, &mut h, "SAVE");
     assert_eq!(saved_names(&rig), ["Night Pad 2"]);
+}
+
+#[test]
+fn undoing_a_pattern_load_leaves_follow() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    press(&mut rig, &mut h, "PRESETS ▾");
+    press(&mut rig, &mut h, "PATTERN Gate");
+    rig.params.wall.reverb_follow = BoolParam::new("Reverb Follow", true);
+    rig.recorder.take();
+    press(&mut rig, &mut h, "UNDO 1");
+    assert!(rig.state.history.is_empty());
+    assert!(sets_of(&rig.recorder.take(), "Reverb Follow").is_empty());
 }
