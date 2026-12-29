@@ -446,6 +446,42 @@ mod tests {
         assert_eq!(plain(&state, ids::RV_MELT), "F32(0.6)");
     }
 
+    /// What a project of today says about Follow is not overwritten.
+    #[test]
+    fn follow_settings_and_current_snapshots_are_kept() {
+        use crate::ab::Snapshot;
+        let w = WallParams::default();
+        let snap = Snapshot {
+            version: 4,
+            params: [
+                (ids::RV_FOLLOW.to_owned(), 1.0),
+                (ids::RV_MELT.to_owned(), 0.2),
+            ]
+            .into_iter()
+            .collect(),
+            steps: Default::default(),
+        };
+        let slots = AbSlots {
+            active: AbSlot::B,
+            stored: [Some(snap), None],
+        };
+        let mut state: PluginState = serde_json::from_str(STATE_010).unwrap();
+        state.version = "0.2.0".into();
+        state.fields = w.serialize_fields();
+        let ab = serde_json::to_string(&slots).unwrap();
+        state.fields.insert(AB_KEY.into(), ab.clone());
+        state
+            .params
+            .insert(ids::RV_FOLLOW.into(), ParamValue::Bool(true));
+        state
+            .params
+            .insert(ids::RV_MELT.into(), ParamValue::F32(0.2));
+        migrate_state(&mut state, &WallParams::default());
+        assert_eq!(plain(&state, ids::RV_FOLLOW), "Bool(true)");
+        assert_eq!(plain(&state, ids::RV_MELT), "F32(0.2)");
+        assert_eq!(state.fields[AB_KEY], ab);
+    }
+
     #[test]
     fn new_state_is_left_unchanged() {
         let w = WallParams::default();

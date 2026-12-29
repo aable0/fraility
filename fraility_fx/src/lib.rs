@@ -7,6 +7,7 @@
 // future-incompat lint on newer rustc; nothing in our code triggers it.
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
+use fraility_common::formatters as fmt;
 use fraility_common::{
     gui, host_transport, sidechain, FeedWriter, UiFeed, WallParams, PROCESS_STATUS,
     SIDECHAIN_NAMES, SIDECHAIN_PORTS,
@@ -63,11 +64,12 @@ impl Default for FrailityFxParams {
             ui_scale: gui::UiScale::default(),
             input_gain: FloatParam::new("Input Gain", 0.0, FloatRange::Linear { min, max })
                 .with_unit(" dB")
-                .with_step_size(0.1),
+                .with_step_size(0.1)
+                .with_string_to_value(fmt::s2v_number(" dB")),
             dry_wet: FloatParam::new("Dry/Wet", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_unit("%")
                 .with_value_to_string(formatters::v2s_f32_percentage(0))
-                .with_string_to_value(formatters::s2v_f32_percentage()),
+                .with_string_to_value(fmt::s2v_percentage()),
             sidechain_amount: fraility_common::wall::percent(
                 "Sidechain",
                 fraility_dsp::PocketParams::default().sidechain,
@@ -462,5 +464,51 @@ mod tests {
             recaught > 15.0,
             "a re-catch should move to E flat: {recaught} dB"
         );
+    }
+
+    /// Text a user or a host may hand any param's parser: it is rejected or
+    /// gives a normalized value, never NaN (which a saved project cannot hold).
+    #[test]
+    fn hostile_text_never_gives_a_non_finite_value() {
+        let values = [
+            "",
+            " ",
+            "-1",
+            "-1000",
+            "0",
+            "nan",
+            "NaN",
+            "-nan",
+            "inf",
+            "-inf",
+            "infinity",
+            "1e39",
+            "-1e39",
+            "99999999999999999999",
+            "x",
+            ":",
+            ",",
+            "C",
+            "C#",
+            "é5",
+            "µs",
+            "5é",
+        ];
+        let units = [
+            "", "%", " %", "ms", " ms", " s", " dB", " ct", " Hz", " kHz", ", 0",
+        ];
+        let params = FrailityFxParams::default();
+        for (id, ptr, _) in params.param_map() {
+            for value in values {
+                for unit in units {
+                    let text = format!("{value}{unit}");
+                    // SAFETY: the pointers come from `params`, which is alive.
+                    let n = unsafe { ptr.string_to_normalized_value(&text) };
+                    if let Some(n) = n {
+                        assert!((0.0..=1.0).contains(&n), "{id}: {text:?} gives {n}");
+                    }
+                }
+            }
+        }
     }
 }

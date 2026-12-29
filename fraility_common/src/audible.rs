@@ -34,7 +34,7 @@ pub fn audible(id: &str, e: &EngineParams) -> bool {
         "rv_size" | "rv_tone" => rv.mix > 0.0 && !rv.freeze,
         "rv_sway" | "rv_shimmer" => rv.mix > 0.0,
         "rv_play_over" => rv.freeze && rv.mix > 0.0 && !rv.follow,
-        "rv_melt" => rv.follow && rv.mix > 0.0,
+        "rv_melt" => rv.follow && rv.freeze && rv.mix > 0.0,
         "tx_gsize" | "tx_gdens" | "tx_gpitch" | "tx_grev" | "tx_gspread" => tx.grain > 0.0,
         "tx_bed" => tx.noise > 0.0,
         "drift_rate" => tx.drift > 0.0,
@@ -62,6 +62,9 @@ mod tests {
         assert!(!audible("d1_digital", &e) && !audible("d1_drive", &e));
 
         assert!(audible("rv_size", &e));
+        e.reverb.follow = true;
+        assert!(!audible("rv_melt", &e), "Melt without Freeze");
+        e.reverb.follow = false;
         e.reverb.freeze = true;
         assert!(!audible("rv_size", &e) && audible("rv_play_over", &e));
 
@@ -73,6 +76,9 @@ mod tests {
             !audible("rv_play_over", &e),
             "Follow takes Play Over's place"
         );
+        e.reverb.mix = 0.0;
+        assert!(!audible("rv_melt", &e), "nothing of the reverb is heard");
+        e.reverb.mix = 0.5;
         e.reverb.follow = false;
 
         assert!(!audible("tx_gsize", &e), "grain details at Grain 0");

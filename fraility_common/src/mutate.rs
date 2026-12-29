@@ -7,7 +7,8 @@
 //! - **Dirt 1 / 2:** drive nudges; the circuit flips only while it drives,
 //!   the crush mode only while Crush is up (Crush itself nudges then)
 //! - **Reverb:** sway, and size and tone unless frozen; Shimmer if in use;
-//!   Melt while Follow is on (Follow itself, like Freeze, never moves)
+//!   Melt while Freeze and Follow are on (Follow itself, like Freeze, never
+//!   moves)
 //! - **Texture:** the textures in use nudge (grain details only while Grain
 //!   is up, the bed type only while the bed plays); sometimes one more
 //!   texture fades in at a low amount
@@ -260,7 +261,7 @@ pub fn mutate(e: &EngineParams, opts: &MutateOptions, seed: u32) -> EngineParams
         }
         nudge01(&mut rv.sway, &mut rng, k);
         nudge_on(&mut rv.shimmer, &mut rng, k);
-        if rv.follow {
+        if rv.follow && rv.freeze {
             nudge01(&mut rv.melt, &mut rng, k);
         }
     }
@@ -549,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn mutate_moves_melt_only_while_following() {
+    fn mutate_moves_melt_only_while_a_frozen_wall_follows() {
         let mut e = EngineParams::default();
         let melts = |e: &EngineParams| {
             (0..200)
@@ -560,6 +561,8 @@ mod tests {
         };
         assert_eq!(melts(&e), 0);
         e.reverb.follow = true;
+        assert_eq!(melts(&e), 0, "Follow does nothing without Freeze");
+        e.reverb.freeze = true;
         assert!(melts(&e) > 150);
     }
 

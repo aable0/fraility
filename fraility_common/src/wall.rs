@@ -185,7 +185,7 @@ pub fn percent(name: impl Into<String>, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
         .with_unit("%")
         .with_value_to_string(formatters::v2s_f32_percentage(0))
-        .with_string_to_value(formatters::s2v_f32_percentage())
+        .with_string_to_value(fmt::s2v_percentage())
 }
 
 fn hz(name: &str, default: f32, (min, max): (f32, f32)) -> FloatParam {
@@ -199,7 +199,7 @@ fn hz(name: &str, default: f32, (min, max): (f32, f32)) -> FloatParam {
         },
     )
     .with_value_to_string(formatters::v2s_f32_hz_then_khz(0))
-    .with_string_to_value(formatters::s2v_f32_hz_then_khz())
+    .with_string_to_value(fmt::s2v_hz())
 }
 
 /// One Dirt slot (Dirt 1 and Dirt 2 share this control set).
@@ -423,6 +423,7 @@ impl Default for WallParams {
                 )
                 .with_unit(" dB")
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
+                .with_string_to_value(fmt::s2v_number(" dB"))
             },
             high_cut: hz(
                 "High Cut",
@@ -447,7 +448,7 @@ impl Default for WallParams {
             )
             .with_unit("%")
             .with_value_to_string(formatters::v2s_f32_percentage(0))
-            .with_string_to_value(formatters::s2v_f32_percentage()),
+            .with_string_to_value(fmt::s2v_percentage()),
             chop_tail: EnumParam::new("Chop Tail", d.chop.tail.into()),
 
             pocket_active: BoolParam::new("Mix Pocket", d.pocket.active)
@@ -461,7 +462,7 @@ impl Default for WallParams {
             )
             .with_unit("%")
             .with_value_to_string(formatters::v2s_f32_percentage(0))
-            .with_string_to_value(formatters::s2v_f32_percentage()),
+            .with_string_to_value(fmt::s2v_percentage()),
 
             drop_trim: {
                 let (min, max) = fraility_dsp::DROP_TRIM_RANGE_DB;
@@ -469,6 +470,7 @@ impl Default for WallParams {
                     .with_unit(" dB")
                     .with_step_size(0.1)
                     .with_value_to_string(formatters::v2s_f32_rounded(1))
+                    .with_string_to_value(fmt::s2v_number(" dB"))
             },
 
             patterns: PatternBank::from_patterns(&d.chop.patterns),
@@ -538,6 +540,11 @@ impl WallParams {
             input_gain_db: 0.0,
             drop_trim_db: self.drop_trim.value(),
         }
+    }
+
+    /// Drops a request the audio thread has not taken.
+    pub fn cancel_recatch(&self) {
+        self.recatch.store(false, Ordering::Release);
     }
 
     /// Asks the engine to follow the next chord once, even with Follow off
@@ -797,8 +804,8 @@ mod tests {
         let p = WallParams::default();
         assert!(!p.take_recatch());
         p.request_recatch();
-        let fields = p.serialize_fields();
-        assert_eq!(fields.len(), WallParams::default().serialize_fields().len());
+        let keys: BTreeSet<String> = p.serialize_fields().into_keys().collect();
+        assert_eq!(keys, ["ab", "steps"].map(String::from).into());
         assert!(p.take_recatch());
         assert!(!p.take_recatch());
     }

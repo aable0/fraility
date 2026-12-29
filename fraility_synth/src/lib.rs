@@ -152,7 +152,7 @@ fn level(name: &str, default: f32) -> FloatParam {
     )
     .with_unit(" dB")
     .with_value_to_string(formatters::v2s_f32_gain_to_db(1))
-    .with_string_to_value(formatters::s2v_f32_gain_to_db())
+    .with_string_to_value(fmt::s2v_gain_db())
 }
 
 fn time(name: &str, default: f32, (min, max): (f32, f32)) -> FloatParam {
@@ -173,7 +173,7 @@ fn percent(name: &str, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
         .with_unit("%")
         .with_value_to_string(formatters::v2s_f32_percentage(0))
-        .with_string_to_value(formatters::s2v_f32_percentage())
+        .with_string_to_value(fmt::s2v_percentage())
 }
 
 fn octave(name: &str, default: i32) -> IntParam {
@@ -218,6 +218,7 @@ impl Default for FrailitySynthParams {
                 )
                 .with_unit(" ct")
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
+                .with_string_to_value(fmt::s2v_number(" ct"))
             },
             cross_mod: percent("Cross-Mod", d.cross_mod),
             noise_level: level("Noise Level", d.noise_level),
@@ -857,6 +858,62 @@ mod tests {
             .sum()
     }
 
+    /// A frozen, fully wet wall with no chopping.
+    fn frozen(follow: bool) -> FrailitySynth {
+        plugin(|p| {
+            p.wall.reverb_freeze = BoolParam::new("Reverb Freeze", true);
+            p.wall.reverb_follow = BoolParam::new("Reverb Follow", follow);
+            let full = FloatRange::Linear { min: 0.0, max: 1.0 };
+            p.wall.reverb_mix = FloatParam::new("Reverb Mix", 1.0, full);
+            p.wall.chop_depth = FloatParam::new("Chop Depth", 0.0, full);
+        })
+    }
+
+    /// Renders one host buffer that starts at sample `start` of `events`
+    /// (absolute sample, note, velocity).
+    fn play(p: &mut FrailitySynth, start: usize, out: &mut [f32], events: &[(usize, u8, f32)]) {
+        let mut right = out.to_vec();
+        let end = start + out.len();
+        let mut due = events
+            .iter()
+            .filter(|e| (start..end).contains(&e.0))
+            .map(|&(t, n, v)| note((t - start) as u32, n, v));
+        p.run(out, &mut right, &fraility_dsp::Transport::default(), || {
+            due.next()
+        });
+    }
+
+    /// A re-catch is asked of one engine block only: in a host buffer longer
+    /// than the engine's, the chord in a later chunk is caught and the one
+    /// after it is not.
+    #[test]
+    fn a_recatch_takes_one_chord_of_a_long_host_buffer() {
+        let at = |s: f32| (s * SR) as usize;
+        let events = [
+            (at(0.0), 57, 0.8),
+            (at(1.5), 57, 0.0),
+            (at(3.0), 63, 0.8),
+            (at(4.5), 63, 0.0),
+            (at(6.0), 54, 0.8),
+            (at(7.5), 54, 0.0),
+        ];
+        let mut p = frozen(false);
+        let mut out = vec![0.0; at(10.0)];
+        let (first, rest) = out.split_at_mut(at(2.5));
+        for (k, block) in first.chunks_mut(512).enumerate() {
+            play(&mut p, k * 512, block, &events);
+        }
+        p.params.wall.request_recatch();
+        play(&mut p, at(2.5), rest, &events);
+        let tail = &out[at(9.0)..];
+        let db = |hz| 10.0 * tone(tail, hz).log10();
+        let (a, e_flat, f_sharp) = (db(220.0), db(311.13), db(185.0));
+        assert!(
+            e_flat > a + 15.0 && e_flat > f_sharp + 10.0,
+            "A {a}, E flat {e_flat}, F sharp {f_sharp}"
+        );
+    }
+
     /// Plays A3 and then E flat 4 into a frozen, fully wet wall and returns
     /// how much louder the second note is than the first at the end, in dB.
     fn second_chord_in_the_wall(follow: bool, recatch: bool) -> f32 {
@@ -907,5 +964,51 @@ mod tests {
             recaught > 15.0,
             "a re-catch should move to E flat: {recaught} dB"
         );
+    }
+
+    /// Text a user or a host may hand any param's parser: it is rejected or
+    /// gives a normalized value, never NaN (which a saved project cannot hold).
+    #[test]
+    fn hostile_text_never_gives_a_non_finite_value() {
+        let values = [
+            "",
+            " ",
+            "-1",
+            "-1000",
+            "0",
+            "nan",
+            "NaN",
+            "-nan",
+            "inf",
+            "-inf",
+            "infinity",
+            "1e39",
+            "-1e39",
+            "99999999999999999999",
+            "x",
+            ":",
+            ",",
+            "C",
+            "C#",
+            "é5",
+            "µs",
+            "5é",
+        ];
+        let units = [
+            "", "%", " %", "ms", " ms", " s", " dB", " ct", " Hz", " kHz", ", 0",
+        ];
+        let params = FrailitySynthParams::default();
+        for (id, ptr, _) in params.param_map() {
+            for value in values {
+                for unit in units {
+                    let text = format!("{value}{unit}");
+                    // SAFETY: the pointers come from `params`, which is alive.
+                    let n = unsafe { ptr.string_to_normalized_value(&text) };
+                    if let Some(n) = n {
+                        assert!((0.0..=1.0).contains(&n), "{id}: {text:?} gives {n}");
+                    }
+                }
+            }
+        }
     }
 }

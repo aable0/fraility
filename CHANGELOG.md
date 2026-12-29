@@ -14,6 +14,11 @@ All notable changes to Fraility Synth and Fraility FX. The format follows [Keep 
 
 - Loading a preset that uses Freeze over an already frozen chord now catches the next chord you play. You no longer need to turn Freeze off first.
 
+### Fixed
+
+- Typing something that is not a number, such as `nan`, into a knob (or your DAW's value box) no longer gets through. It could leave the project unable to load.
+- Typing an accented letter into Low Cut, Mid Freq or High Cut no longer crashes the plugin.
+
 ## [0.2.0] - 2026-12-19
 
 The first public release. VST3 and CLAP for Windows and Linux.

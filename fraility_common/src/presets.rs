@@ -67,7 +67,8 @@ pub const PLAYING_PARAMS: [&str; 2] = [ids::RV_FOLLOW, ids::RV_MELT];
 
 /// Writes the preset's wall params (all but [`PLAYING_PARAMS`]) and patterns,
 /// plus `extra` (the plugin's own params, already normalized) through `store`.
-/// A preset with Freeze on also asks for a re-catch.
+/// A preset with Freeze on also asks for a re-catch; one without drops a
+/// request not yet taken.
 pub fn load_preset(
     preset: &FactoryPreset,
     wall: &WallParams,
@@ -86,9 +87,12 @@ pub fn load_preset(
     for (slot, pattern) in PatternSlot::ALL.iter().zip(v.engine.chop.patterns) {
         store.patterns().set_pattern(*slot, &pattern);
     }
-    // After the writes, so the audio thread never takes the request first.
+    // The host may apply the writes above after the audio thread has taken
+    // the request (CLAP queues them); the engine keeps it pending until then.
     if v.engine.reverb.freeze {
         wall.request_recatch();
+    } else {
+        wall.cancel_recatch();
     }
 }
 
@@ -632,6 +636,10 @@ mod tests {
         assert!(!wall.take_recatch(), "Freeze is off in this preset");
         load_preset(preset("Porch Light"), &wall, &store, &[]);
         assert!(wall.take_recatch());
+        // A request nobody took does not survive a preset without Freeze.
+        load_preset(preset("Porch Light"), &wall, &store, &[]);
+        load_preset(preset("Stutter Gate"), &wall, &store, &[]);
+        assert!(!wall.take_recatch());
     }
 
     /// Follow is a playing mode: a preset leaves it, and Melt, alone.
