@@ -579,7 +579,11 @@ pub fn toggle(
         ctl.dim,
     );
     if response.clicked() {
-        gesture(setter, param, if on { 0.0 } else { 1.0 });
+        let value = if on { 0.0 } else { 1.0 };
+        gesture(setter, param, value);
+        if let Some(scale) = gesture_tracker(ui) {
+            scale.nudge().wrote(param.as_ptr(), value);
+        }
     }
     response.on_hover_text(ctl.help)
 }

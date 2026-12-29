@@ -235,7 +235,8 @@ impl SeqLayout {
     }
 }
 
-/// Handles input on and draws the whole sequencer in `area`.
+/// Handles input on and draws the whole sequencer in `area`. Returns
+/// whether the input changed a step.
 pub fn sequencer(
     ui: &mut Ui,
     area: Rect,
@@ -243,14 +244,15 @@ pub fn sequencer(
     slot: PatternSlot,
     playhead: Option<usize>,
     seq: &mut SeqState,
-) {
+) -> bool {
     let l = SeqLayout::new(area);
     brush_picker(ui, l.brushes, seq);
-    mode_row(ui, &l, bank, slot, seq.brush);
-    level_bars(ui, &l, bank, slot);
+    let mut changed = mode_row(ui, &l, bank, slot, seq.brush);
+    changed |= level_bars(ui, &l, bank, slot);
     numbers(ui, &l, seq);
-    step_editor(ui, l.editor, bank, slot, seq);
+    changed |= step_editor(ui, l.editor, bank, slot, seq);
     paint_steps(ui, &l, bank, slot, playhead, seq);
+    changed
 }
 
 fn brush_picker(ui: &mut Ui, rect: Rect, seq: &mut SeqState) {
@@ -317,7 +319,14 @@ fn step_clamped(rect: Rect, pos: Option<Pos2>) -> Option<usize> {
     })
 }
 
-fn mode_row(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot, brush: StepMode) {
+fn mode_row(
+    ui: &mut Ui,
+    l: &SeqLayout,
+    bank: &PatternBank,
+    slot: PatternSlot,
+    brush: StepMode,
+) -> bool {
+    let mut changed = false;
     let rect = l.modes;
     let response = ui
         .interact(rect, Id::new("fraility-chop-modes"), Sense::click_and_drag())
@@ -337,7 +346,7 @@ fn mode_row(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot, b
     if p_pressed || s_pressed {
         if let Some(step) = step_under(rect, pos) {
             let latch = PaintLatch::begin(step, bank.step(slot, step).mode, brush, p_pressed);
-            bank.set_mode(slot, step, latch.mode);
+            changed |= bank.set_mode(slot, step, latch.mode);
             ui.data_mut(|d| d.insert_temp(latch_id, latch));
         }
     } else if any_down {
@@ -347,7 +356,7 @@ fn mode_row(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot, b
         ) {
             if let Some(range) = latch.drag_to(step) {
                 for s in range {
-                    bank.set_mode(slot, s, latch.mode);
+                    changed |= bank.set_mode(slot, s, latch.mode);
                 }
                 ui.data_mut(|d| d.insert_temp(latch_id, latch));
             }
@@ -355,13 +364,15 @@ fn mode_row(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot, b
     } else {
         ui.data_mut(|d| d.remove::<PaintLatch>(latch_id));
     }
+    changed
 }
 
 /// The level-draw latch: the last step written.
 #[derive(Debug, Clone, Copy)]
 struct LevelLatch(usize);
 
-fn level_bars(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot) {
+fn level_bars(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot) -> bool {
+    let mut changed = false;
     let rect = l.levels;
     let response = ui
         .interact(
@@ -379,10 +390,10 @@ fn level_bars(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot)
         )
     });
     let pos = to_layer(ui, pos);
-    let set = |s: usize, y: f32| {
+    let mut set = |s: usize, y: f32| {
         let mut st = bank.step(slot, s);
         st.level = level_at(y, rect.top(), rect.bottom());
-        bank.set_step(slot, s, st);
+        changed |= bank.set_step(slot, s, st);
     };
     if pressed {
         if let (Some(step), Some(p)) = (step_under(rect, pos), pos) {
@@ -404,6 +415,7 @@ fn level_bars(ui: &mut Ui, l: &SeqLayout, bank: &PatternBank, slot: PatternSlot)
     } else {
         ui.data_mut(|d| d.remove::<LevelLatch>(latch_id));
     }
+    changed
 }
 
 fn numbers(ui: &mut Ui, l: &SeqLayout, seq: &mut SeqState) {
@@ -418,14 +430,21 @@ fn numbers(ui: &mut Ui, l: &SeqLayout, seq: &mut SeqState) {
     }
 }
 
-fn step_editor(ui: &mut Ui, rect: Rect, bank: &PatternBank, slot: PatternSlot, seq: &SeqState) {
+fn step_editor(
+    ui: &mut Ui,
+    rect: Rect,
+    bank: &PatternBank,
+    slot: PatternSlot,
+    seq: &SeqState,
+) -> bool {
+    let mut changed = false;
     let i = seq.selected % STEPS;
     let step = bank.step(slot, i);
     let painter_y = rect.top() + (rect.height() - CAPTION_H) / 2.0;
     let title = format!("STEP {:>2} · {}", i + 1, step_name(step.mode));
     let t = paint_plate(ui, pos2(rect.left(), painter_y), &title, AMBER);
     let mut x = t.right().max(rect.left() + 150.0) + 10.0;
-    let write = |s: Step| bank.set_step(slot, i, s);
+    let mut write = |s: Step| changed |= bank.set_step(slot, i, s);
 
     // Level and chance fields.
     for (label, value, default, help, dim, kind) in [
@@ -544,6 +563,7 @@ fn step_editor(ui: &mut Ui, rect: Rect, bank: &PatternBank, slot: PatternSlot, s
         }
         x = cells.right() + 10.0;
     }
+    changed
 }
 
 /// Sparse dither dots over a Full Wall block (quiet texture).

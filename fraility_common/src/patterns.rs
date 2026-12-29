@@ -62,12 +62,15 @@ impl PatternBank {
         })
     }
 
-    pub fn set_bits(&self, bits: PatternBits) {
+    /// Like the other writers, returns whether any step changed.
+    pub fn set_bits(&self, bits: PatternBits) -> bool {
+        let mut changed = false;
         for (slot, words) in self.0.iter().zip(bits) {
             for (a, b) in slot.iter().zip(words) {
-                a.store(b, Ordering::Relaxed);
+                changed |= a.swap(b, Ordering::Relaxed) != b;
             }
         }
+        changed
     }
 
     pub fn pattern(&self, slot: PatternSlot) -> Pattern {
@@ -77,10 +80,12 @@ impl PatternBank {
         }))
     }
 
-    pub fn set_pattern(&self, slot: PatternSlot, pattern: &Pattern) {
+    pub fn set_pattern(&self, slot: PatternSlot, pattern: &Pattern) -> bool {
+        let mut changed = false;
         for (a, b) in self.slot(slot).iter().zip(pack_pattern(pattern)) {
-            a.store(b, Ordering::Relaxed);
+            changed |= a.swap(b, Ordering::Relaxed) != b;
         }
+        changed
     }
 
     pub fn step(&self, slot: PatternSlot, step: usize) -> Step {
@@ -89,18 +94,19 @@ impl PatternBank {
             .map_or(Step::FULL, |a| Step::unpack(a.load(Ordering::Relaxed)))
     }
 
-    pub fn set_step(&self, slot: PatternSlot, step: usize, value: Step) {
-        if let Some(a) = self.slot(slot).get(step % STEPS) {
-            a.store(value.pack(), Ordering::Relaxed);
-        }
+    pub fn set_step(&self, slot: PatternSlot, step: usize, value: Step) -> bool {
+        let word = value.pack();
+        self.slot(slot)
+            .get(step % STEPS)
+            .is_some_and(|a| a.swap(word, Ordering::Relaxed) != word)
     }
 
     /// Changes only the mode of a step (level, division, ratchet and chance
     /// stay).
-    pub fn set_mode(&self, slot: PatternSlot, step: usize, mode: StepMode) {
+    pub fn set_mode(&self, slot: PatternSlot, step: usize, mode: StepMode) -> bool {
         let mut s = self.step(slot, step);
         s.mode = mode;
-        self.set_step(slot, step, s);
+        self.set_step(slot, step, s)
     }
 
     /// Advances a step to the next mode (UI click). Returns the new mode.

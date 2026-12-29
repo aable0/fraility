@@ -21,6 +21,7 @@
 //! [`fit`] scales the content down to fit (or centres it in a larger
 //! window) through an egui layer transform, which also maps the input.
 
+use super::nudge::Nudge;
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::{Editor, GuiContext, ParamPtr, ParentWindowHandle};
 use nih_plug_egui::egui::emath::TSTransform;
@@ -64,6 +65,8 @@ struct ScaleInner {
     /// mid-drag, the editor ends them, so no host is left with a parameter
     /// held "touched".
     gestures: Mutex<Vec<ParamPtr>>,
+    /// Edits not yet reported to the host; here for the same reason.
+    nudge: Nudge,
 }
 
 /// The persisted window scale (`#[persist = "ui-scale"]`); clones share
@@ -77,6 +80,7 @@ impl Default for UiScale {
             percent: AtomicU32::new(DEFAULT_SCALE),
             applied: AtomicU32::new(DEFAULT_SCALE),
             gestures: Mutex::new(Vec::new()),
+            nudge: Nudge::default(),
         }))
     }
 }
@@ -106,6 +110,10 @@ impl UiScale {
     /// Whether a chosen scale waits for the editor to reopen.
     pub fn pending(&self) -> bool {
         self.percent() != self.applied()
+    }
+
+    pub(super) fn nudge(&self) -> &Nudge {
+        &self.0.nudge
     }
 
     fn gestures(&self) -> std::sync::MutexGuard<'_, Vec<ParamPtr>> {
@@ -156,12 +164,17 @@ impl Drop for ScaledWindow {
     fn drop(&mut self) {
         drop(self.inner.take());
         self.scale.end_open_gestures(&*self.context);
+        // Closed in the middle of a paint: its release will never come.
+        self.scale.nudge().send(&*self.context);
     }
 }
 
 impl<'a> PersistentField<'a, u32> for UiScale {
+    /// Only a state load comes here (the size buttons use `set_percent`),
+    /// with the editor open or not.
     fn set(&self, new_value: u32) {
         self.set_percent(new_value);
+        self.nudge().forget();
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -263,6 +276,8 @@ impl Editor for ScaledEditor {
     }
 
     fn param_values_changed(&self) {
+        // The host loaded a state (or undid one).
+        self.scale.nudge().forget();
         self.inner.param_values_changed();
     }
 }
@@ -348,6 +363,67 @@ mod tests {
             "{log:?}"
         );
         assert!(!scale.gesture_closed(drive.as_ptr()), "already ended");
+    }
+
+    #[test]
+    fn dropping_the_window_mid_paint_still_tells_the_host() {
+        use crate::gui::testing::{Gesture, RecordingContext};
+        use nih_plug::prelude::{BoolParam, Param};
+        let switch = BoolParam::new("Switch", false);
+        let scale = UiScale::new();
+        let recorder = Arc::new(RecordingContext::default());
+        // A frame with the button held: the edit is marked, not yet sent.
+        scale.nudge().frame(0, switch.as_ptr());
+        scale.nudge().mark();
+        scale.nudge().flush(true, &*recorder);
+        assert_eq!(recorder.take(), []);
+        let window = || ScaledWindow {
+            inner: None,
+            scale: scale.clone(),
+            context: recorder.clone(),
+        };
+        drop(window());
+        assert_eq!(
+            recorder.take(),
+            [
+                Gesture::Begin("Switch".into()),
+                Gesture::Set("Switch".into(), 0.0),
+                Gesture::End("Switch".into()),
+            ]
+        );
+        drop(window());
+        assert_eq!(recorder.take(), [], "sent once");
+    }
+
+    /// Fault: a state loaded while the editor was closed left the editor's
+    /// remembered write in place, so the next nudge sent it over the loaded
+    /// value.
+    #[test]
+    fn a_state_load_drops_the_remembered_write_without_an_editor() {
+        use crate::gui::testing::{Gesture, RecordingContext};
+        use nih_plug::prelude::{BoolParam, Param};
+        let switch = BoolParam::new("Switch", false);
+        let scale = UiScale::new();
+        let recorder = RecordingContext::default();
+        let nudged = || {
+            scale.nudge().mark();
+            scale.nudge().flush(false, &recorder);
+            recorder.take().into_iter().find_map(|g| match g {
+                Gesture::Set(_, v) => Some(v),
+                _ => None,
+            })
+        };
+        // A write the param (still 0) has not taken.
+        scale.nudge().frame(0, switch.as_ptr());
+        scale.nudge().wrote(switch.as_ptr(), 1.0);
+        scale.nudge().flush(false, &recorder);
+
+        // The user's own window-scale change is not a state load.
+        scale.set_percent(150);
+        assert_eq!(nudged(), Some(1.0));
+
+        PersistentField::set(&scale, 150);
+        assert_eq!(nudged(), Some(0.0));
     }
 
     #[test]

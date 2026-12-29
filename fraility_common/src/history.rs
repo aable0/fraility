@@ -31,19 +31,19 @@ impl History {
     }
 
     /// Restores the state before `slot`'s newest action and returns its
-    /// label. Only params for which `restores(id)` holds are written; the
-    /// patterns are always restored.
+    /// label and whether a step changed. Only params for which `restores(id)`
+    /// holds are written; the patterns are always restored.
     pub fn undo(
         &mut self,
         slot: AbSlot,
         store: &impl ParamStore,
         restores: impl Fn(&str) -> bool,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         let i = self.entries.iter().rposition(|(s, ..)| *s == slot)?;
         let (_, label, mut snapshot) = self.entries.remove(i);
         snapshot.params.retain(|id, _| restores(id));
-        snapshot.apply(store);
-        Some(label)
+        let moved = snapshot.apply(store);
+        Some((label, moved))
     }
 
     /// Entries of both slots.
@@ -90,13 +90,19 @@ mod tests {
         store.set("d1_drive", 0.9);
         store.patterns().set_mode(PatternSlot::B, 2, StepMode::Drop);
 
-        assert_eq!(h.undo(AbSlot::A, &store, all).as_deref(), Some("second"));
+        assert_eq!(
+            h.undo(AbSlot::A, &store, all).map(|u| u.0).as_deref(),
+            Some("second")
+        );
         assert_eq!(store.get("d1_drive"), 0.6);
         assert_eq!(
             store.patterns().step(PatternSlot::B, 2).mode,
             StepMode::Stutter
         );
-        assert_eq!(h.undo(AbSlot::A, &store, all).as_deref(), Some("first"));
+        assert_eq!(
+            h.undo(AbSlot::A, &store, all).map(|u| u.0).as_deref(),
+            Some("first")
+        );
         assert_eq!(store.get("d1_drive"), 0.3);
         assert_eq!(
             store.patterns().step(PatternSlot::B, 2).mode,
@@ -130,7 +136,7 @@ mod tests {
 
         let wall_only = |id: &str| id != "in_gain";
         assert_eq!(
-            h.undo(AbSlot::B, &store, wall_only).as_deref(),
+            h.undo(AbSlot::B, &store, wall_only).map(|u| u.0).as_deref(),
             Some("MUTATE B")
         );
         assert_eq!(store.get("d1_drive"), 0.1);
@@ -142,7 +148,7 @@ mod tests {
         );
         assert_eq!(store.get("d1_drive"), 0.1);
         assert_eq!(
-            h.undo(AbSlot::A, &store, wall_only).as_deref(),
+            h.undo(AbSlot::A, &store, wall_only).map(|u| u.0).as_deref(),
             Some("PRESET A")
         );
         assert_eq!(store.get("d1_drive"), 0.3);
