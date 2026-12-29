@@ -3,7 +3,7 @@
 //!
 //! ```json
 //! { "format": 1, "plugin": "synth", "name": "Night Pad",
-//!   "snapshot": { "version": 3, "params": { "rv_mix": 0.4 }, "steps": [...] } }
+//!   "snapshot": { "version": 4, "params": { "rv_mix": 0.4 }, "steps": [...] } }
 //! ```
 //!
 //! Everything here reads or writes the disk or allocates: call it from the
@@ -462,6 +462,11 @@ mod tests {
         lib.load(entry, &WallParams::default())
     }
 
+    /// A snapshot from a version of the plugins newer than this one.
+    fn newer() -> String {
+        format!(r#"{{"version":{},"params":{{}}}}"#, SNAPSHOT_VERSION + 1)
+    }
+
     fn file(format: u32, name: &str, snapshot: &str) -> String {
         format!(r#"{{"format":{format},"plugin":"fx","name":"{name}","snapshot":{snapshot}}}"#)
     }
@@ -576,7 +581,7 @@ mod tests {
             ("cut", file(1, "cut", good)[..30].to_owned()),
             ("big", file(1, "big", good) + &" ".repeat(1 << 20)),
             ("format", file(2, "format", good)),
-            ("newer", file(1, "newer", r#"{"version":4,"params":{}}"#)),
+            ("newer", file(1, "newer", &newer())),
             (
                 "shape",
                 file(1, "shape", r#"{"version":3,"params":{},"steps":[1]}"#),
@@ -644,7 +649,7 @@ mod tests {
             .unwrap();
         let path = tmp.0.join(format!("Pad{SUFFIX}"));
         for text in [
-            file(1, "Pad", r#"{"version":4,"params":{}}"#),
+            file(1, "Pad", &newer()),
             file(1, "Pad", r#"{"version":4294967296,"params":{}}"#),
             file(2, "Pad", r#"{}"#),
         ] {
@@ -691,6 +696,16 @@ mod tests {
             got.steps,
             fraility_dsp::LEGACY_PATTERNS.map(|p| fraility_dsp::pack_pattern(&p))
         );
+    }
+
+    #[test]
+    fn a_snapshot_from_before_follow_loads_with_it_off() {
+        let tmp = TempDir::new();
+        let old = r#"{"version":3,"params":{}}"#;
+        fs::write(tmp.0.join(format!("old{SUFFIX}")), file(1, "old", old)).unwrap();
+        let got = load(&tmp.library(), "old").unwrap().snapshot;
+        assert_eq!(got.params[ids::RV_FOLLOW], 0.0);
+        assert_eq!(got.params[ids::RV_MELT], 0.6);
     }
 
     #[test]
