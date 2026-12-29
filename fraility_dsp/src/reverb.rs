@@ -580,8 +580,6 @@ enum Pace {
 /// The new chord taking over the wall's full level (after its lock).
 #[derive(Debug, Clone, Copy)]
 struct Settle {
-    /// Share of the wall the old chord still held at the start.
-    left: f32,
     pos: f32,
     step: f32,
 }
@@ -662,19 +660,18 @@ impl Melt {
     }
 
     /// Goes to the end within `len` samples.
-    fn hurry(&mut self, new: f32, len: u32) {
+    fn hurry(&mut self, len: u32) {
         self.pace = Pace::Hurry((1.0 - self.pos) / len as f32);
-        self.settle(new, len);
+        self.settle(len);
         if let Some(s) = &mut self.settle {
             s.step = s.step.max((1.0 - s.pos) / len as f32);
         }
     }
 
     /// Starts handing the whole wall to the new chord.
-    fn settle(&mut self, new: f32, len: u32) {
+    fn settle(&mut self, len: u32) {
         if self.settle.is_none() {
             self.settle = Some(Settle {
-                left: 1.0 - share(self.wall, new),
                 pos: 0.0,
                 step: 1.0 / len as f32,
             });
@@ -709,14 +706,17 @@ impl Melt {
     /// and the old one keeps the rest.
     #[inline]
     fn gains(&self, new: f32) -> (f32, f32) {
-        let r = match &self.settle {
-            Some(s) if s.pos >= 1.0 => 1.0,
-            Some(s) => {
-                let c = (s.pos * FRAC_PI_2).cos();
-                1.0 - s.left * c * c
-            }
-            None => share(self.wall, new),
-        };
+        let mut r = share(self.wall, new);
+        if let Some(s) = &self.settle {
+            // What it cannot replace yet goes to it as well. (The share stays
+            // live: held still at the lock, its slope would break, a click.)
+            let c = if s.pos >= 1.0 {
+                0.0
+            } else {
+                (s.pos * FRAC_PI_2).cos()
+            };
+            r = 1.0 - (1.0 - r) * c * c;
+        }
         let fade = if self.pos >= 1.0 {
             1.0
         } else {
@@ -1097,8 +1097,8 @@ impl LushReverb {
             Spare::Asleep => {}
             // One that was leaving for a capture may stay after all.
             Spare::Layer { .. } => spare.gain.set_target(1.0, self.hurry_len),
-            Spare::Melt(m) if m.heard && !m.is_dropping() => {
-                m.hurry(spare.loudness.mean, self.hurry_len);
+            Spare::Melt(m) if !m.is_dropping() && (m.settle.is_some() || is_chord(m, spare)) => {
+                m.hurry(self.hurry_len);
                 spare.unlock(freeze_len, gain_len);
                 return;
             }
@@ -1168,7 +1168,7 @@ impl LushReverb {
                         self.room_quiet = false;
                         spare.lock(self.freeze_len);
                     }
-                    m.hurry(spare.loudness.mean, self.hurry_len);
+                    m.hurry(self.hurry_len);
                 } else {
                     m.drop_capture(self.hurry_len);
                 }
@@ -1269,7 +1269,7 @@ impl LushReverb {
                     // down with it: 100 ms per dB, not a jump.
                     let short = 10.0 * (share(m.wall, new) * MAKE_UP_MAX).min(1.0).log10();
                     let len = self.settle_len as f32 * (-short / 3.0).max(1.0);
-                    m.settle(new, len as u32);
+                    m.settle(len as u32);
                 } else {
                     m.drop_capture(self.hurry_len);
                 }

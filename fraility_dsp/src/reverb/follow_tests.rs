@@ -158,6 +158,8 @@ struct Rig {
     r: LushReverb,
     p: ReverbParams,
     block: usize,
+    /// Chord changes completed (the tanks swapped roles).
+    changes: usize,
 }
 
 impl Rig {
@@ -165,7 +167,12 @@ impl Rig {
         let mut r = LushReverb::new();
         r.initialize(SR);
         r.set_params(&p);
-        Self { r, p, block: 64 }
+        Self {
+            r,
+            p,
+            block: 64,
+            changes: 0,
+        }
     }
 
     /// Runs `src` (mono) with cues at these sample positions. Returns the left
@@ -191,7 +198,9 @@ impl Rig {
                 }
             }
             self.r.set_params(&self.p);
+            let held = self.r.held;
             self.r.process_block_cued(l, r, &now);
+            self.changes += usize::from(self.r.held != held);
         }
         assert!(left.iter().chain(&right).all(|v| v.is_finite()));
         (left, right)
@@ -328,6 +337,9 @@ fn no_gap_and_no_jump() {
                 y.extend(rig.chord(&stab(chord, held, 2.0)));
             }
             y.extend(rig.run(&silence(3.0), &[]));
+            // (At Melt 1 the last one still runs.)
+            let running = usize::from(rig.r.live_layer_running());
+            assert_eq!(rig.changes + running, 9, "melt {melt} held {held}");
             let levels = windows(&y);
             let (low, high) = spread(&levels);
             eprintln!("melt {melt} held {held} s: {low:.1} .. {high:+.1} dB");
@@ -350,6 +362,7 @@ fn louder_and_quieter_chords_keep_the_level() {
         let other: Vec<f32> = stab(1, 2.0, 4.0).iter().map(|v| v * gain).collect();
         let mut y = rig.run(&silence(1.0), &[]);
         y.extend(rig.chord(&other));
+        assert_eq!(rig.changes, 1);
         let (low, high) = spread(&windows(&y));
         eprintln!("melt {melt}, {level:+} dB chord: {low:.1} .. {high:+.1} dB");
         assert!(low > -4.5 && high < 4.5, "{low} {high}");
@@ -409,7 +422,28 @@ fn changes_are_click_free() {
         y.extend(rig.run(&silence(0.02), &[]));
         rig.p.freeze = true;
         y.extend(rig.run(&silence(1.0), &[]));
+        assert_eq!(rig.changes, 6, "melt {melt}");
         assert_no_click(&format!("melt {melt}"), &y);
+    }
+    // The wall's own chord again, as short stabs: nothing masks the lock.
+    for melt in [0.0, 0.3] {
+        for held in [0.06, 0.1, 0.2] {
+            let mut rig = Rig::locked_on(
+                ReverbParams {
+                    sway: 0.0,
+                    melt,
+                    ..FOLLOW
+                },
+                LOW,
+            );
+            let mut y = rig.run(&silence(0.5), &[]);
+            for _ in 0..4 {
+                y.extend(rig.chord(&sines(LOW, held, 0.2)));
+                y.extend(rig.run(&silence(0.9), &[]));
+            }
+            assert_eq!(rig.changes, 4, "melt {melt}, {held} s stabs");
+            assert_no_click(&format!("melt {melt}, {held} s stabs"), &y);
+        }
     }
 }
 
@@ -530,6 +564,91 @@ fn freeze_off_mid_melt_keeps_the_new_chord() {
     assert!(tone_db(&live, THIRD[0]) > tone_db(&live, HIGH[0]));
     y.extend(live);
     assert_no_click("freeze off", &y);
+}
+
+/// The new tank holds a stray noise when Freeze goes off: the wall is what
+/// stays and rings out, not the noise.
+#[test]
+fn freeze_off_during_a_stray_capture_keeps_the_wall() {
+    // (This chord rings about 8 dB louder than the wall's at the same input.)
+    for level_db in [-33.0, -39.0, -45.0] {
+        let p = ReverbParams {
+            size: 0.9,
+            ..FOLLOW
+        };
+        let mut rig = Rig::locked_on(p, LOW);
+        let wall = rig.level(1.0);
+        rig.chord(&sines(HIGH, 1.0, 0.2 * db_to_gain(level_db)));
+        rig.p.freeze = false;
+        rig.run(&silence(0.1), &[]);
+        let after = rig.level(0.5) - wall;
+        assert!(after > -3.0, "{level_db} dB noise: {after:.1} dB");
+        assert!(!rig.r.live_layer_running());
+    }
+}
+
+/// Freeze off while a hurried change ends: the chord waiting for its tank is
+/// off as well.
+#[test]
+fn freeze_off_cancels_a_waiting_capture() {
+    let mut rig = Rig::locked_on(FOLLOW, LOW);
+    rig.chord(&sines(HIGH, 0.5, 0.2));
+    rig.chord(&sines(THIRD, 0.02, 0.2));
+    rig.p.freeze = false;
+    rig.run(&silence(0.1), &[]);
+    assert_eq!(rig.changes, 1);
+    assert!(!rig.r.live_layer_running(), "a capture started unfrozen");
+    assert_eq!(rig.r.freeze_state(), (false, false));
+}
+
+/// Melt sets how long a change takes, from the cue to the old chord's end.
+#[test]
+fn melt_sets_the_length_of_a_change() {
+    for melt in [0.6, 0.8, 1.0] {
+        let mut rig = Rig::locked_on(ReverbParams { melt, ..FOLLOW }, LOW);
+        let mut y = rig.chord(&sines(HIGH, 0.4, 0.2));
+        while rig.changes == 0 && y.len() < secs(15.0) {
+            y.extend(rig.run(&silence(64.0 / SR), &[]));
+        }
+        let took = y.len() as f32 / SR;
+        // Half way through, both chords sound.
+        let half = y.len() / 2;
+        let middle = &y[half - half / 4..half + half / 4];
+        let both = apart(middle, HIGH, LOW);
+        eprintln!("melt {melt}: {took:.2} s, new over old half way {both:.1} dB");
+        assert!((took / melt_seconds(melt) - 1.0).abs() < 0.02, "{took} s");
+        assert!(both.abs() < 15.0, "{both}");
+    }
+}
+
+/// The tank of an old chord with a make-up gain is as good as new for the
+/// Play Over layer.
+#[test]
+fn a_used_tank_plays_over_at_full_level() {
+    let over = |chords: &[f32]| {
+        let mut rig = Rig::locked_on(
+            ReverbParams {
+                sway: 0.0,
+                ..FOLLOW
+            },
+            LOW,
+        );
+        for gain in chords {
+            rig.chord(&sines(HIGH, 1.8, 0.2 * gain));
+            rig.run(&silence(1.0), &[]);
+        }
+        assert_eq!(rig.changes, chords.len());
+        rig.p.follow = false;
+        rig.p.play_over = true;
+        let y = rig.run(&sines(THIRD, 2.0, 0.2), &[]);
+        assert!(rig.r.live_layer_running());
+        tone_db(&y[secs(1.0)..], THIRD[0])
+    };
+    let (fresh, used) = (over(&[]), over(&[0.3, 1.0]));
+    assert!(
+        (used - fresh).abs() < 0.5,
+        "{fresh:.1} dB, used {used:.1} dB"
+    );
 }
 
 /// The make-up gain is gone some time after Freeze: the reverb is as loud as
@@ -840,6 +959,7 @@ fn two_minutes_of_changes_stay_stable() {
         y.len(),
         peak(&y)
     );
+    assert!(rig.changes >= 90, "only {} changes", rig.changes);
     let tens: Vec<f32> = y.chunks_exact(secs(10.0)).map(|w| db(rms(w))).collect();
     let mean = |w: &[f32]| w.iter().sum::<f32>() / w.len() as f32;
     let creep = mean(&tens[tens.len() - 3..]) - mean(&tens[..3]);
