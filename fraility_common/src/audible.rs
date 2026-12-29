@@ -30,8 +30,9 @@ pub fn audible(id: &str, e: &EngineParams) -> bool {
         .copied()
         .unwrap_or_default();
     match id {
-        // A locked tank ignores its size and damping.
-        "rv_size" | "rv_tone" => rv.mix > 0.0 && !rv.freeze,
+        // A locked tank ignores its size and damping; with Follow they shape
+        // the next chord.
+        "rv_size" | "rv_tone" => rv.mix > 0.0 && (!rv.freeze || rv.follow),
         "rv_sway" | "rv_shimmer" => rv.mix > 0.0,
         "rv_play_over" => rv.freeze && rv.mix > 0.0 && !rv.follow,
         "rv_melt" => rv.follow && rv.freeze && rv.mix > 0.0,
@@ -72,6 +73,10 @@ mod tests {
         assert!(audible("rv_follow", &e));
         e.reverb.follow = true;
         assert!(audible("rv_melt", &e));
+        assert!(
+            audible("rv_size", &e) && audible("rv_tone", &e),
+            "they shape the next chord"
+        );
         assert!(
             !audible("rv_play_over", &e),
             "Follow takes Play Over's place"

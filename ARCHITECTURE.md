@@ -145,6 +145,8 @@ Also permanent: enum variant `#[id]` strings and order, `StepMode` codes, the `S
 - `1 Bar` and `2 Bars` are 4 and 8 quarter notes (`ChopRate::steps_per_beat`), whatever the time signature.
 - After a transport reset, the first Reverse or Smear step plays silence until the ring has audio.
 - Follow captures at most 1.5 s of a chord. With a synth Attack above about 5 s and legato changes the wall does not follow: the capture ends while the new chord is still quiet.
+- A frozen wall survives a transport restart, so with Follow on, a song played again starts on its last chord until the first chord melts in. The first pass of a fresh instance starts silent.
+- Turning Freeze off and on sets a new reference loudness for Follow, so the wall can come back a few dB louder or quieter.
 - Follow in tiny rooms (Size below about 0.2) with short stabs at Melt 0: the level jumps by up to 7 dB, because the room decays before the capture locks.
 - Drift colours the wall after the reverb; it does not move the reverb's Tone.
 - On macOS the window scale setting has no effect; the system scale is kept (`gui/scale.rs`).

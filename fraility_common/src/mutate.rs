@@ -6,7 +6,7 @@
 //! is anything that cannot be heard right now (see [`crate::audible`]):
 //! - **Dirt 1 / 2:** drive nudges; the circuit flips only while it drives,
 //!   the crush mode only while Crush is up (Crush itself nudges then)
-//! - **Reverb:** sway, and size and tone unless frozen; Shimmer if in use;
+//! - **Reverb:** sway, and size and tone unless frozen without Follow; Shimmer if in use;
 //!   Melt while Freeze and Follow are on (Follow itself, like Freeze, never
 //!   moves)
 //! - **Texture:** the textures in use nudge (grain details only while Grain
@@ -255,7 +255,7 @@ pub fn mutate(e: &EngineParams, opts: &MutateOptions, seed: u32) -> EngineParams
 
     let rv = &mut out.reverb;
     if !locked(Section::Reverb) && rv.mix > 0.0 {
-        if !rv.freeze {
+        if !rv.freeze || rv.follow {
             nudge01(&mut rv.size, &mut rng, k * 0.8);
             nudge01(&mut rv.tone, &mut rng, k);
         }

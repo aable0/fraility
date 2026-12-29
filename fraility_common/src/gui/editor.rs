@@ -1120,6 +1120,9 @@ fn reverb_body(
         };
         let help = match (on, freeze) {
             (true, FreezeState::Armed) => "Armed: the tank is empty, so the next chord fills it and then locks. Click to unfreeze",
+            (true, _) if wall.reverb_follow.value() => {
+                "Frozen: the chord holds until you play the next one. Click to let it decay"
+            }
             (true, _) => "Frozen: the tank holds forever. Click to let it decay",
             _ => "Freeze: lock the reverb tank into an endless drone (armed over silence)",
         };
