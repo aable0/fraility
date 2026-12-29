@@ -15,6 +15,7 @@
 
 use fraility_common::ab::{AbSlot, ParamStore, SNAPSHOT_VERSION};
 use fraility_common::gui::scale::UiScale;
+use fraility_common::migrate::{Legacy, LEGACY_PARAMS};
 use fraility_common::patterns::PatternBank;
 use fraility_common::wall::{
     AnalogChoice, BedChoice, DigitalChoice, RateChoice, SlotChoice, TailChoice, WallParams,
@@ -113,6 +114,17 @@ pub fn check(state: &PluginState, target: &Target, scratch: &dyn Params, expecte
             Some(_) => {}
         }
     }
+    // Params added since the fixture load at the value that keeps its sound.
+    let map = param_map(scratch);
+    for (id, ptr) in &map {
+        if !object(&expected["params"]).contains_key(id) {
+            let want = legacy(id, ptr);
+            let got = state.params.get(id).map(|v| same_plain(v, &want));
+            if got != Some(true) {
+                errors.push(format!("{id}: added since, not loaded as {want}"));
+            }
+        }
+    }
     check_steps(
         "live",
         &target.wall.patterns.bits(),
@@ -132,7 +144,6 @@ pub fn check(state: &PluginState, target: &Target, scratch: &dyn Params, expecte
         errors.push("editor-state: does not survive load and save".to_owned());
     }
 
-    let map = param_map(scratch);
     // Every enum variant keeps its id and its position (A/B snapshots and
     // host automation store the position). Appending variants is allowed.
     for (id, variants) in object(&expected["enum-variants"]) {
@@ -186,6 +197,20 @@ pub fn check(state: &PluginState, target: &Target, scratch: &dyn Params, expecte
                 ));
             }
         }
+        for (id, ptr) in &map {
+            if object(&want["params"]).contains_key(id) {
+                continue;
+            }
+            let value = legacy(id, ptr);
+            // SAFETY: the pointers come from `scratch`, which is alive.
+            let ok = snap
+                .params
+                .get(id)
+                .is_some_and(|n| unsafe { snapshot_means(ptr, *n, &value) });
+            if !ok {
+                errors.push(format!("A/B {name} {id}: added since, not {value}"));
+            }
+        }
         check_steps(
             &format!("A/B {name}"),
             &snap.steps,
@@ -212,6 +237,21 @@ fn same_plain(got: &ParamValue, want: &Value) -> bool {
         ParamValue::I32(v) => want.as_i64() == Some(i64::from(*v)),
         ParamValue::Bool(b) => want.as_bool() == Some(*b),
         ParamValue::String(s) => want.as_str() == Some(s.as_str()),
+    }
+}
+
+/// The value a param added after a fixture takes in it: its row in
+/// `LEGACY_PARAMS`, which it must have.
+fn legacy(id: &str, ptr: &ParamPtr) -> Value {
+    let row = LEGACY_PARAMS.iter().find(|(i, _)| *i == id);
+    let Some((_, value)) = row else {
+        // SAFETY: the callers' pointers come from a live `Params` object.
+        panic!("{id} ({}) has no legacy value", unsafe { ptr.name() });
+    };
+    match *value {
+        Legacy::Float(v) => json!(v),
+        Legacy::Bool(b) => json!(b),
+        Legacy::Enum(e) => json!(e),
     }
 }
 

@@ -52,6 +52,8 @@ fn main() {
     const SR: f32 = 48_000.0;
     let mut engine = WallEngine::new();
     engine.initialize(SR, MAX_BLOCK);
+    let mut reverb = reverb::LushReverb::new();
+    reverb.initialize(SR);
     let ui_feed = feed::UiFeed::new();
     let mut feed_writer = feed::FeedWriter::new(ui_feed.clone());
     feed_writer.initialize(SR);
@@ -74,6 +76,8 @@ fn main() {
             p.reverb.size = (i % 7) as f32 / 6.0;
             p.reverb.shimmer = (i % 3) as f32 / 2.0;
             p.reverb.play_over = i % 4 != 0;
+            p.reverb.follow = i % 8 >= 4;
+            p.reverb.melt = (i % 3) as f32 / 2.0;
             p.sculpt.mid_gain_db = 18.0;
             p.sculpt.mid_freq_hz = 250.0 + 200.0 * i as f32;
             p.chop.smooth = (i % 3) as f32 / 2.0;
@@ -129,10 +133,13 @@ fn main() {
     let mut left = vec![0.0_f32; 1_000];
     let mut right = vec![0.0_f32; 1_000];
     let tap = vec![0.1_f32; 1_000];
+    let (mut follow_left, mut follow_right) = ([0.0_f32; 256], [0.0_f32; 256]);
     let mut seed = 0x1234_5678_u32;
 
     let mut synth = synth::SynthSource::new();
     synth.initialize(SR, MAX_BLOCK);
+    let mut gate = follow::CueGate::default();
+    gate.initialize(SR);
     let waves = [
         synth::Waveform::Saw,
         synth::Waveform::Square,
@@ -160,6 +167,7 @@ fn main() {
             noise_mode: noises[i % 3],
             release_ms: 5.0 + 40.0 * i as f32,
             sub_level: (i % 3) as f32 / 2.0,
+            release_cap_ms: (i % 4 == 0).then_some(150.0),
             ..synth::SynthParams::default()
         })
         .collect();
@@ -238,6 +246,19 @@ fn main() {
                 sub: Some(synth.sub_bus(n)),
                 // The noise bus doubles as a sidechain.
                 sidechain: Some(synth.noise_bus(n)),
+                // Note cues, and in some rounds the onset detector; often
+                // enough to start, hurry and drop chord changes.
+                cues: if round % 4 == 3 {
+                    follow::CueSource::Detect
+                } else {
+                    let mut cues = follow::ChordCues::NONE;
+                    if gate.accept() {
+                        cues.push(n / 2);
+                    }
+                    gate.advance(n);
+                    follow::CueSource::Notes(cues)
+                },
+                recatch: round % 5 == 0 && i == 3,
             };
             let mut params = param_sets[i];
             params.texture = params.texture.with_mod_wheel(synth.mod_wheel());
@@ -251,6 +272,40 @@ fn main() {
             feed_writer.push(&left[..n], &right[..n], &report);
         }
     }
+    // Follow with long chords, so that captures lock, melt and swap tanks:
+    // the engine finds the hits itself, a bare reverb gets cues.
+    let mut changes = 0;
+    let mut p = param_sets[3];
+    p.reverb.freeze = true;
+    p.reverb.follow = true;
+    p.reverb.melt = 0.2;
+    let mut was_running = false;
+    for block in 0..3_000 {
+        let mut cues = follow::ChordCues::NONE;
+        if block % 500 == 0 {
+            cues.push(17);
+        }
+        let on = block % 500 < 300;
+        for (i, (l, r)) in left[..256].iter_mut().zip(&mut right[..256]).enumerate() {
+            let t = (block * 256 + i) as f32 / SR;
+            *l = if on { 0.4 * (t * 880.0).fract() } else { 0.0 };
+            *r = *l;
+        }
+        follow_left.copy_from_slice(&left[..256]);
+        follow_right.copy_from_slice(&right[..256]);
+        engine.process_block(
+            &mut left[..256],
+            &mut right[..256],
+            None,
+            &p,
+            &Transport::stopped(None),
+        );
+        reverb.set_params(&p.reverb);
+        reverb.process_block_cued(&mut follow_left, &mut follow_right, &cues);
+        let running = reverb.live_layer_running();
+        changes += usize::from(was_running && !running);
+        was_running = running;
+    }
     synth.reset();
     engine.reset();
     ARMED.store(false, Ordering::SeqCst);
@@ -258,8 +313,9 @@ fn main() {
     let events = EVENTS.load(Ordering::SeqCst);
     assert_eq!(events, 0, "process_block touched the heap {events} times");
     assert!(left.iter().chain(right.iter()).all(|v| v.is_finite()));
+    assert!(changes >= 4, "only {changes} chord changes ran");
     assert!(ui_feed.heartbeat() >= 1_440, "feed writer did not publish");
     println!(
-        "no_alloc: ok (0 heap events across 960 engine and 480 synth blocks, ui feed included)"
+        "no_alloc: ok (0 heap events across 960 engine, 480 synth and 3000 Follow blocks, ui feed included)"
     );
 }

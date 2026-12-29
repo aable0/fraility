@@ -726,6 +726,63 @@ fn closing_mid_drag_ends_the_gesture_once() {
     assert!(rig.scale.take_open_gestures().is_empty());
 }
 
+#[test]
+fn follow_is_a_switch_and_melt_a_knob() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let follow = reach.param("Reverb Follow").expect("follow").center();
+    assert!(reach.param("Reverb Melt").is_some());
+    let mut ui = rig.ui();
+    h.click(follow, &mut ui);
+    drop(ui);
+    assert_eq!(sets_of(&rig.recorder.take(), "Reverb Follow"), [1.0]);
+}
+
+/// Follow is a playing mode: undoing a preset load must not move it or Melt,
+/// whatever the user did with them since.
+#[test]
+fn undoing_a_preset_load_leaves_follow_and_melt() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let presets = reach
+        .button("FACTORY PRESETS ▾")
+        .expect("preset menu")
+        .center();
+    let undo = reach.button("UNDO").expect("undo").center();
+    let mut ui = rig.ui();
+    h.click(presets, &mut ui);
+    drop(ui);
+    let item = rig
+        .reach(&mut h)
+        .button("Porch Light")
+        .expect("menu item")
+        .center();
+    let mut ui = rig.ui();
+    h.click(item, &mut ui);
+    drop(ui);
+    let loaded = rig.recorder.take();
+    assert!(sets_of(&loaded, "Reverb Follow").is_empty());
+    assert!(sets_of(&loaded, "Reverb Melt").is_empty());
+    assert!(rig.params.wall.take_recatch());
+
+    // The user turns Follow on and Melt up, then undoes the load.
+    rig.params.wall.reverb_follow = BoolParam::new("Reverb Follow", true);
+    rig.params.wall.reverb_melt = FloatParam::new(
+        "Reverb Melt",
+        0.9,
+        FloatRange::Linear { min: 0.0, max: 1.0 },
+    );
+    let mut ui = rig.ui();
+    h.click(undo, &mut ui);
+    drop(ui);
+    assert!(rig.state.history.is_empty());
+    let undone = rig.recorder.take();
+    assert!(sets_of(&undone, "Reverb Follow").is_empty());
+    assert!(sets_of(&undone, "Reverb Melt").is_empty());
+}
+
 /// The switch whose value is written back to tell the host that the project
 /// changed.
 const NUDGE: &str = "Dirt 2 Stereo Offset";

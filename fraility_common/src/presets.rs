@@ -4,15 +4,17 @@
 //! patterns included), the synth source ([`SynthParams`]) and the synth's
 //! Drop Source. Loading writes every wall param and the pattern bank; the
 //! synth also writes its own params, the FX keeps its Input Gain, Dry/Wet
-//! and Sidechain. A load is recorded in the editor's undo history like
-//! Mutate.
+//! and Sidechain. Follow and Melt are playing controls ([`PLAYING_PARAMS`]):
+//! both plugins keep them too. A load is recorded in the editor's undo
+//! history like Mutate.
 //!
 //! Freeze presets load with Freeze on over an empty tank: Freeze is armed,
-//! so the first chord fills the tank and then locks (a tank that is already
-//! frozen keeps its old chord until Freeze is toggled).
+//! so the first chord fills the tank and then locks. A tank that is already
+//! frozen catches the next chord (a re-catch).
 
 use crate::ab::ParamStore;
-use crate::wall::WallParams;
+use crate::wall::{ids, WallParams};
+use fraility_dsp::follow::{ChordCues, CueSource};
 use fraility_dsp::presets::{
     BREATHING, BROKEN_TAPE, DROP_SWAP, FULL_WALL, GATE, GLITCH_FILL, PULSE, SMEAR_DRIFT,
     STUTTER_FILL, TIDE,
@@ -59,9 +61,14 @@ pub struct FactoryPreset {
     pub voicing: fn() -> Voicing,
 }
 
-/// Writes the preset's wall params and patterns, plus `extra` (the
-/// plugin's own params, already normalized) through `store`. Returns whether
-/// a step changed.
+/// Wall params that say how the user is playing, not what the preset sounds
+/// like: loading a preset leaves them, and so does undoing that load.
+pub const PLAYING_PARAMS: [&str; 2] = [ids::RV_FOLLOW, ids::RV_MELT];
+
+/// Writes the preset's wall params (all but [`PLAYING_PARAMS`]) and patterns,
+/// plus `extra` (the plugin's own params, already normalized) through `store`.
+/// A preset with Freeze on also asks for a re-catch; one without drops a
+/// request not yet taken. Returns whether a step changed.
 pub fn load_preset(
     preset: &FactoryPreset,
     wall: &WallParams,
@@ -72,6 +79,7 @@ pub fn load_preset(
     for (id, value) in wall
         .targets(&v.engine)
         .into_iter()
+        .filter(|(id, _)| !PLAYING_PARAMS.contains(id))
         .chain(extra.iter().copied())
     {
         store.write_param(id, value);
@@ -79,6 +87,13 @@ pub fn load_preset(
     let mut moved = false;
     for (slot, pattern) in PatternSlot::ALL.iter().zip(v.engine.chop.patterns) {
         moved |= store.patterns().set_pattern(*slot, &pattern);
+    }
+    // The host may apply the writes above after the audio thread has taken
+    // the request (CLAP queues them); the engine keeps it pending until then.
+    if v.engine.reverb.freeze {
+        wall.request_recatch();
+    } else {
+        wall.cancel_recatch();
     }
     moved
 }
@@ -590,6 +605,8 @@ pub fn render(v: &Voicing, seconds: f32, chord_s: f32, sample_rate: f32) -> (Vec
             notes: HeldNotes::from_notes(synth.sounding_notes(), v.synth.osc1.octave),
             sub: Some(synth.sub_bus(len)),
             sidechain: None,
+            cues: CueSource::Notes(ChordCues::NONE),
+            recatch: false,
         };
         let beats = pos as f64 * RENDER_BPM / 60.0 / f64::from(sample_rate);
         engine.process_block_with(
@@ -602,4 +619,45 @@ pub fn render(v: &Voicing, seconds: f32, chord_s: f32, sample_rate: f32) -> (Vec
         pos += len;
     }
     (out_l, out_r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ab::tests::FakeStore;
+
+    fn preset(name: &str) -> &'static FactoryPreset {
+        FACTORY.iter().find(|p| p.name == name).expect("preset")
+    }
+
+    #[test]
+    fn loading_a_freeze_preset_requests_a_recatch() {
+        let wall = WallParams::default();
+        let store = FakeStore::default();
+        load_preset(preset("Stutter Gate"), &wall, &store, &[]);
+        assert!(!wall.take_recatch(), "Freeze is off in this preset");
+        load_preset(preset("Porch Light"), &wall, &store, &[]);
+        assert!(wall.take_recatch());
+        // A request nobody took does not survive a preset without Freeze.
+        load_preset(preset("Porch Light"), &wall, &store, &[]);
+        load_preset(preset("Stutter Gate"), &wall, &store, &[]);
+        assert!(!wall.take_recatch());
+    }
+
+    /// Follow is a playing mode: a preset leaves it, and Melt, alone.
+    #[test]
+    fn loading_a_preset_leaves_follow_and_melt() {
+        let wall = WallParams::default();
+        for p in &FACTORY {
+            let store = FakeStore::default();
+            load_preset(p, &wall, &store, &[]);
+            let writes = store.writes.borrow();
+            assert!(writes.iter().any(|id| id == "rv_freeze"));
+            assert!(
+                !writes.iter().any(|id| id == "rv_follow" || id == "rv_melt"),
+                "{}",
+                p.name
+            );
+        }
+    }
 }

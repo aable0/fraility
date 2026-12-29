@@ -9,6 +9,7 @@
 
 use crate::chop::ChopSequencer;
 use crate::dirt::Dirt;
+use crate::follow::{ChordCues, CueSource, OnsetDetector};
 use crate::params::{EngineParams, HeldNotes, StepMode, Transport};
 use crate::pocket::{MixPocket, SidechainPocket};
 use crate::reverb::LushReverb;
@@ -59,6 +60,12 @@ pub struct BlockInputs<'a> {
     /// Stereo sidechain (aux input). It opens the centre pocket by
     /// `PocketParams::sidechain`. `None`, silence or amount 0: no effect.
     pub sidechain: Option<(&'a [f32], &'a [f32])>,
+    /// Where new chords start, for Follow. By default the engine listens for
+    /// hits in its own input.
+    pub cues: CueSource,
+    /// Follow the next chord even with Follow off, once (a Freeze preset was
+    /// loaded). True for one block; see [`LushReverb::request_recatch`].
+    pub recatch: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +73,9 @@ pub struct WallEngine {
     sample_rate: f32,
     max_block: usize,
     dirt1: Dirt,
+    onsets: OnsetDetector,
+    /// The detector runs on this block (and ran on the last one).
+    listening: bool,
     reverb: LushReverb,
     texture: TextureStage,
     sculpt: SculptEq,
@@ -112,6 +122,8 @@ impl WallEngine {
             sample_rate: Self::DEFAULT_SAMPLE_RATE,
             max_block: Self::DEFAULT_MAX_BLOCK,
             dirt1: Dirt::new(),
+            onsets: OnsetDetector::default(),
+            listening: false,
             reverb: LushReverb::new(),
             texture: TextureStage::new(),
             sculpt: SculptEq::new(),
@@ -148,6 +160,7 @@ impl WallEngine {
         self.max_block = max_block.clamp(1, 1 << 16);
         let sr = self.sample_rate;
         self.dirt1.initialize(sr);
+        self.onsets.initialize(sr);
         self.reverb.initialize(sr);
         self.texture.initialize(sr);
         self.sculpt.initialize(sr);
@@ -183,6 +196,8 @@ impl WallEngine {
     /// fully frozen reverb tank, which survives a host transport reset.
     pub fn reset(&mut self) {
         self.dirt1.reset();
+        self.onsets.reset();
+        self.listening = false;
         self.reverb.reset();
         // A kept frozen wall keeps its grain cloud too.
         self.texture.reset_with(self.reverb.kept_frozen_tank());
@@ -231,9 +246,7 @@ impl WallEngine {
     ) -> EngineReport {
         let inputs = BlockInputs {
             drop_tap,
-            notes: HeldNotes::NONE,
-            sub: None,
-            sidechain: None,
+            ..BlockInputs::default()
         };
         self.process_block_with(left, right, &inputs, params, transport)
     }
@@ -249,6 +262,10 @@ impl WallEngine {
     ) -> EngineReport {
         self.dirt1.set_params(&params.dirt1);
         self.reverb.set_params(&params.reverb);
+        if inputs.recatch {
+            self.reverb.request_recatch();
+        }
+        self.listen(inputs.cues, params.reverb.follow);
         self.texture.set_params(&params.texture);
         self.texture.set_notes(&inputs.notes);
         self.sculpt.set_params(&params.sculpt);
@@ -297,6 +314,39 @@ impl WallEngine {
             peak,
             freeze_armed,
             frozen,
+        }
+    }
+
+    /// Runs the onset detector only while a cue could matter. Switched on in
+    /// mid-signal, what already sounds is not a hit. After a reset it is: a
+    /// reset is where playback starts, and a song that starts on a chord looks
+    /// just like a chord that was sounding before. Taking up a sounding chord
+    /// does no harm, missing the first one of the song would.
+    fn listen(&mut self, cues: CueSource, follow: bool) {
+        let on = cues == CueSource::Detect && (follow || self.reverb.recatch_pending());
+        if on && !self.listening {
+            if self.needs_snap {
+                self.onsets.reset();
+            } else {
+                self.onsets.join();
+            }
+        }
+        self.listening = on;
+    }
+
+    /// The cues of one chunk, `start` samples into the block. `left` and
+    /// `right` are the input of Dirt 1.
+    fn chunk_cues(
+        &mut self,
+        source: CueSource,
+        start: usize,
+        left: &[f32],
+        right: &[f32],
+    ) -> ChordCues {
+        match source {
+            CueSource::Notes(cues) => cues.within(start, left.len()),
+            CueSource::Detect if self.listening => self.onsets.process(left, right),
+            CueSource::Detect => ChordCues::NONE,
         }
     }
 
@@ -372,6 +422,7 @@ impl WallEngine {
             }
         }
 
+        let cues = self.chunk_cues(inputs.cues, start, left, right);
         self.dirt1.process_block(left, right);
         // Ring tail: gating steps close the reverb input, on the song grid.
         if let Some(gate) = self.gate.get_mut(..len) {
@@ -382,7 +433,7 @@ impl WallEngine {
                 }
             }
         }
-        self.reverb.process_block(left, right);
+        self.reverb.process_block_cued(left, right, &cues);
         self.texture.process_block(left, right);
         self.sculpt.process_block(left, right);
         self.dirt2.process_block(left, right);
@@ -482,7 +533,7 @@ mod tests {
     use super::*;
     use crate::params::*;
     use crate::pocket::CEILING_DB;
-    use crate::test_util::{peak, rms, sine, Noise, SR};
+    use crate::test_util::{peak, rms, sine, spike, Noise, SR};
     use crate::util::db_to_gain;
 
     fn engine(max_block: usize) -> WallEngine {
@@ -581,6 +632,7 @@ mod tests {
                 freeze: false,
                 shimmer: 1.0,
                 play_over: true,
+                ..ReverbParams::NEUTRAL
             },
             texture: TextureParams {
                 grain: 1.0,
@@ -1692,5 +1744,229 @@ mod tests {
                 sub[i - lat]
             );
         }
+    }
+
+    /// Hits of a fuzzed chord, each `ring` seconds long: `(seconds, root)`.
+    fn hits(n: usize, at: &[(f32, f32)], ring: f32) -> Vec<f32> {
+        let mut out = vec![0.0; n];
+        for (start, root) in at {
+            let start = (start * SR) as usize;
+            for (i, x) in out[start..].iter_mut().enumerate() {
+                let t = i as f32 / SR;
+                if t >= ring {
+                    break;
+                }
+                let s: f32 = [1.0, 1.5, 2.0]
+                    .iter()
+                    .map(|k| 2.0 * (t * root * k).fract() - 1.0)
+                    .sum();
+                *x = 0.15 * s * (1.0 - t / ring);
+            }
+        }
+        out
+    }
+
+    fn followed(follow: bool) -> EngineParams {
+        EngineParams {
+            reverb: ReverbParams {
+                size: 0.6,
+                mix: 1.0,
+                sway: 0.3,
+                freeze: true,
+                follow,
+                melt: 0.3,
+                ..ReverbParams::NEUTRAL
+            },
+            ..EngineParams::neutral()
+        }
+    }
+
+    /// Runs `src` in blocks of `block`; `cues` are absolute sample positions
+    /// (`None`: the engine listens), a re-catch is asked for at the start of
+    /// the block at `recatch`. Returns the left output and the last report.
+    fn follow_run(
+        p: &EngineParams,
+        src: &[f32],
+        block: usize,
+        cues: Option<&[usize]>,
+        recatch: Option<usize>,
+    ) -> (Vec<f32>, EngineReport) {
+        let mut e = engine(512);
+        let (mut l, mut r) = (src.to_vec(), src.to_vec());
+        let mut report = EngineReport::default();
+        for (k, (cl, cr)) in l.chunks_mut(block).zip(r.chunks_mut(block)).enumerate() {
+            let start = k * block;
+            let inputs = BlockInputs {
+                cues: match cues {
+                    None => CueSource::Detect,
+                    Some(cues) => {
+                        let mut now = ChordCues::NONE;
+                        for at in cues {
+                            if (start..start + cl.len()).contains(at) {
+                                now.push(at - start);
+                            }
+                        }
+                        CueSource::Notes(now)
+                    }
+                },
+                recatch: recatch.is_some_and(|at| (start..start + cl.len()).contains(&at)),
+                ..BlockInputs::default()
+            };
+            report = e.process_block_with(cl, cr, &inputs, p, &Transport::default());
+        }
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        (l, report)
+    }
+
+    /// Power around the partials 1 and 1.5 of `root` in `y`, dB.
+    fn chord_db(y: &[f32], root: f32) -> f32 {
+        let mut power = 0.0;
+        for f in [root, 1.5 * root] {
+            for k in -6..=6 {
+                let w = std::f64::consts::TAU * f64::from(f + k as f32) / f64::from(SR);
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, v) in y.iter().enumerate() {
+                    let hann =
+                        0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / y.len() as f64).cos();
+                    re += hann * f64::from(*v) * (w * i as f64).cos();
+                    im += hann * f64::from(*v) * (w * i as f64).sin();
+                }
+                power += re * re + im * im;
+            }
+        }
+        10.0 * (power / (y.len() as f64).powi(2)).max(1e-30).log10() as f32
+    }
+
+    const FIRST: f32 = 110.0;
+    const SECOND: f32 = 466.2;
+    const THIRD: f32 = 740.0;
+
+    /// The FX: hits in the input change the frozen chord. The result does
+    /// not depend on the host's block size, nor on where in a block (or in
+    /// the engine's own chunks of it) a hit or a note falls.
+    #[test]
+    fn follow_does_not_depend_on_block_size() {
+        let n = 7 * SR as usize;
+        let src = hits(n, &[(0.1, FIRST), (2.6, FIRST), (4.013, SECOND)], 1.2);
+        let p = followed(true);
+        for cues in [None, Some(&[4_800, 124_801, 192_625][..])] {
+            let (one, report) = follow_run(&p, &src, 1, cues, None);
+            assert!(report.frozen && !report.freeze_armed);
+            let tail = &one[n - SR as usize..];
+            let apart = chord_db(tail, SECOND) - chord_db(tail, FIRST);
+            assert!(apart > 20.0, "did not follow: {apart:.1} dB");
+            for block in [64, 4_096] {
+                let (other, _) = follow_run(&p, &src, block, cues, None);
+                assert!(one == other, "block {block}, notes {}", cues.is_some());
+            }
+        }
+    }
+
+    /// The wall counts as frozen all through a chord change.
+    #[test]
+    fn a_melting_wall_reports_frozen() {
+        let n = 6 * SR as usize;
+        let src = hits(n, &[(0.1, FIRST), (2.6, SECOND)], 1.2);
+        let at = |s: f32| (s * SR) as usize;
+        for end in [2.7, 3.5, 4.2, 6.0] {
+            let (_, report) = follow_run(&followed(true), &src[..at(end)], 64, None, None);
+            assert!(report.frozen && !report.freeze_armed, "at {end} s");
+        }
+    }
+
+    /// The detector is switched on by the re-catch in the middle of a ringing
+    /// chord, and a hit 100 ms later is already heard.
+    #[test]
+    fn a_hit_soon_after_the_recatch_request_is_caught() {
+        let n = 6 * SR as usize;
+        let src = hits(n, &[(0.1, FIRST), (2.6, FIRST), (3.0, SECOND)], 0.5);
+        let (y, _) = follow_run(&followed(false), &src, 64, None, Some((2.9 * SR) as usize));
+        let tail = &y[n - SR as usize..];
+        let apart = chord_db(tail, SECOND) - chord_db(tail, FIRST);
+        assert!(apart > 20.0, "missed: {apart:.1} dB");
+    }
+
+    /// Playback starts (the host resets) on a chord: it is the next chord of
+    /// a kept wall, from the first sample on.
+    #[test]
+    fn a_song_that_starts_on_a_chord_is_followed_after_a_reset() {
+        let p = followed(true);
+        let mut e = engine(512);
+        let play = |e: &mut WallEngine, root| {
+            let mut l = hits(4 * SR as usize, &[(0.0, root)], 1.5);
+            let mut r = l.clone();
+            for (cl, cr) in l.chunks_mut(256).zip(r.chunks_mut(256)) {
+                e.process_block(cl, cr, None, &p, &Transport::default());
+            }
+            let tail = &l[3 * SR as usize..];
+            chord_db(tail, SECOND) - chord_db(tail, FIRST)
+        };
+        assert!(play(&mut e, FIRST) < -20.0);
+        e.reset();
+        let apart = play(&mut e, SECOND);
+        assert!(apart > 20.0, "missed: {apart:.1} dB");
+    }
+
+    /// The FX waits armed over a noisy input. The noise locks Freeze, but it
+    /// does not set the level: the chords are as loud as without it.
+    #[test]
+    fn noise_before_the_first_chord_does_not_set_the_level() {
+        let p = followed(true);
+        for noise_s in [0.6, 4.0] {
+            let at: Vec<(f32, f32)> = [FIRST, SECOND, FIRST, SECOND, FIRST]
+                .iter()
+                .enumerate()
+                .map(|(i, root)| (noise_s + 4.0 * i as f32, *root))
+                .collect();
+            let n = ((noise_s + 20.0) * SR) as usize;
+            let walls = |noise_db: Option<f32>| {
+                let mut src = hits(n, &at, 1.2);
+                if let Some(level) = noise_db {
+                    // (`rms` of `Noise` is 0.577 of its amplitude.)
+                    let amp = crate::util::db_to_gain(level) / 0.577;
+                    let len = (noise_s * SR) as usize;
+                    src[..len].copy_from_slice(&Noise::new(9).block(len, amp));
+                }
+                let (y, _) = follow_run(&p, &src, 256, None, None);
+                let levels: Vec<f32> = at
+                    .iter()
+                    .map(|(t, _)| {
+                        let end = ((t + 4.0) * SR) as usize;
+                        20.0 * rms(&y[end - SR as usize..end]).log10()
+                    })
+                    .collect();
+                let (click, _) = spike(&y[(noise_s * SR) as usize..]);
+                eprintln!("noise {noise_db:?} for {noise_s} s: {levels:.1?} dB, click {click:.2}");
+                assert!(click < 2.0, "click {click}");
+                levels
+            };
+            let fresh = walls(None);
+            for level in [-50.0, -40.0] {
+                for (a, b) in walls(Some(level)).iter().zip(&fresh) {
+                    assert!((a - b).abs() < 3.0, "{level} dBFS: {a:.1} / {b:.1} dB");
+                }
+            }
+        }
+    }
+
+    /// A re-catch with Follow off waits for the next hit. The chord that is
+    /// still sounding when it is asked for does not use it up.
+    #[test]
+    fn recatch_takes_the_next_hit_not_the_sounding_chord() {
+        let n = 9 * SR as usize;
+        let src = hits(
+            n,
+            &[(0.1, FIRST), (2.6, FIRST), (4.0, SECOND), (6.0, THIRD)],
+            1.3,
+        );
+        let last = |recatch| {
+            let (y, _) = follow_run(&followed(false), &src, 64, None, recatch);
+            let tail = &y[n - SR as usize..];
+            [FIRST, SECOND, THIRD].map(|root| chord_db(tail, root))
+        };
+        let off = last(None);
+        assert!(off[0] > off[1] + 20.0 && off[0] > off[2] + 20.0, "{off:?}");
+        let on = last(Some((2.9 * SR) as usize));
+        assert!(on[1] > on[0] + 20.0 && on[1] > on[2] + 20.0, "{on:?}");
     }
 }

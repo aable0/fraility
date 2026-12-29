@@ -206,8 +206,12 @@ fn gesture_tracker(ui: &Ui) -> Option<super::UiScale> {
 }
 
 /// One complete host gesture to a normalized value. The set is always sent
-/// (a reset to an unchanged default is a harmless no-op for the host).
+/// (a reset to an unchanged default is a harmless no-op for the host). A
+/// value that is not a number is dropped: the host must never get one.
 pub fn gesture<P: Param>(setter: &ParamSetter, param: &P, normalized: f32) {
+    if !normalized.is_finite() {
+        return;
+    }
     setter.begin_set_parameter(param);
     let snapped = param.preview_normalized(param.preview_plain(normalized));
     setter.set_parameter_normalized(param, snapped);
@@ -910,6 +914,19 @@ pub fn group<R>(ui: &mut Ui, label: &str, n: usize, add: impl FnOnce(&mut Ui) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_non_finite_value_never_reaches_the_host() {
+        let context = crate::gui::testing::RecordingContext::default();
+        let setter = ParamSetter::new(&context);
+        let param = crate::wall::percent("P", 0.5);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            gesture(&setter, &param, bad);
+        }
+        assert!(context.take().is_empty());
+        gesture(&setter, &param, 0.25);
+        assert_eq!(context.take().len(), 3);
+    }
 
     #[test]
     fn dimmed_controls_stay_legible() {

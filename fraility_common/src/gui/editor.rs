@@ -31,8 +31,8 @@ use crate::ab::{AbSlot, ParamStore};
 use crate::audible::audible;
 use crate::history::History;
 use crate::mutate::{apply_mutation, MutateOptions, Section};
-use crate::presets::{load_preset, PresetGroup, Voicing, FACTORY};
-use crate::wall::{DirtGroup, WallParams};
+use crate::presets::{load_preset, PresetGroup, Voicing, FACTORY, PLAYING_PARAMS};
+use crate::wall::{ids, DirtGroup, WallParams};
 use fraility_dsp::feed::{Column, UiFeed};
 use fraility_dsp::reverb::rt60_for_size;
 use fraility_dsp::{EngineParams, PATTERN_PRESETS};
@@ -776,7 +776,8 @@ fn top_bar(
 
 /// The params Undo puts back: everything a preset or Mutate can write (the
 /// wall and the plugin's preset extras). Others, such as the FX's Input
-/// Gain and Dry/Wet, keep what the user set since. Allocates (on click).
+/// Gain and Dry/Wet, keep what the user set since; so does Follow, which
+/// neither writes. Allocates (on click).
 fn undoable_ids(spec: &EditorSpec) -> Vec<&'static str> {
     let any = FACTORY.first().map(|p| (p.voicing)());
     let mut ids: Vec<&'static str> = spec
@@ -784,6 +785,7 @@ fn undoable_ids(spec: &EditorSpec) -> Vec<&'static str> {
         .targets(&spec.wall.engine_params())
         .into_iter()
         .map(|(id, _)| id)
+        .filter(|id| *id != ids::RV_FOLLOW)
         .collect();
     if let Some(v) = any {
         ids.extend((spec.preset_extra)(&v).into_iter().map(|(id, _)| id));
@@ -884,10 +886,11 @@ fn menus(
             }
             if let Some(p) = chosen.and_then(|i| FACTORY.get(i)) {
                 let s = store();
-                state.history.record(
+                state.history.record_keeping(
                     &format!("PRESET {}", p.name.to_uppercase()),
                     wall.ab.active(),
                     &s,
+                    &PLAYING_PARAMS,
                 );
                 let extra = (spec.preset_extra)(&(p.voicing)());
                 if load_preset(p, wall, &s, &extra) {
@@ -1117,6 +1120,9 @@ fn reverb_body(
         };
         let help = match (on, freeze) {
             (true, FreezeState::Armed) => "Armed: the tank is empty, so the next chord fills it and then locks. Click to unfreeze",
+            (true, _) if wall.reverb_follow.value() => {
+                "Frozen: the chord holds until you play the next one. Click to let it decay"
+            }
             (true, _) => "Frozen: the tank holds forever. Click to let it decay",
             _ => "Freeze: lock the reverb tank into an endless drone (armed over silence)",
         };
@@ -1148,9 +1154,42 @@ fn reverb_body(
             Ctl::new(
                 "PLAY OVER",
                 ACID,
-                "While frozen, new playing goes to a second live reverb over the frozen chord",
+                "While frozen, new playing goes to a second live reverb over the frozen chord (not while Follow is on)",
             )
             .dim(dim("rv_play_over")),
+        );
+    });
+    ui.add_space(6.0);
+    row(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            plate(ui, "FOLLOW", Some(half), RAILING);
+            toggle(
+                ui,
+                setter,
+                &wall.reverb_follow,
+                vec2(half, 28.0),
+                "FOLLOW",
+                "FOLLOW",
+                Ctl::new(
+                    "FOLLOW",
+                    CYAN,
+                    "While frozen, a new chord melts into the wall and replaces the old one",
+                ),
+            );
+        });
+        ui.add_space((half - KNOB_CELL.x) / 2.0);
+        knob(
+            ui,
+            setter,
+            &wall.reverb_melt,
+            Ctl::new(
+                "MELT",
+                CYAN,
+                "How long the wall takes to turn into the new chord (used by Follow)",
+            )
+            .dim(dim("rv_melt")),
         );
     });
 }

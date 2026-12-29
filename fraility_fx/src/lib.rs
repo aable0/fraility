@@ -7,12 +7,14 @@
 // future-incompat lint on newer rustc; nothing in our code triggers it.
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
+use fraility_common::formatters as fmt;
 use fraility_common::{
     gui, host_transport, sidechain, FeedWriter, UiFeed, WallParams, PROCESS_STATUS,
     SIDECHAIN_NAMES, SIDECHAIN_PORTS,
 };
 use fraility_dsp::engine::INPUT_GAIN_RANGE_DB;
-use fraility_dsp::{BlockInputs, WallEngine};
+use fraility_dsp::follow::CueSource;
+use fraility_dsp::{BlockInputs, Transport, WallEngine};
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
 use std::sync::Arc;
@@ -62,11 +64,12 @@ impl Default for FrailityFxParams {
             ui_scale: gui::UiScale::default(),
             input_gain: FloatParam::new("Input Gain", 0.0, FloatRange::Linear { min, max })
                 .with_unit(" dB")
-                .with_step_size(0.1),
+                .with_step_size(0.1)
+                .with_string_to_value(fmt::s2v_number(" dB")),
             dry_wet: FloatParam::new("Dry/Wet", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_unit("%")
                 .with_value_to_string(formatters::v2s_f32_percentage(0))
-                .with_string_to_value(formatters::s2v_f32_percentage()),
+                .with_string_to_value(fmt::s2v_percentage()),
             sidechain_amount: fraility_common::wall::percent(
                 "Sidechain",
                 fraility_dsp::PocketParams::default().sidechain,
@@ -94,6 +97,36 @@ impl Default for FrailityFx {
             engine: WallEngine::new(),
             feed: FeedWriter::new(UiFeed::new()),
             status: Arc::new(gui::EngineStatus::default()),
+        }
+    }
+}
+
+impl FrailityFx {
+    /// One host buffer: everything `process` does besides talking to the host.
+    fn run(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        transport: &Transport,
+    ) {
+        // Taken before the params are read, and true for this block only.
+        let recatch = self.params.wall.take_recatch();
+        let engine_params = self.params.engine_params();
+        // No drop tap: Drop steps expose the clean Dry Input. Cues are the
+        // engine's own: it listens to the input while it needs to.
+        let inputs = BlockInputs {
+            sidechain,
+            cues: CueSource::Detect,
+            recatch,
+            ..BlockInputs::default()
+        };
+        let report =
+            self.engine
+                .process_block_with(left, right, &inputs, &engine_params, transport);
+        if self.params.editor_state.is_open() {
+            self.feed.push(left, right, &report);
+            self.status.publish(&report);
         }
     }
 }
@@ -182,20 +215,8 @@ impl Plugin for FrailityFx {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let transport = host_transport(context.transport());
-        let engine_params = self.params.engine_params();
         if let [left, right, ..] = buffer.as_slice() {
-            // `None`: Drop steps expose the clean Dry Input.
-            let inputs = BlockInputs {
-                sidechain: sidechain(aux),
-                ..BlockInputs::default()
-            };
-            let report =
-                self.engine
-                    .process_block_with(left, right, &inputs, &engine_params, &transport);
-            if self.params.editor_state.is_open() {
-                self.feed.push(left, right, &report);
-                self.status.publish(&report);
-            }
+            self.run(left, right, sidechain(aux), &transport);
         }
         PROCESS_STATUS
     }
@@ -246,7 +267,15 @@ mod tests {
         assert_eq!(ep.master_mix, 1.0);
         assert_eq!(ep, fraility_dsp::EngineParams::default());
         let ids: Vec<String> = p.param_map().into_iter().map(|(id, _, _)| id).collect();
-        for id in ["in_gain", "dry_wet", "sc_amount", "d1_drive", "mp_width"] {
+        for id in [
+            "in_gain",
+            "dry_wet",
+            "sc_amount",
+            "d1_drive",
+            "mp_width",
+            "rv_follow",
+            "rv_melt",
+        ] {
             assert!(ids.iter().any(|i| i == id), "{id}");
         }
         let mut unique = ids.clone();
@@ -353,6 +382,133 @@ mod tests {
         assert_eq!(p("tx_grain"), "F32(0.0)");
         assert_eq!(p("tx_bed"), r#"String("vinyl")"#);
         assert_eq!(p("sc_amount"), "F32(0.0)");
-        assert!(state.fields["ab"].contains("\"version\":3"));
+        assert!(state.fields["ab"].contains("\"version\":4"));
+    }
+
+    const SR: f32 = 48_000.0;
+
+    struct NoInit;
+    impl InitContext<FrailityFx> for NoInit {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn execute(&self, _: ()) {}
+        fn set_latency_samples(&self, _: u32) {}
+        fn set_current_voice_capacity(&self, _: u32) {}
+    }
+
+    /// Level of the tone at `hz`, +-6 Hz, in `x`.
+    fn tone(x: &[f32], hz: f32) -> f32 {
+        (-6..=6)
+            .map(|d| {
+                let w = std::f32::consts::TAU * (hz + d as f32) / SR;
+                let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+                    let a = w * i as f32;
+                    (re + v * a.cos(), im + v * a.sin())
+                });
+                re * re + im * im
+            })
+            .sum()
+    }
+
+    /// Plays A3 and then E flat 4 into a frozen, fully wet wall and returns
+    /// how much louder the second tone is than the first at the end, in dB.
+    fn second_chord_in_the_wall(follow: bool, recatch: bool) -> f32 {
+        let mut p = FrailityFx::default();
+        {
+            let p = Arc::get_mut(&mut p.params).expect("sole owner");
+            p.wall.reverb_freeze = BoolParam::new("Reverb Freeze", true);
+            p.wall.reverb_follow = BoolParam::new("Reverb Follow", follow);
+            let full = FloatRange::Linear { min: 0.0, max: 1.0 };
+            p.wall.reverb_mix = FloatParam::new("Reverb Mix", 1.0, full);
+            p.wall.chop_depth = FloatParam::new("Chop Depth", 0.0, full);
+        }
+        let config = BufferConfig {
+            sample_rate: SR,
+            min_buffer_size: None,
+            max_buffer_size: 512,
+            process_mode: ProcessMode::Realtime,
+        };
+        assert!(p.initialize(&FrailityFx::AUDIO_IO_LAYOUTS[0], &config, &mut NoInit));
+        let at = |s: f32| (s * SR) as usize;
+        let mut l = vec![0.0; at(9.0)];
+        for (from, hz) in [(0.0, 220.0), (3.0, 311.13)] {
+            for (i, v) in l[at(from)..at(from + 1.5)].iter_mut().enumerate() {
+                *v = 0.3 * (std::f32::consts::TAU * hz * i as f32 / SR).sin();
+            }
+        }
+        let mut r = l.clone();
+        let transport = fraility_dsp::Transport::default();
+        for (k, (l, r)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
+            if recatch && k == at(2.5) / 512 {
+                p.params.wall.request_recatch();
+            }
+            p.run(l, r, None, &transport);
+        }
+        let tail = &l[at(8.0)..];
+        10.0 * (tone(tail, 311.13) / tone(tail, 220.0)).log10()
+    }
+
+    /// The FX finds the new chord in its input.
+    #[test]
+    fn a_new_hit_moves_the_frozen_wall_only_with_follow_or_a_recatch() {
+        let held = second_chord_in_the_wall(false, false);
+        assert!(held < -15.0, "the wall should keep A: {held} dB");
+        let followed = second_chord_in_the_wall(true, false);
+        assert!(
+            followed > 15.0,
+            "Follow should move to E flat: {followed} dB"
+        );
+        let recaught = second_chord_in_the_wall(false, true);
+        assert!(
+            recaught > 15.0,
+            "a re-catch should move to E flat: {recaught} dB"
+        );
+    }
+
+    /// Text a user or a host may hand any param's parser: it is rejected or
+    /// gives a normalized value, never NaN (which a saved project cannot hold).
+    #[test]
+    fn hostile_text_never_gives_a_non_finite_value() {
+        let values = [
+            "",
+            " ",
+            "-1",
+            "-1000",
+            "0",
+            "nan",
+            "NaN",
+            "-nan",
+            "inf",
+            "-inf",
+            "infinity",
+            "1e39",
+            "-1e39",
+            "99999999999999999999",
+            "x",
+            ":",
+            ",",
+            "C",
+            "C#",
+            "é5",
+            "µs",
+            "5é",
+        ];
+        let units = [
+            "", "%", " %", "ms", " ms", " s", " dB", " ct", " Hz", " kHz", ", 0",
+        ];
+        let params = FrailityFxParams::default();
+        for (id, ptr, _) in params.param_map() {
+            for value in values {
+                for unit in units {
+                    let text = format!("{value}{unit}");
+                    // SAFETY: the pointers come from `params`, which is alive.
+                    let n = unsafe { ptr.string_to_normalized_value(&text) };
+                    if let Some(n) = n {
+                        assert!((0.0..=1.0).contains(&n), "{id}: {text:?} gives {n}");
+                    }
+                }
+            }
+        }
     }
 }

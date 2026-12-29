@@ -36,7 +36,7 @@ The sound runs through eight stages, left to right in the window.
 | --- | --- |
 | Source | The synth has two oscillators with unison, cross-mod, noise and a clean sub. The FX has input gain and dry/wet. |
 | Dirt 1 | Overdrive, Shoegaze Fuzz, Amp Sag, Wavefold or Octave Fuzz, plus clipping, bitcrush or sample-rate reduction. |
-| Lush Reverb | From a small room to a 60 second hall, with shimmer. Freeze holds a chord forever, and Play Over lets you play on top of it. |
+| Lush Reverb | From a small room to a 60 second hall, with shimmer. Freeze holds a chord forever, Play Over lets you play on top of it, and Follow melts it into the next chord you play. |
 | Texture | Grain cloud, tape wobble and age, blur, slow drift, and noise beds (vinyl, rain, radio, air, tuned). |
 | Sculpt EQ | Shapes what goes into the second dirt. |
 | Dirt 2 | The same circuits again, after the reverb. This is where the wall gets heavy. |
@@ -49,7 +49,7 @@ There are 18 presets (drones, walls and glitches) and an A/B switch. Mutate chan
 
 - Drag or scroll a knob to turn it, and hold Shift for small steps. Double-click resets it. Right-click lets you type a value.
 - The window has five sizes, from 75 to 200 %. A new size shows up after you close and reopen the window.
-- If a chord is already frozen, turn Freeze off before you load a preset that uses Freeze. Otherwise the old chord stays.
+- If a chord is already frozen and you load a preset that uses Freeze, the next chord you play replaces it.
 - Sidechain is only on the FX. It opens the Mix Pocket when the other track plays.
 - The `1 Bar` and `2 Bars` step rates are 4 and 8 quarter notes long, in any time signature.
 - The plugins add about 2 ms of latency. Your DAW compensates for it.

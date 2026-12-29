@@ -1,11 +1,13 @@
 //! Renders short demo clips of the Wall Engine (synth chord, freeze,
-//! textures, motion presets) into `target/demos/` as 16-bit stereo WAVs.
+//! textures, motion presets, Follow) into `target/demos/` as 16-bit stereo
+//! WAVs.
 //!
 //! `cargo run --release -p fraility_dsp --example render_demos`
 //!
 //! Each clip is checked for silence, clipping and clicks; a failed check is
 //! printed and makes the run exit with an error.
 
+use fraility_dsp::follow::{ChordCues, CueGate, CueSource};
 use fraility_dsp::synth::{SynthParams, SynthSource};
 use fraility_dsp::*;
 use std::fs;
@@ -19,6 +21,19 @@ const BPM: f64 = 90.0;
 /// A minor add9 voicing, then F major 7 for the played clip.
 const CHORD: [u8; 5] = [45, 57, 60, 64, 71];
 const CHORD2: [u8; 5] = [41, 53, 57, 60, 64];
+/// Am9, Fmaj7, C, G: 3 s each, the last one let go at 12 s.
+const PROGRESSION: [(f32, f32, [u8; 5]); 4] = [
+    (0.0, 3.0, CHORD),
+    (3.0, 6.0, CHORD2),
+    (6.0, 9.0, [48, 55, 60, 64, 72]),
+    (9.0, 12.0, [43, 55, 59, 62, 67]),
+];
+/// Am9, Fmaj7, C held 9 s each, long enough for a 6 s melt to finish.
+const SLOW_PROGRESSION: [(f32, f32, [u8; 5]); 3] = [
+    (0.0, 9.0, CHORD),
+    (9.0, 18.0, CHORD2),
+    (18.0, 27.0, [48, 55, 60, 64, 72]),
+];
 
 struct Clip {
     name: &'static str,
@@ -37,12 +52,26 @@ struct Clip {
 struct Extra {
     sub: f32,
     kick: bool,
+    player: Player,
+}
+
+/// Who plays the chords, and where Follow's cues come from.
+#[derive(Clone, Copy, PartialEq)]
+enum Player {
+    /// The default synth.
+    Synth,
+    /// The Porch Light pad, cueing at each chord, its releases capped as the
+    /// plugin caps them while following.
+    FollowingPad,
+    /// Plucked strings into the engine, as on the FX: it finds the hits.
+    Plucked,
 }
 
 impl Extra {
     const NONE: Self = Self {
         sub: 0.0,
         kick: false,
+        player: Player::Synth,
     };
 }
 
@@ -60,6 +89,55 @@ fn base() -> EngineParams {
     p.reverb.mix = 0.55;
     p.reverb.sway = 0.4;
     p
+}
+
+/// The Porch Light factory preset's wall (frozen, breathing at 1/4, a light
+/// grain cloud, slow drift), with Follow on.
+fn porch_light_following(melt: f32) -> Box<dyn Fn(f32) -> EngineParams> {
+    Box::new(move |_| {
+        let mut p = base();
+        p.reverb.freeze = true;
+        p.reverb.mix = 0.8;
+        p.reverb.follow = true;
+        p.reverb.melt = melt;
+        p.chop.patterns[0] = preset("Breathing");
+        p.chop.rate = ChopRate::Quarter;
+        p.chop.glide = 0.6;
+        p.chop.tail = ChopTail::Ring;
+        p.texture.grain = 0.4;
+        p.texture.drift = 0.5;
+        p
+    })
+}
+
+/// The chords of `clip` as picked strings: a quick strum of decaying
+/// harmonics, muted when the next chord comes.
+fn plucked(clip: &Clip, n: usize) -> Vec<f32> {
+    let mut out = vec![0.0; n];
+    for (c, (from, to, chord)) in clip.chords.iter().enumerate() {
+        let last = c + 1 == clip.chords.len();
+        for (k, note) in chord.iter().enumerate() {
+            let hz = 440.0 * ((f32::from(*note) - 69.0) / 12.0).exp2();
+            let start = ((from + 0.012 * k as f32) * SR) as usize;
+            for (i, v) in out.iter_mut().enumerate().skip(start) {
+                let t = (i - start) as f32 / SR;
+                let held = i as f32 / SR - to;
+                let mute = if last || held < 0.0 {
+                    1.0
+                } else {
+                    (-held * 60.0).exp()
+                };
+                let string: f32 = (1..=10)
+                    .map(|h| {
+                        let h = h as f32;
+                        (std::f32::consts::TAU * hz * h * t).sin() * (-t * h / 1.6).exp() / h
+                    })
+                    .sum();
+                *v += 0.13 * (t / 0.002).min(1.0) * mute * string;
+            }
+        }
+    }
+    out
 }
 
 /// Freeze from 2.5 s on (the chord rings into the tank first).
@@ -335,6 +413,40 @@ fn clips() -> Vec<Clip> {
             extra: Extra {
                 sub: 0.6,
                 kick: true,
+                ..Extra::NONE
+            },
+        },
+        Clip {
+            name: "18_follow_progression",
+            note: "Porch Light with Follow, Melt 0.6: Am9, Fmaj7, C, G melt into one wall; G rings on",
+            seconds: 18.0,
+            params: porch_light_following(0.6),
+            chords: PROGRESSION.to_vec(),
+            extra: Extra {
+                player: Player::FollowingPad,
+                ..Extra::NONE
+            },
+        },
+        Clip {
+            name: "19_follow_slow_melt",
+            note: "Am9, Fmaj7, C, 9 s each, at Melt 0.9: each takes 6 s to replace the wall; C rings on",
+            seconds: 33.0,
+            params: porch_light_following(0.9),
+            chords: SLOW_PROGRESSION.to_vec(),
+            extra: Extra {
+                player: Player::FollowingPad,
+                ..Extra::NONE
+            },
+        },
+        Clip {
+            name: "20_follow_plucked_input",
+            note: "the same chords plucked into the FX: it hears each new hit and follows",
+            seconds: 18.0,
+            params: porch_light_following(0.6),
+            chords: PROGRESSION.to_vec(),
+            extra: Extra {
+                player: Player::Plucked,
+                ..Extra::NONE
             },
         },
     ]
@@ -353,11 +465,24 @@ struct Check {
 fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
     let mut synth = SynthSource::new();
     synth.initialize(SR, BLOCK);
-    let synth_params = SynthParams {
-        sub_level: clip.extra.sub,
+    let pad = SynthParams {
+        attack_ms: 250.0,
+        release_ms: 3_000.0,
+        release_cap_ms: Some(150.0),
+        sustain: 0.9,
+        osc_level: 0.66,
         ..SynthParams::default()
     };
+    let synth_params = SynthParams {
+        sub_level: clip.extra.sub,
+        ..match clip.extra.player {
+            Player::FollowingPad => pad,
+            Player::Synth | Player::Plucked => SynthParams::default(),
+        }
+    };
     synth.set_params(&synth_params);
+    let mut gate = CueGate::default();
+    gate.initialize(SR);
     let mut engine = WallEngine::new();
     engine.initialize(SR, BLOCK);
     let n = (clip.seconds * SR) as usize;
@@ -373,6 +498,7 @@ fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
             }
         })
         .collect();
+    let strings = (clip.extra.player == Player::Plucked).then(|| plucked(clip, n));
     let mut pos = 0;
     let mut on: Option<[u8; 5]> = None;
     while pos < n {
@@ -383,18 +509,29 @@ fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
             .iter()
             .find(|(a, b, _)| t >= *a && t < *b)
             .map(|c| c.2);
+        let mut cues = ChordCues::NONE;
         if want != on {
             if let Some(old) = on {
                 old.iter().for_each(|k| synth.note_off(*k));
             }
             if let Some(new) = want {
                 new.iter().for_each(|k| synth.note_on(*k, 0.8));
+                if gate.accept() {
+                    cues.push(0);
+                }
             }
             on = want;
         }
+        gate.advance(len);
         synth.render(0, len);
         let (l, r) = (&mut out_l[pos..pos + len], &mut out_r[pos..pos + len]);
-        synth.mix_into(l, r);
+        match &strings {
+            Some(strings) => {
+                l.copy_from_slice(&strings[pos..pos + len]);
+                r.copy_from_slice(&strings[pos..pos + len]);
+            }
+            None => synth.mix_into(l, r),
+        }
         let inputs = BlockInputs {
             drop_tap: Some(synth.drop_tap(synth::DropSource::DrySynth, len)),
             notes: HeldNotes::from_notes(synth.sounding_notes(), 0),
@@ -403,6 +540,11 @@ fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
                 .extra
                 .kick
                 .then(|| (&kick_track[pos..pos + len], &kick_track[pos..pos + len])),
+            cues: match clip.extra.player {
+                Player::FollowingPad => CueSource::Notes(cues),
+                Player::Synth | Player::Plucked => CueSource::Detect,
+            },
+            ..BlockInputs::default()
         };
         let beats = pos as f64 * BPM / 60.0 / f64::from(SR);
         engine.process_block_with(

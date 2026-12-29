@@ -4,8 +4,20 @@ All notable changes to Fraility Synth and Fraility FX. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- Follow, a switch next to Freeze. While a chord is frozen, the next chord you play melts into the wall and replaces it, so you can play a whole progression as one endless wall. On the FX, a clear new hit in your input does it. While Follow is on, Play Over has no effect. While Freeze and Follow are both on, the synth cuts long releases short.
+- Melt sets how long that change takes, from 50 ms to 10 s.
+- Loading a factory preset leaves Follow and Melt as you set them, and Mutate never switches Follow.
+
+### Changed
+
+- Loading a preset that uses Freeze over an already frozen chord now catches the next chord you play. You no longer need to turn Freeze off first.
+
 ### Fixed
 
+- Typing something that is not a number, such as `nan`, into a knob (or your DAW's value box) no longer gets through. It could leave the project unable to load.
+- Typing an accented letter into Low Cut, Mid Freq or High Cut no longer crashes the plugin.
 - Editing a pattern, switching or copying A/B and changing the window size now mark the project as changed, so the DAW knows there is something to save (tested in REAPER on Linux, where its undo also takes back a painted step).
 
 ## [0.2.0] - 2026-12-19
