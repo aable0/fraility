@@ -28,6 +28,12 @@ const PROGRESSION: [(f32, f32, [u8; 5]); 4] = [
     (6.0, 9.0, [48, 55, 60, 64, 72]),
     (9.0, 12.0, [43, 55, 59, 62, 67]),
 ];
+/// Am9, Fmaj7, C held 9 s each, long enough for a 6 s melt to finish.
+const SLOW_PROGRESSION: [(f32, f32, [u8; 5]); 3] = [
+    (0.0, 9.0, CHORD),
+    (9.0, 18.0, CHORD2),
+    (18.0, 27.0, [48, 55, 60, 64, 72]),
+];
 
 struct Clip {
     name: &'static str,
@@ -423,10 +429,10 @@ fn clips() -> Vec<Clip> {
         },
         Clip {
             name: "19_follow_slow_melt",
-            note: "the same at Melt 0.9 (6 s): each chord is still arriving when the next one comes",
-            seconds: 18.0,
+            note: "Am9, Fmaj7, C, 9 s each, at Melt 0.9: each takes 6 s to replace the wall; C rings on",
+            seconds: 33.0,
             params: porch_light_following(0.9),
-            chords: PROGRESSION.to_vec(),
+            chords: SLOW_PROGRESSION.to_vec(),
             extra: Extra {
                 player: Player::FollowingPad,
                 ..Extra::NONE
