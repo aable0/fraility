@@ -364,7 +364,11 @@ fn your_column(
     child.set_clip_rect(list);
     child.spacing_mut().item_spacing = Vec2::ZERO;
     // A floating bar would cover the delete buttons and take their clicks.
-    child.spacing_mut().scroll = ScrollStyle::solid();
+    child.spacing_mut().scroll = ScrollStyle {
+        // The theme's handle fill is the menu's own colour.
+        foreground_color: true,
+        ..ScrollStyle::solid()
+    };
     let (mut load, mut delete) = (None, None);
     let armed = &mut menu.armed;
     let now = ui.input(|i| i.time);
