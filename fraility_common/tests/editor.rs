@@ -1194,6 +1194,18 @@ fn put_plain(rig: &Rig, names: &[&str]) {
     }
 }
 
+/// Long enough that the next click is not part of a double click.
+fn pause(rig: &mut Rig, h: &mut Harness) {
+    for _ in 0..30 {
+        h.frame(rig.ui());
+    }
+}
+
+fn press_delete(rig: &mut Rig, h: &mut Harness, name: &str) {
+    pause(rig, h);
+    press(rig, h, &format!("DELETE {name}"));
+}
+
 fn open_menu(names: &[&str]) -> (Rig, Harness) {
     let mut rig = Rig::new(gui::FX_SOURCE_W);
     put_plain(&rig, names);
@@ -1306,7 +1318,7 @@ fn saving_over_a_name_asks_first() {
 #[test]
 fn deleting_needs_a_second_click_on_the_same_preset() {
     let (mut rig, mut h) = open_menu(&["One", "Two"]);
-    press(&mut rig, &mut h, "DELETE One");
+    press_delete(&mut rig, &mut h, "One");
     assert!(says(&mut rig, &mut h, "DELETE?"));
     assert_eq!(saved_names(&rig), ["One", "Two"]);
     // Moving to another entry resets it.
@@ -1314,20 +1326,20 @@ fn deleting_needs_a_second_click_on_the_same_preset() {
     h.move_to(two.center());
     h.frame(rig.ui());
     assert!(!says(&mut rig, &mut h, "DELETE?"));
-    press(&mut rig, &mut h, "DELETE One");
+    press_delete(&mut rig, &mut h, "One");
     assert_eq!(saved_names(&rig), ["One", "Two"]);
     // So does Escape, which keeps the menu open.
     h.key(Key::Escape, rig.ui());
     assert_eq!(rig.state.menu, Some(Menu::Presets));
-    press(&mut rig, &mut h, "DELETE One");
+    press_delete(&mut rig, &mut h, "One");
     assert_eq!(saved_names(&rig), ["One", "Two"]);
     // And closing the menu.
     toggle_menu(&mut rig, &mut h);
     toggle_menu(&mut rig, &mut h);
-    press(&mut rig, &mut h, "DELETE One");
+    press_delete(&mut rig, &mut h, "One");
     assert_eq!(saved_names(&rig), ["One", "Two"]);
 
-    press(&mut rig, &mut h, "DELETE One");
+    press_delete(&mut rig, &mut h, "One");
     assert_eq!(saved_names(&rig), ["Two"]);
     assert!(!shows(&mut rig, &mut h, "YOURS One"));
     assert_eq!(rig.state.menu, Some(Menu::Presets));
@@ -1404,8 +1416,8 @@ fn a_preset_that_only_moves_patterns_marks_the_project_changed() {
     toggle_menu(&mut rig, &mut h);
     press(&mut rig, &mut h, "SAVE");
     press(&mut rig, &mut h, "REPLACE");
-    press(&mut rig, &mut h, "DELETE Steps");
-    press(&mut rig, &mut h, "DELETE Steps");
+    press_delete(&mut rig, &mut h, "Steps");
+    press_delete(&mut rig, &mut h, "Steps");
     assert!(rig.recorder.take().is_empty());
 }
 
@@ -1585,4 +1597,45 @@ fn a_long_list_scrolls_without_touching_the_knobs_below() {
     assert!(rig.recorder.take().is_empty());
     press(&mut rig, &mut h, "YOURS Preset 199");
     assert_eq!(rig.state.preset.as_deref(), Some("Preset 199"));
+}
+
+/// Fault: a scroll bar floating over the list took the clicks meant for the
+/// delete button, and moved the list.
+#[test]
+fn delete_works_beside_the_scroll_bar_of_a_long_list() {
+    let names: Vec<String> = (0..12).map(|i| format!("Preset {i:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (mut rig, mut h) = open_menu(&names);
+    pause(&mut rig, &mut h);
+    let reach = now(&mut rig, &mut h);
+    let first = reach.button("YOURS Preset 00").expect("first row");
+    let at = reach.button("DELETE Preset 01").expect("delete").center();
+    // The pointer rests there, so a floating bar would have widened.
+    for _ in 0..2 {
+        h.move_to(at);
+        pause(&mut rig, &mut h);
+        h.click(at, rig.ui());
+    }
+    let left = saved_names(&rig);
+    assert_eq!(left.len(), 11, "{left:?}");
+    assert!(!left.contains(&"Preset 01".to_owned()));
+    let after = now(&mut rig, &mut h).button("YOURS Preset 00");
+    assert_eq!(after, Some(first), "the list did not move");
+}
+
+#[test]
+fn a_double_click_does_not_confirm_a_delete() {
+    let (mut rig, mut h) = open_menu(&["One", "Three", "Two"]);
+    let at = now(&mut rig, &mut h)
+        .button("DELETE One")
+        .expect("delete")
+        .center();
+    h.double_click(at, rig.ui());
+    assert_eq!(saved_names(&rig).len(), 3, "double click");
+    h.double_click(at, rig.ui());
+    assert_eq!(saved_names(&rig).len(), 3, "four fast clicks");
+    assert!(says(&mut rig, &mut h, "DELETE?"), "still asking");
+    pause(&mut rig, &mut h);
+    h.click(at, rig.ui());
+    assert_eq!(saved_names(&rig), ["Three", "Two"]);
 }

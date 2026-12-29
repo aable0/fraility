@@ -15,6 +15,7 @@ use crate::presets::{
 use crate::user_presets::{Entry, Library, PluginKind, PresetError, MAX_NAME_CHARS};
 use crate::wall::ids;
 use nih_plug::prelude::ParamSetter;
+use nih_plug_egui::egui::style::ScrollStyle;
 use nih_plug_egui::egui::text::{CCursor, CCursorRange};
 use nih_plug_egui::egui::{
     pos2, vec2, Align, Align2, Color32, Context, Id, Key, Layout, Rect, ScrollArea, Sense, Stroke,
@@ -51,8 +52,15 @@ pub(super) struct PresetMenu {
     replace: Option<String>,
     /// The listed preset whose delete waits for a second click, until the
     /// pointer leaves its row.
-    armed: Option<usize>,
+    armed: Option<Armed>,
     error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Armed {
+    index: usize,
+    /// When its delete button was last clicked.
+    clicked: f64,
 }
 
 fn name_field() -> Id {
@@ -320,8 +328,13 @@ fn your_column(
     );
     child.set_clip_rect(list);
     child.spacing_mut().item_spacing = Vec2::ZERO;
+    // A floating bar would cover the delete buttons and take their clicks.
+    child.spacing_mut().scroll = ScrollStyle::solid();
     let (mut load, mut delete) = (None, None);
     let armed = &mut menu.armed;
+    let now = ui.input(|i| i.time);
+    // A click sooner than this after the last one is part of a double click.
+    let double = ui.ctx().options(|o| o.input_options.max_double_click_delay);
     ScrollArea::vertical()
         .id_salt("fraility-your-presets")
         .auto_shrink([false, false])
@@ -330,7 +343,8 @@ fn your_column(
             for (i, entry) in shown.take(range.len()) {
                 let size = vec2(ui.available_width(), ITEM_H);
                 let (row, _) = ui.allocate_exact_size(size, Sense::hover());
-                let is_armed = *armed == Some(i);
+                let was = armed.filter(|a| a.index == i);
+                let is_armed = was.is_some();
                 let button_w = if is_armed { 64.0 } else { 18.0 };
                 let (name, button) = row.split_left_right_at_x(row.right() - button_w);
                 let other = (entry.kind != spec.kind).then(|| tag(entry.kind));
@@ -382,10 +396,13 @@ fn your_column(
                     if hot { WELL } else { RAILING_DIM },
                 );
                 if response.clicked() {
-                    if is_armed {
+                    if was.is_some_and(|a| now - a.clicked > double) {
                         delete = Some(entry.clone());
                     } else {
-                        *armed = Some(i);
+                        *armed = Some(Armed {
+                            index: i,
+                            clicked: now,
+                        });
                     }
                 } else if is_armed && !ui.rect_contains_pointer(row) {
                     *armed = None;
