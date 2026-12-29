@@ -5,6 +5,7 @@
 //! never per frame.
 
 use super::editor::{extra_ids, preset_ids, EditorSpec, EditorState, Menu};
+use super::nudge::SETTLE_BEATS;
 use super::store::GuiParamStore;
 use super::theme::{self, mono, ACID, AMBER, CYAN, MAGENTA, RAILING, RAILING_DIM, WELL};
 use super::widgets::{elide, flat_button, mark, SWITCH_H};
@@ -14,7 +15,7 @@ use crate::presets::{
 };
 use crate::user_presets::{Entry, Library, PluginKind, PresetError, MAX_NAME_CHARS};
 use crate::wall::ids;
-use nih_plug::prelude::ParamSetter;
+use nih_plug::prelude::{ParamPtr, ParamSetter};
 use nih_plug_egui::egui::style::ScrollStyle;
 use nih_plug_egui::egui::text::{CCursor, CCursorRange};
 use nih_plug_egui::egui::{
@@ -54,6 +55,36 @@ pub(super) struct PresetMenu {
     /// pointer leaves its row.
     armed: Option<Armed>,
     error: Option<String>,
+    unarrived: Unarrived,
+}
+
+const NOT_ARRIVED: &str =
+    "The loaded preset has not reached the knobs yet. Let the audio run, then save.";
+
+/// What the last preset load wrote and the params do not show yet. A save
+/// would store those old values with the new patterns.
+#[derive(Debug, Default)]
+struct Unarrived {
+    /// Each with the value it had before the load.
+    params: Vec<(ParamPtr, f32)>,
+    /// The audio heartbeat at the load.
+    beat: u32,
+}
+
+impl Unarrived {
+    /// Forgets what has arrived and says whether anything is still missing.
+    /// A param that has moved at all counts, whoever moved it, and so does
+    /// everything once audio has run: by then the params hold what is heard.
+    fn pending(&mut self, heartbeat: u32) -> bool {
+        if heartbeat.wrapping_sub(self.beat) >= SETTLE_BEATS {
+            self.params.clear();
+        }
+        // SAFETY: the pointers come from the plugin's live params, which
+        // outlive the editor state.
+        self.params
+            .retain(|(p, before)| unsafe { p.unmodulated_normalized_value() } == *before);
+        !self.params.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -216,10 +247,14 @@ fn load_factory(
     if load_preset(p, wall, &store, &extra) {
         nudge.mark();
     }
-    loaded(state, p.name);
+    loaded(state, spec, &store, p.name);
 }
 
-fn loaded(state: &mut EditorState, name: &str) {
+fn loaded(state: &mut EditorState, spec: &EditorSpec, store: &GuiParamStore, name: &str) {
+    state.presets.unarrived = Unarrived {
+        params: store.take_changes(),
+        beat: spec.feed.heartbeat(),
+    };
     state.preset = Some(name.to_owned());
     state.notice = format!("LOADED {}", name.to_uppercase());
     state.menu = None;
@@ -268,7 +303,7 @@ fn load_yours(setter: &ParamSetter, state: &mut EditorState, spec: &EditorSpec, 
         nudge.mark();
     }
     set_recatch(wall, freeze);
-    loaded(state, &preset.name);
+    loaded(state, spec, &store, &preset.name);
 }
 
 fn tag(kind: PluginKind) -> &'static str {
@@ -534,12 +569,14 @@ fn save_as(
     let nudge = spec.scale.nudge();
     let patterns = &spec.wall.patterns;
     let store = GuiParamStore::new(setter.raw_context, spec.params, patterns, nudge);
-    // What the params hold now: a write the host has not applied yet (it
-    // does so within a block while audio runs) is not in it.
     let snapshot = Snapshot::capture(&store);
     menu.replace = None;
     menu.armed = None;
     menu.error = None;
+    if menu.unarrived.pending(spec.feed.heartbeat()) {
+        menu.error = Some(NOT_ARRIVED.to_owned());
+        return;
+    }
     match library.save(name, spec.kind, &snapshot, replace) {
         Ok(()) => {
             state.preset = Some(name.to_owned());
@@ -550,8 +587,10 @@ fn save_as(
     }
 }
 
-/// Closes the preset menu's state once the menu is gone.
-pub(super) fn settle(ctx: &Context, state: &mut EditorState) {
+/// Call at the end of every frame: notes what of a load has arrived, and
+/// closes the preset menu's state once the menu is gone.
+pub(super) fn settle(ctx: &Context, state: &mut EditorState, heartbeat: u32) {
+    state.presets.unarrived.pending(heartbeat);
     if state.menu != Some(Menu::Presets) {
         state.presets.close(ctx);
     }

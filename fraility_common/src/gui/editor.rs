@@ -413,7 +413,7 @@ pub fn draw(
             }
             menus(ui, setter, state, spec, full);
         });
-    preset_menu::settle(ctx, state);
+    preset_menu::settle(ctx, state, spec.feed.heartbeat());
     state.overflow = overflow;
     let pointer_down = ctx.input(|i| i.pointer.any_down());
     nudge.flush(pointer_down, setter.raw_context);

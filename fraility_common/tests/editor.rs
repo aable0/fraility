@@ -24,7 +24,8 @@ struct TestParams {
 }
 
 struct Rig {
-    params: TestParams,
+    /// Boxed: the editor keeps param pointers, so they must not move.
+    params: Box<TestParams>,
     feed: Arc<UiFeed>,
     status: EngineStatus,
     scale: UiScale,
@@ -44,9 +45,9 @@ impl Rig {
         let dir = TempDir::create();
         let state = EditorState::with_preset_dir(Some(dir.0.clone()));
         Self {
-            params: TestParams {
+            params: Box::new(TestParams {
                 wall: WallParams::default(),
-            },
+            }),
             feed: UiFeed::new(),
             status: EngineStatus::default(),
             scale: UiScale::default(),
@@ -98,7 +99,7 @@ impl Rig {
                 title: "FRAILITY TEST",
                 source_title: "SOURCE",
                 source_width: *source_w,
-                params: &*params,
+                params: &**params,
                 wall: &params.wall,
                 feed,
                 status,
@@ -1201,6 +1202,15 @@ fn pause(rig: &mut Rig, h: &mut Harness) {
     }
 }
 
+/// Blocks of audio, after which the host has applied what was written.
+fn run_audio(rig: &Rig) {
+    let mut feed = FeedWriter::new(rig.feed.clone());
+    feed.initialize(48_000.0);
+    for _ in 0..2 {
+        feed.push(&[0.0; 64], &[0.0; 64], &EngineReport::default());
+    }
+}
+
 fn press_delete(rig: &mut Rig, h: &mut Harness, name: &str) {
     pause(rig, h);
     press(rig, h, &format!("DELETE {name}"));
@@ -1242,6 +1252,7 @@ fn saving_needs_no_typing() {
     assert_eq!(saved_names(&rig), ["My preset"]);
     // After loading a preset, its name is offered.
     press(&mut rig, &mut h, "Porch Light");
+    run_audio(&rig);
     toggle_menu(&mut rig, &mut h);
     press(&mut rig, &mut h, "SAVE");
     assert_eq!(saved_names(&rig), ["My preset", "Porch Light"]);
@@ -1638,4 +1649,92 @@ fn a_double_click_does_not_confirm_a_delete() {
     pause(&mut rig, &mut h);
     h.click(at, rig.ui());
     assert_eq!(saved_names(&rig), ["Three", "Two"]);
+}
+
+fn drive_param(value: f32) -> FloatParam {
+    let range = FloatRange::Linear { min: 0.0, max: 1.0 };
+    FloatParam::new("Dirt 1 Drive", value, range)
+}
+
+/// A rig that has just loaded a preset writing Drive, with the host not
+/// having applied it, and the menu open again.
+fn after_an_unapplied_load() -> (Rig, Harness) {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let values = [("d1_drive", 0.8)];
+    put(&rig, "Loud", PluginKind::Fx, &preset_with(&rig, &values));
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "YOURS Loud");
+    toggle_menu(&mut rig, &mut h);
+    (rig, h)
+}
+
+/// Presses SAVE under a new name and says whether a file was written.
+fn saves(rig: &mut Rig, h: &mut Harness) -> bool {
+    let before = saved_names(rig).len();
+    press(rig, h, "PRESET NAME");
+    h.type_text("Fresh", rig.ui());
+    press(rig, h, "SAVE");
+    saved_names(rig).len() > before
+}
+
+/// Fault: a bypassed plugin may not apply what a load wrote, and SAVE then
+/// stored the old knobs with the new patterns.
+#[test]
+fn a_save_before_the_loaded_preset_arrived_is_refused() {
+    let (mut rig, mut h) = after_an_unapplied_load();
+    assert!(!saves(&mut rig, &mut h));
+    assert!(says(&mut rig, &mut h, "has not reached the knobs"));
+    assert_eq!(rig.state.preset.as_deref(), Some("Loud"));
+    // Replacing is refused too.
+    press(&mut rig, &mut h, "PRESET NAME");
+    h.type_text("Loud", rig.ui());
+    let old = saved(&rig, "Loud");
+    press(&mut rig, &mut h, "SAVE");
+    assert!(!shows(&mut rig, &mut h, "REPLACE"));
+    assert_eq!(saved(&rig, "Loud"), old);
+
+    // Once audio runs, what the knobs hold is what is heard.
+    run_audio(&rig);
+    assert!(saves(&mut rig, &mut h));
+    assert!(!says(&mut rig, &mut h, "has not reached the knobs"));
+}
+
+#[test]
+fn a_save_is_not_refused_once_the_knob_has_moved() {
+    // The host applied the load; the user turned the knob back.
+    let (mut rig, mut h) = after_an_unapplied_load();
+    let old = rig.params.wall.dirt1.drive.value();
+    rig.params.wall.dirt1.drive = drive_param(0.8);
+    h.frame(rig.ui());
+    rig.params.wall.dirt1.drive = drive_param(old);
+    assert!(saves(&mut rig, &mut h));
+
+    // The load never arrived, but automation or the user moved the knob.
+    let (mut rig, mut h) = after_an_unapplied_load();
+    rig.params.wall.dirt1.drive = drive_param(0.55);
+    assert!(saves(&mut rig, &mut h));
+}
+
+#[test]
+fn a_factory_preset_that_has_not_arrived_refuses_a_save_too() {
+    let (mut rig, mut h) = open_menu(&[]);
+    press(&mut rig, &mut h, "Porch Light");
+    toggle_menu(&mut rig, &mut h);
+    assert!(!saves(&mut rig, &mut h));
+    run_audio(&rig);
+    assert!(saves(&mut rig, &mut h));
+}
+
+/// A value the param snaps to what it already holds never "arrives".
+#[test]
+fn a_value_that_changes_nothing_does_not_hold_a_save_back() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let values = [("rv_freeze", 0.3)];
+    put(&rig, "Odd", PluginKind::Fx, &preset_with(&rig, &values));
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "YOURS Odd");
+    toggle_menu(&mut rig, &mut h);
+    assert!(saves(&mut rig, &mut h));
 }
