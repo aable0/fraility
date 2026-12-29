@@ -46,7 +46,7 @@ Source -> Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop Sequen
 - `history.rs`: 16-level undo for Mutate and preset loads, per A/B slot, not saved.
 - `presets.rs`: the 18 factory presets (`FACTORY`), `load_preset`, `render`.
 - `formatters.rs`: value and string formatters.
-- `gui/`: the shared egui editor. `editor.rs` layout and stage panels, `chop.rs` sequencer strip, `widgets.rs` knobs and switches, `scope.rs`, `curves.rs` EQ and decay displays, `scale.rs` window scale and fit, `status.rs` Freeze state, `store.rs` `GuiParamStore`, `theme.rs`, `texture.rs` panel grain, `testing.rs` headless test harness.
+- `gui/`: the shared egui editor. `editor.rs` layout and stage panels, `chop.rs` sequencer strip, `widgets.rs` knobs and switches, `scope.rs`, `curves.rs` EQ and decay displays, `scale.rs` window scale and fit, `status.rs` Freeze state, `store.rs` `GuiParamStore`, `nudge.rs` marking the project changed, `theme.rs`, `texture.rs` panel grain, `testing.rs` headless test harness.
 - `examples/render_presets.rs`: renders every factory preset to `target/demos/presets/`.
 
 `fraility_synth` and `fraility_fx`: the plugins. `lib.rs` holds the params struct, `filter_state`, `initialize`, `process`, `CLAP_ID` and `VST3_CLASS_ID`; `editor.rs` draws the Source panel; `main.rs` is the dev-only standalone.
@@ -131,7 +131,7 @@ Also permanent: enum variant `#[id]` strings and order, `StepMode` codes, the `S
 
 ## Known limits
 
-- Pattern edits and A/B switches are not params, so they do not mark the host project as changed (a nih-plug TODO in `params/persist.rs`). Touching any knob does.
+- Pattern edits, A/B switches and copies and the window scale are not params, and nih-plug has no call to mark the project changed (a TODO in `params/persist.rs`). After such an edit the editor writes Dirt 2 Stereo Offset's own value back (`gui/nudge.rs`), which can record an automation point on that switch if automation recording is armed. REAPER 7.86 on Linux (VST3 and CLAP) then marks the project changed, unless nothing saved differs. Other hosts are untested.
 - Loading a Freeze preset over an already frozen tank keeps the old chord until Freeze is turned off and on.
 - The synth has no sidechain: nih-plug's VST3 `setBusArrangements` (pinned rev, `wrapper.rs` line 744) reads past the host's array for a plugin with an aux input and no main input. The FX keeps its 0.1 layout (no aux) as a second layout.
 - `1 Bar` and `2 Bars` are 4 and 8 quarter notes (`ChopRate::steps_per_beat`), whatever the time signature.

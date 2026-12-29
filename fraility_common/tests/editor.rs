@@ -10,6 +10,7 @@ use fraility_common::gui::{self, EditorLayout, EditorSpec, EditorState, EngineSt
 use fraility_common::presets::Voicing;
 use fraility_common::{FeedWriter, UiFeed, WallParams};
 use fraility_dsp::{EngineReport, PatternSlot, StepMode, STEPS};
+use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{pos2, vec2, Context, Key, PointerButton, Pos2, Rect};
 use std::sync::Arc;
@@ -427,7 +428,16 @@ fn brush_painting_level_drawing_and_the_step_editor() {
     assert_eq!(s.ratchet, 3);
     assert_eq!(gui::chop::SLICES[5].1, s.division);
     assert!(s.chance < 100 && s.chance >= 80, "chance {}", s.chance);
-    assert!(rig.recorder.take().is_empty(), "steps are not params");
+    // Steps are not params: the only write is the nudge, which changes
+    // nothing.
+    let log = rig.recorder.take();
+    assert!(
+        log.iter().all(|g| match g {
+            Gesture::Begin(n) | Gesture::End(n) => n == NUDGE,
+            Gesture::Set(n, v) => n == NUDGE && *v == 0.0,
+        }),
+        "{log:?}"
+    );
 }
 
 #[test]
@@ -711,4 +721,193 @@ fn closing_mid_drag_ends_the_gesture_once() {
     let log = rig.recorder.take();
     assert_eq!(ends(&log), 1);
     assert!(rig.scale.take_open_gestures().is_empty());
+}
+
+/// The switch whose value is written back to tell the host that the project
+/// changed.
+const NUDGE: &str = "Dirt 2 Stereo Offset";
+
+/// Panics unless `log` is exactly one begin/set/end gesture that writes the
+/// nudge param's current value, bit for bit.
+#[track_caller]
+fn assert_one_nudge(rig: &Rig, what: &str) {
+    let param = &rig.params.wall.dirt2.stereo_offset;
+    // Two values only, so the CLAP wrapper's step rounding is exact.
+    assert_eq!(param.step_count(), Some(1));
+    let want = param.unmodulated_normalized_value();
+    let log = rig.recorder.take();
+    assert!(
+        matches!(
+            log.as_slice(),
+            [Gesture::Begin(b), Gesture::Set(s, v), Gesture::End(e)]
+                if b == NUDGE && s == NUDGE && e == NUDGE && v.to_bits() == want.to_bits()
+        ),
+        "{what}: {log:?}"
+    );
+}
+
+/// Draws a few frames without input and expects no gestures.
+#[track_caller]
+fn assert_idle_is_silent(rig: &mut Rig, h: &mut Harness) {
+    let mut ui = rig.ui();
+    for _ in 0..3 {
+        h.frame(&mut ui);
+    }
+    drop(ui);
+    assert_eq!(rig.recorder.take(), [], "idle frames");
+}
+
+/// Clicks `pos` and expects one nudge, then silence.
+#[track_caller]
+fn click_nudges_once(rig: &mut Rig, h: &mut Harness, pos: Pos2, what: &str) {
+    let mut ui = rig.ui();
+    h.click(pos, &mut ui);
+    drop(ui);
+    assert_one_nudge(rig, what);
+    assert_idle_is_silent(rig, h);
+}
+
+/// Fault: patterns are saved but are not host params, so editing them did
+/// not mark the project changed and a DAW closed it without asking.
+#[test]
+fn pattern_edits_tell_the_host_once_each() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let seq = EditorLayout::new(rig.source_w).seq();
+    let mut h = rig.harness();
+    assert_idle_is_silent(&mut rig, &mut h);
+
+    click_nudges_once(&mut rig, &mut h, seq.cell_center(seq.modes, 2), "paint");
+
+    // A drag over several cells: nothing until the button is released.
+    let [a, b, c] = [5, 6, 8].map(|i| seq.cell_center(seq.modes, i));
+    let mut ui = rig.ui();
+    h.move_to(a);
+    h.frame(&mut ui);
+    h.button(a, PointerButton::Primary, true);
+    h.frame(&mut ui);
+    for p in [b, c] {
+        h.move_to(p);
+        h.frame(&mut ui);
+    }
+    drop(ui);
+    assert_eq!(rig.pattern()[8].mode, StepMode::Stutter);
+    assert_eq!(rig.recorder.take(), [], "still dragging");
+    let mut ui = rig.ui();
+    h.button(c, PointerButton::Primary, false);
+    h.frame(&mut ui);
+    drop(ui);
+    assert_one_nudge(&rig, "drag release");
+    assert_idle_is_silent(&mut rig, &mut h);
+
+    // Right-click erases.
+    let mut ui = rig.ui();
+    h.right_click(a, &mut ui);
+    drop(ui);
+    assert_one_nudge(&rig, "erase");
+
+    // Level bars.
+    let x = seq.cell_center(seq.levels, 12).x;
+    let mut ui = rig.ui();
+    h.drag(
+        PointerButton::Primary,
+        &[
+            pos2(x, seq.levels.top() + 1.0),
+            pos2(x, seq.levels.center().y),
+        ],
+        &mut ui,
+    );
+    drop(ui);
+    assert_one_nudge(&rig, "level draw");
+
+    // The step editor: cells and a wheel notch.
+    let mut ui = rig.ui();
+    h.click(seq.cell_center(seq.numbers, 2), &mut ui);
+    drop(ui);
+    assert_eq!(rig.recorder.take(), [], "selecting a step edits nothing");
+    let reach = rig.reach(&mut h);
+    let ratchet = reach.button("RATCHET").expect("ratchet");
+    let chance = reach.button("CHANCE").expect("chance").center();
+    let third = pos2(ratchet.left() + ratchet.width() * 0.625, ratchet.center().y);
+    click_nudges_once(&mut rig, &mut h, third, "ratchet");
+    assert_eq!(rig.pattern()[2].ratchet, 3);
+    let mut ui = rig.ui();
+    h.wheel(chance, -1.0, &mut ui);
+    drop(ui);
+    assert!(rig.pattern()[2].chance < 100);
+    assert_one_nudge(&rig, "chance wheel");
+
+    // A pattern preset, and an Undo that only moves the pattern back.
+    let reach = rig.reach(&mut h);
+    let menu = reach.button("PRESETS ▾").expect("pattern menu").center();
+    let undo = reach.button("UNDO").expect("undo").center();
+    let mut ui = rig.ui();
+    h.click(menu, &mut ui);
+    drop(ui);
+    assert_eq!(rig.recorder.take(), [], "opening a menu edits nothing");
+    let reach = rig.reach(&mut h);
+    let gate = reach.button("PATTERN Gate").expect("gate item").center();
+    click_nudges_once(&mut rig, &mut h, gate, "pattern preset");
+    click_nudges_once(&mut rig, &mut h, undo, "undo");
+}
+
+#[test]
+fn ab_switch_copy_and_window_scale_tell_the_host_once_each() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let ab = reach.button("A|B").expect("A|B");
+    let b_cell = pos2(ab.left() + ab.width() * 0.75, ab.center().y);
+    let copy = reach.button("A → B").expect("copy").center();
+    let cells = reach.button("75|100|125|150|200").expect("size cells");
+    let at = |k: f32| pos2(cells.left() + cells.width() * k, cells.center().y);
+
+    // Copy while A is live: only the stored slot B changes.
+    click_nudges_once(&mut rig, &mut h, copy, "copy");
+    // B holds the same state as A: only the active slot changes.
+    click_nudges_once(&mut rig, &mut h, b_cell, "switch");
+    let mut ui = rig.ui();
+    h.click(b_cell, &mut ui);
+    drop(ui);
+    assert_eq!(rig.recorder.take(), [], "B is already active");
+
+    click_nudges_once(&mut rig, &mut h, at(0.7), "window scale");
+    assert_eq!(rig.scale.percent(), 150);
+    let mut ui = rig.ui();
+    h.click(at(0.7), &mut ui);
+    drop(ui);
+    assert_eq!(rig.recorder.take(), [], "150 % is already chosen");
+}
+
+/// An action that writes params already tells the host. The CLAP wrapper
+/// (and VST3 while processing) applies those writes later, so writing the
+/// nudge param back in the same action would send its old value after the
+/// new one and revert it.
+#[test]
+fn an_ab_switch_that_moves_the_nudge_param_is_not_written_over() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let id = "d2_offset";
+    let mut slots = rig.params.wall.ab.slots();
+    let mut other = slots.stored[1].take().unwrap_or_default();
+    other.params.insert(id.to_owned(), 1.0);
+    other.steps = rig.params.wall.patterns.bits();
+    other.steps[0][0] ^= 1;
+    slots.stored[1] = Some(other);
+    PersistentField::set(&rig.params.wall.ab, slots);
+
+    let mut h = rig.harness();
+    let reach = rig.reach(&mut h);
+    let ab = reach.button("A|B").expect("A|B");
+    let b_cell = pos2(ab.left() + ab.width() * 0.75, ab.center().y);
+    let mut ui = rig.ui();
+    h.click(b_cell, &mut ui);
+    drop(ui);
+    assert_eq!(
+        rig.recorder.take(),
+        [
+            Gesture::Begin(NUDGE.into()),
+            Gesture::Set(NUDGE.into(), 1.0),
+            Gesture::End(NUDGE.into()),
+        ]
+    );
+    assert_idle_is_silent(&mut rig, &mut h);
 }

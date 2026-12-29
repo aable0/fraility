@@ -14,6 +14,7 @@
 
 use super::chop::{sequencer, SeqLayout, SeqState};
 use super::curves::{decay_db, sculpt_db};
+use super::nudge::Nudge;
 use super::scale::{fit, UiScale, SCALES};
 use super::scope::{merge_columns, paint_peak, paint_scope, PX, SCOPE_READ};
 use super::status::{EngineStatus, FreezeState};
@@ -192,6 +193,7 @@ pub struct EditorState {
     last_beat_at: f64,
     frame: u64,
     overflow: Vec<String>,
+    nudge: Nudge,
     pub seq: SeqState,
     pub history: History,
     pub mutate: MutateOptions,
@@ -214,6 +216,7 @@ impl Default for EditorState {
             last_beat_at: f64::NEG_INFINITY,
             frame: 0,
             overflow: Vec::new(),
+            nudge: Nudge::default(),
             seq: SeqState::default(),
             history: History::default(),
             mutate: MutateOptions::default(),
@@ -295,6 +298,8 @@ pub fn draw(
     let (w, h) = window_size(spec.source_width);
     let design = vec2(w as f32, h as f32);
     let mut overflow = Vec::new();
+    // Every pattern edit this frame shows up as a difference at the end.
+    let patterns_before = wall.patterns.bits();
     let mut ep = wall.engine_params();
     if let Some(sc) = spec.sidechain {
         ep.pocket.sidechain = sc.value();
@@ -390,6 +395,13 @@ pub fn draw(
             menus(ui, setter, state, spec, full);
         });
     state.overflow = overflow;
+    if wall.patterns.bits() != patterns_before {
+        state.nudge.mark();
+    }
+    let pointer_down = ctx.input(|i| i.pointer.any_down());
+    state
+        .nudge
+        .flush(pointer_down, setter, &wall.dirt2.stereo_offset);
 }
 
 fn update_meters(state: &mut EditorState, feed: &UiFeed, time: f64) {
@@ -600,7 +612,14 @@ fn top_bar(
         RAILING_DIM,
     );
 
-    let store = || GuiParamStore::new(setter.raw_context, spec.params, &wall.patterns);
+    let store = || {
+        GuiParamStore::new(
+            setter.raw_context,
+            spec.params,
+            &wall.patterns,
+            &state.nudge.told,
+        )
+    };
     let [row1, row2] = layout.controls();
     let mut spilled = title_rect.right() + 2.0 * split > row1.left();
     spilled |= child(ui, row1, |ui| {
@@ -635,6 +654,7 @@ fn top_bar(
                 let target = if i == 0 { AbSlot::A } else { AbSlot::B };
                 if target != active {
                     wall.ab.switch_to(target, &store());
+                    state.nudge.mark();
                     // The other slot's state is not this preset.
                     state.preset = None;
                 }
@@ -647,6 +667,7 @@ fn top_bar(
                 .clicked()
             {
                 wall.ab.copy(from, from.other(), &store());
+                state.nudge.mark();
             }
             let active = wall.ab.active();
             let undo = match state.history.depth(active) {
@@ -731,8 +752,11 @@ fn top_bar(
             let (r, clicked) = choice_cells(ui, vec2(150.0, SWITCH_H), &labels, current, ACID);
             r.on_hover_text("Window size; a new size applies when the editor is reopened");
             if let Some(i) = clicked {
-                if let Some(s) = SCALES.get(i) {
-                    spec.scale.set_percent(*s);
+                if let Some(&s) = SCALES.get(i) {
+                    if s != spec.scale.percent() {
+                        spec.scale.set_percent(s);
+                        state.nudge.mark();
+                    }
                 }
             }
         });
@@ -792,7 +816,14 @@ fn menus(
         return;
     }
     let wall = spec.wall;
-    let store = || GuiParamStore::new(setter.raw_context, spec.params, &wall.patterns);
+    let store = || {
+        GuiParamStore::new(
+            setter.raw_context,
+            spec.params,
+            &wall.patterns,
+            &state.nudge.told,
+        )
+    };
     const ITEM_H: f32 = 20.0;
     const COL_W: f32 = 176.0;
     let (anchor, cols, rows) = match menu {

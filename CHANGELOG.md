@@ -4,6 +4,10 @@ All notable changes to Fraility Synth and Fraility FX. The format follows [Keep 
 
 ## [Unreleased]
 
+### Fixed
+
+- Editing a pattern, switching or copying A/B and changing the window size now mark the project as changed, so the DAW knows there is something to save (tested in REAPER on Linux, where its undo also takes back a painted step).
+
 ## [0.2.0] - 2026-12-19
 
 The first public release. VST3 and CLAP for Windows and Linux.
