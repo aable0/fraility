@@ -167,6 +167,7 @@ fn main() {
             noise_mode: noises[i % 3],
             release_ms: 5.0 + 40.0 * i as f32,
             sub_level: (i % 3) as f32 / 2.0,
+            release_cap_ms: (i % 4 == 0).then_some(150.0),
             ..synth::SynthParams::default()
         })
         .collect();

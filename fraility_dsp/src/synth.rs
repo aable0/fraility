@@ -112,6 +112,9 @@ pub struct SynthParams {
     /// Sustain level, `0..=1`.
     pub sustain: f32,
     pub release_ms: f32,
+    /// Longest release while set, also for voices already releasing: with
+    /// Follow the old chord must not bleed into the next capture.
+    pub release_cap_ms: Option<f32>,
     /// Sub level, `0..=1` (0 = off): a clean sine one octave below the
     /// lowest held note, on its own bus (see [`SynthSource::sub_bus`]).
     pub sub_level: f32,
@@ -139,6 +142,7 @@ impl Default for SynthParams {
             decay_ms: 800.0,
             sustain: 0.8,
             release_ms: 1_200.0,
+            release_cap_ms: None,
             sub_level: 0.0,
         }
     }
@@ -158,11 +162,15 @@ impl EnvCoefs {
         let samples = |ms: f32, (lo, hi): (f32, f32), fallback: f32| {
             (param_range(ms, lo, hi, fallback) * 0.001 * sr).max(1.0)
         };
+        let mut release = samples(p.release_ms, RELEASE_RANGE_MS, 500.0);
+        if let Some(cap) = p.release_cap_ms {
+            release = release.min(samples(cap, RELEASE_RANGE_MS, RELEASE_RANGE_MS.1));
+        }
         Self {
             attack_inc: 1.0 / samples(p.attack_ms, ATTACK_RANGE_MS, 10.0),
             decay_coef: (LN_MINUS_60DB / samples(p.decay_ms, DECAY_RANGE_MS, 500.0)).exp(),
             sustain: param01(p.sustain),
-            release_coef: (LN_MINUS_60DB / samples(p.release_ms, RELEASE_RANGE_MS, 500.0)).exp(),
+            release_coef: (LN_MINUS_60DB / release).exp(),
         }
     }
 }
@@ -1768,6 +1776,7 @@ mod tests {
             decay_ms: -5.0,
             sustain: f32::INFINITY,
             release_ms: f32::NEG_INFINITY,
+            release_cap_ms: Some(f32::NAN),
             sub_level: f32::INFINITY,
         };
         let mut s = source(64, &p);
@@ -1875,6 +1884,55 @@ mod tests {
                 }
                 DropSource::RawNoise => assert_eq!(peak(&out), 0.0),
             }
+        }
+    }
+
+    /// A release cap shortens releases that start under it and those already
+    /// under way; the level carries on from where it was.
+    #[test]
+    fn release_cap_shortens_without_a_step() {
+        let long = SynthParams {
+            release_ms: 5_000.0,
+            ..sine_pad()
+        };
+        let capped = SynthParams {
+            release_cap_ms: Some(150.0),
+            ..long
+        };
+        let peaks = |y: &[f32]| y.chunks(480).map(peak).collect::<Vec<_>>();
+
+        // Already releasing when the cap comes.
+        let mut s = source(64, &long);
+        s.note_on(69, 1.0);
+        render(&mut s, &long, SR as usize / 2, 64);
+        s.note_off(69);
+        let [mut y, ..] = render(&mut s, &long, 9_600, 64);
+        assert!(s.active_voices() == 1);
+        let before = y.len();
+        y.extend(&render(&mut s, &capped, 9_600, 64)[0]);
+        let slope = |y: &[f32]| {
+            y.windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(slope(&y[before - 480..]) <= 1.01 * slope(&y[before - 960..before - 480]));
+        let levels = peaks(&y[before - 480..]);
+        assert!(levels[1] > 0.6 * levels[0], "a step: {levels:?}");
+        assert!(levels[16] < 1.5e-3 * levels[0], "not capped: {levels:?}");
+
+        // Released under the cap; a shorter Release is left alone.
+        for (p, ms) in [(capped, 150), (quick_release(), 20)] {
+            let p = SynthParams {
+                release_cap_ms: Some(150.0),
+                ..p
+            };
+            let mut s = source(64, &p);
+            s.note_on(69, 1.0);
+            render(&mut s, &p, SR as usize / 2, 64);
+            s.note_off(69);
+            let [y, ..] = render(&mut s, &p, 12_000, 64);
+            let at = |t: usize| peak(&y[t * 48..t * 48 + 240]) / peak(&y[..240]);
+            assert!(at(ms) < 2.0e-3 && at(ms / 2) > 0.01, "{ms} ms");
         }
     }
 

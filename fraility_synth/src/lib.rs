@@ -250,6 +250,7 @@ impl FrailitySynthParams {
             attack_ms: self.attack.value(),
             decay_ms: self.decay.value(),
             sustain: self.sustain.value(),
+            release_cap_ms: None,
             release_ms: self.release.value(),
             sub_level: self.sub_level.value(),
         }

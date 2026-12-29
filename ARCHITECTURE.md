@@ -100,6 +100,7 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - A cue during a change ends it in 60 ms, then starts the next capture. A capture that was never audible, or is more than 20 dB below the wall, is dropped and the old chord stays. Freeze off keeps the newest audible chord as the live reverb, and the make-up gain returns to 1. A host `reset()` keeps the newest locked tank.
 - While Follow is on, Play Over has no effect. A layer still ringing at a cue fades out in 60 ms before its tank is reused.
 - A re-catch (`BlockInputs::recatch`) is Follow for one cue, whatever its loudness. Freeze off clears it, and so does an armed Freeze locking. It survives a host reset.
+- `SynthParams::release_cap_ms` caps releases, so an old chord does not bleed into the next capture.
 
 ## Tests
 
