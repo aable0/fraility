@@ -59,7 +59,7 @@ pub(super) struct PresetMenu {
 }
 
 const NOT_ARRIVED: &str =
-    "The loaded preset has not reached the knobs yet. Let the audio run, then save.";
+    "The loaded preset has not reached the knobs yet. Is the plugin bypassed?";
 
 /// What the last preset load wrote and the params do not show yet. A save
 /// would store those old values with the new patterns.
