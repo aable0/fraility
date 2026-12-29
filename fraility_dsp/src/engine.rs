@@ -16,7 +16,7 @@ use crate::reverb::LushReverb;
 use crate::sculpt::SculptEq;
 use crate::texture::TextureStage;
 use crate::util::DelayLine;
-use crate::util::{db_to_gain, ms_to_samples, param01, param_range, sanitize, Smoother};
+use crate::util::{db_to_gain, param01, param_range, sanitize, Smoother};
 
 /// Every input (and drop tap) sample is clamped to this magnitude.
 pub const INPUT_LIMIT: f32 = 64.0;
@@ -25,9 +25,6 @@ const INPUT_GAIN_SMOOTH_MS: f32 = 20.0;
 /// At master mixes from 0 up to this, the dry right channel's Stereo Offset
 /// alignment delay fades in from zero (bit-exact dry at 0 %).
 const OFFSET_ALIGN_MIX: f32 = 0.05;
-/// Cues this soon after the onset detector is switched on do not count: a
-/// signal that already sounds sets it off within half a cycle.
-const ONSET_WARM_UP_MS: f32 = 20.0;
 /// Input Gain range (FX Stage 1B), in dB.
 pub const INPUT_GAIN_RANGE_DB: (f32, f32) = (-24.0, 24.0);
 
@@ -79,8 +76,6 @@ pub struct WallEngine {
     onsets: OnsetDetector,
     /// The detector runs on this block (and ran on the last one).
     listening: bool,
-    /// Samples left of its warm-up.
-    warm_up: usize,
     reverb: LushReverb,
     texture: TextureStage,
     sculpt: SculptEq,
@@ -129,7 +124,6 @@ impl WallEngine {
             dirt1: Dirt::new(),
             onsets: OnsetDetector::default(),
             listening: false,
-            warm_up: 0,
             reverb: LushReverb::new(),
             texture: TextureStage::new(),
             sculpt: SculptEq::new(),
@@ -324,17 +318,18 @@ impl WallEngine {
     }
 
     /// Runs the onset detector only while a cue could matter. Switched on in
-    /// mid-signal it would take what already sounds for a hit, so its first
-    /// moments do not count (after a reset the signal really starts there).
+    /// mid-signal, what already sounds is not a hit. After a reset it is: a
+    /// reset is where playback starts, and a song that starts on a chord looks
+    /// just like a chord that was sounding before. Taking up a sounding chord
+    /// does no harm, missing the first one of the song would.
     fn listen(&mut self, cues: CueSource, follow: bool) {
         let on = cues == CueSource::Detect && (follow || self.reverb.recatch_pending());
         if on && !self.listening {
-            self.onsets.reset();
-            self.warm_up = if self.needs_snap {
-                0
+            if self.needs_snap {
+                self.onsets.reset();
             } else {
-                ms_to_samples(ONSET_WARM_UP_MS, self.sample_rate) as usize
-            };
+                self.onsets.join();
+            }
         }
         self.listening = on;
     }
@@ -348,18 +343,11 @@ impl WallEngine {
         left: &[f32],
         right: &[f32],
     ) -> ChordCues {
-        let cues = match source {
-            CueSource::Notes(cues) => return cues.within(start, left.len()),
+        match source {
+            CueSource::Notes(cues) => cues.within(start, left.len()),
             CueSource::Detect if self.listening => self.onsets.process(left, right),
-            CueSource::Detect => return ChordCues::NONE,
-        };
-        let warm_up = self.warm_up;
-        self.warm_up = warm_up.saturating_sub(left.len());
-        let mut heard = ChordCues::NONE;
-        cues.iter()
-            .filter(|at| *at >= warm_up)
-            .for_each(|at| heard.push(at));
-        heard
+            CueSource::Detect => ChordCues::NONE,
+        }
     }
 
     fn process_chunk(
@@ -1884,6 +1872,39 @@ mod tests {
             let (_, report) = follow_run(&followed(true), &src[..at(end)], 64, None, None);
             assert!(report.frozen && !report.freeze_armed, "at {end} s");
         }
+    }
+
+    /// The detector is switched on by the re-catch in the middle of a ringing
+    /// chord, and a hit 100 ms later is already heard.
+    #[test]
+    fn a_hit_soon_after_the_recatch_request_is_caught() {
+        let n = 6 * SR as usize;
+        let src = hits(n, &[(0.1, FIRST), (2.6, FIRST), (3.0, SECOND)], 0.5);
+        let (y, _) = follow_run(&followed(false), &src, 64, None, Some((2.9 * SR) as usize));
+        let tail = &y[n - SR as usize..];
+        let apart = chord_db(tail, SECOND) - chord_db(tail, FIRST);
+        assert!(apart > 20.0, "missed: {apart:.1} dB");
+    }
+
+    /// Playback starts (the host resets) on a chord: it is the next chord of
+    /// a kept wall, from the first sample on.
+    #[test]
+    fn a_song_that_starts_on_a_chord_is_followed_after_a_reset() {
+        let p = followed(true);
+        let mut e = engine(512);
+        let play = |e: &mut WallEngine, root| {
+            let mut l = hits(4 * SR as usize, &[(0.0, root)], 1.5);
+            let mut r = l.clone();
+            for (cl, cr) in l.chunks_mut(256).zip(r.chunks_mut(256)) {
+                e.process_block(cl, cr, None, &p, &Transport::default());
+            }
+            let tail = &l[3 * SR as usize..];
+            chord_db(tail, SECOND) - chord_db(tail, FIRST)
+        };
+        assert!(play(&mut e, FIRST) < -20.0);
+        e.reset();
+        let apart = play(&mut e, SECOND);
+        assert!(apart > 20.0, "missed: {apart:.1} dB");
     }
 
     /// A re-catch with Follow off waits for the next hit. The chord that is

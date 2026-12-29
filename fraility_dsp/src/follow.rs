@@ -140,8 +140,12 @@ const FLOOR_DB: f32 = -50.0;
 const HIGH_HZ: f32 = 2500.0;
 /// The high band's floor; less of a signal lives up there.
 const HIGH_FLOOR_DB: f32 = -50.0;
-/// Closest two cues can be.
+/// Closest two cues can be. A hit just inside it still cues, as soon as it is
+/// over: a player's fast chords are never spaced exactly, and a wall that is
+/// a few ms late is better than one that misses the chord.
 const SPACING_MS: f32 = 250.0;
+/// Time to take in a signal that already sounds: a cycle of a low note.
+const JOIN_MS: f32 = 20.0;
 /// Input clamp, so a wild sample cannot park the envelopes up high.
 const INPUT_LIMIT: f32 = 64.0;
 
@@ -168,6 +172,12 @@ impl Band {
         self.fast = 0.0;
         self.slow = 0.0;
         self.armed = true;
+    }
+
+    /// Takes the level now for the level before: nothing is a jump.
+    #[inline]
+    fn settle(&mut self) {
+        self.slow = self.fast;
     }
 
     /// Takes one rectified sample; true while the band is jumping.
@@ -208,6 +218,9 @@ pub struct OnsetDetector {
     spacing: u32,
     /// Samples left before another cue is allowed.
     hold: u32,
+    /// Samples left of settling onto a signal that already sounds.
+    joining: u32,
+    join_len: u32,
 }
 
 impl OnsetDetector {
@@ -225,6 +238,7 @@ impl OnsetDetector {
             filter.coeffs = coeffs;
         }
         self.spacing = ms_to_samples(SPACING_MS, sample_rate);
+        self.join_len = ms_to_samples(JOIN_MS, sample_rate);
         self.reset();
     }
 
@@ -235,6 +249,13 @@ impl OnsetDetector {
             filter.reset();
         }
         self.hold = 0;
+        self.joining = 0;
+    }
+
+    /// Starts in mid-signal: what already sounds is not a hit.
+    pub fn join(&mut self) {
+        self.reset();
+        self.joining = self.join_len;
     }
 
     /// Runs over one block and returns where in it new chords start.
@@ -249,10 +270,17 @@ impl OnsetDetector {
             let full_jumps = self.full.jumps(l.abs().max(r.abs()), &self.times);
             let high_jumps = self.high.jumps(high, &self.times);
 
+            if self.joining > 0 {
+                self.joining -= 1;
+                self.full.settle();
+                self.high.settle();
+                continue;
+            }
             self.hold = self.hold.saturating_sub(1);
             if self.hold == 0 && (full_jumps || high_jumps) {
                 cues.push(at);
-                // One hit, one cue: neither band may answer it again.
+                // Both bands wait for their level to settle before they
+                // listen again; `hold` alone sets the closest spacing.
                 self.full.armed = false;
                 self.high.armed = false;
                 self.hold = self.spacing;
@@ -268,14 +296,24 @@ mod tests {
     use crate::test_util::{sine, Noise, SR};
     use std::f32::consts::TAU;
 
+    const RATES: [f32; 3] = [44_100.0, SR, 96_000.0];
+
+    fn samples_at(ms: f32, sr: f32) -> usize {
+        ms_to_samples(ms, sr) as usize
+    }
+
     fn samples(ms: f32) -> usize {
-        ms_to_samples(ms, SR) as usize
+        samples_at(ms, SR)
+    }
+
+    fn detector_at(sr: f32) -> OnsetDetector {
+        let mut d = OnsetDetector::default();
+        d.initialize(sr);
+        d
     }
 
     fn detector() -> OnsetDetector {
-        let mut d = OnsetDetector::default();
-        d.initialize(SR);
-        d
+        detector_at(SR)
     }
 
     /// Absolute cue positions when `left`/`right` arrive in blocks of `block`.
@@ -294,12 +332,12 @@ mod tests {
     const PLUCK_STARTS_MS: [f32; 4] = [100.0, 600.0, 1100.0, 1600.0];
 
     /// Four 220 Hz plucks, each ringing into the next; the second is 6 dB down.
-    fn plucks() -> Vec<f32> {
-        let mut out = vec![0.0; samples(2100.0)];
+    fn plucks(sr: f32) -> Vec<f32> {
+        let mut out = vec![0.0; samples_at(2100.0, sr)];
         for (start, amp) in PLUCK_STARTS_MS.into_iter().zip([0.5, 0.25, 0.5, 0.5]) {
-            let start = samples(start);
+            let start = samples_at(start, sr);
             for (i, x) in out[start..].iter_mut().enumerate() {
-                let t = i as f32 / SR;
+                let t = i as f32 / sr;
                 *x += amp * (-t / 0.25).exp() * (TAU * 220.0 * t).sin();
             }
         }
@@ -308,28 +346,28 @@ mod tests {
 
     const STRUMS: usize = 6;
 
-    fn strum_start(i: usize) -> usize {
-        samples(100.0 + 1000.0 * i as f32)
+    fn strum_start(i: usize, sr: f32) -> usize {
+        samples_at(100.0 + 1000.0 * i as f32, sr)
     }
 
     /// Guitar-like strums 1 s apart, every other one 6 dB down: four notes
     /// spread over `spread_ms`, each with `pick` noise at its start, upper
     /// harmonics that die fast and a body (time constant 2 s) that rings into
     /// the next.
-    fn strums(spread_ms: f32, pick: f32) -> Vec<f32> {
+    fn strums(spread_ms: f32, pick: f32, sr: f32) -> Vec<f32> {
         const CHORDS: [[f32; 4]; 2] = [
             [110.0, 164.81, 220.0, 277.18],
             [98.0, 146.83, 196.0, 246.94],
         ];
-        let mut out = vec![0.0; strum_start(STRUMS)];
+        let mut out = vec![0.0; strum_start(STRUMS, sr)];
         let mut noise = Noise::new(11);
         for i in 0..STRUMS {
             let level = if i % 2 == 0 { 0.08 } else { 0.04 };
             for (n, f) in CHORDS[i % 2].into_iter().enumerate() {
-                let start = strum_start(i) + samples(spread_ms * n as f32 / 3.0);
+                let start = strum_start(i, sr) + samples_at(spread_ms * n as f32 / 3.0, sr);
                 let mut last = 0.0;
                 for (j, x) in out[start..].iter_mut().enumerate() {
-                    let t = j as f32 / SR;
+                    let t = j as f32 / sr;
                     let body = (-t / 2.0).exp();
                     let (upper, top) = ((-t / 0.2).exp(), (-t / 0.1).exp());
                     let mut note = 0.0;
@@ -353,15 +391,18 @@ mod tests {
         out
     }
 
-    fn assert_one_cue_per_strum(signal: &[f32]) {
-        let found = cues(signal);
-        assert_eq!(found.len(), STRUMS, "{found:?}");
-        for (i, at) in found.into_iter().enumerate() {
-            let start = strum_start(i);
-            assert!(
-                (start..=start + samples(15.0)).contains(&at),
-                "cue at {at}, strum at {start}"
-            );
+    fn assert_one_cue_per_strum(spread_ms: f32, pick: f32) {
+        for sr in RATES {
+            let signal = strums(spread_ms, pick, sr);
+            let found = detect(&mut detector_at(sr), &signal, &signal, 256);
+            assert_eq!(found.len(), STRUMS, "{sr} Hz: {found:?}");
+            for (i, at) in found.into_iter().enumerate() {
+                let start = strum_start(i, sr);
+                assert!(
+                    (start..=start + samples_at(15.0, sr)).contains(&at),
+                    "{sr} Hz: cue at {at}, strum at {start}"
+                );
+            }
         }
     }
 
@@ -384,19 +425,19 @@ mod tests {
 
     #[test]
     fn strums_over_a_long_ringing_tail_each_cue_once() {
-        assert_one_cue_per_strum(&strums(0.0, 1.0));
+        assert_one_cue_per_strum(0.0, 1.0);
     }
 
     #[test]
     fn a_spread_strum_is_one_cue() {
-        assert_one_cue_per_strum(&strums(40.0, 1.0));
+        assert_one_cue_per_strum(40.0, 1.0);
     }
 
     /// The upper harmonics alone give a soft attack away, so the ringing body
     /// must stay out of the high band.
     #[test]
     fn a_strum_without_pick_noise_still_cues() {
-        assert_one_cue_per_strum(&strums(40.0, 0.0));
+        assert_one_cue_per_strum(40.0, 0.0);
     }
 
     #[test]
@@ -450,20 +491,23 @@ mod tests {
 
     #[test]
     fn plucks_over_a_ringing_tail_each_cue_once() {
-        let found = cues(&plucks());
-        assert_eq!(found.len(), 4, "{found:?}");
-        for (at, start) in found.into_iter().zip(PLUCK_STARTS_MS) {
-            let start = samples(start);
-            assert!(
-                (start..=start + samples(15.0)).contains(&at),
-                "cue at {at}, pluck at {start}"
-            );
+        for sr in RATES {
+            let signal = plucks(sr);
+            let found = detect(&mut detector_at(sr), &signal, &signal, 256);
+            assert_eq!(found.len(), 4, "{sr} Hz: {found:?}");
+            for (at, start) in found.into_iter().zip(PLUCK_STARTS_MS) {
+                let start = samples_at(start, sr);
+                assert!(
+                    (start..=start + samples_at(15.0, sr)).contains(&at),
+                    "{sr} Hz: cue at {at}, pluck at {start}"
+                );
+            }
         }
     }
 
     #[test]
     fn either_channel_can_cue() {
-        let signal = plucks();
+        let signal = plucks(SR);
         let silent = vec![0.0; signal.len()];
         let both = cues(&signal);
         assert_eq!(detect(&mut detector(), &signal, &silent, 256), both);
@@ -511,29 +555,71 @@ mod tests {
         assert_eq!(cues(&floor), Vec::<usize>::new());
     }
 
-    #[test]
-    fn hits_closer_than_the_spacing_share_a_cue() {
+    /// Cues for 10 ms bursts at these times (ms); the detector has re-armed
+    /// well before each next one.
+    fn burst_cues(starts: &[f32]) -> Vec<usize> {
         let mut signal = vec![0.0; samples(1000.0)];
-        // Short bursts: the detector has re-armed well before the next one.
-        for start in [0.0, 120.0, 400.0] {
-            let at = samples(start);
+        for start in starts {
+            let at = samples(*start);
             signal[at..at + samples(10.0)].fill(0.5);
         }
-        let found = cues(&signal);
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert_eq!(found[0], 0);
-        assert!(
-            found[1].abs_diff(samples(400.0)) < samples(1.0),
-            "{found:?}"
-        );
+        cues(&signal)
+    }
+
+    /// 250 ms apart: two chords. Well inside that: one. Just inside it (a
+    /// player's 250 ms are never exact) the second still counts, as soon as
+    /// the spacing allows.
+    #[test]
+    fn hits_closer_than_the_spacing_share_a_cue() {
+        assert_eq!(burst_cues(&[0.0, 120.0]), [0]);
+        assert_eq!(burst_cues(&[0.0, 200.0]), [0]);
+        assert_eq!(burst_cues(&[0.0, 242.0]), [0, samples(250.0)]);
+        for gap in [251.0, 260.0, 400.0] {
+            let found = burst_cues(&[0.0, gap]);
+            assert_eq!(found.len(), 2, "{gap} ms: {found:?}");
+            assert!(
+                found[1].abs_diff(samples(gap)) < samples(1.0),
+                "{gap} ms: {found:?}"
+            );
+        }
+    }
+
+    /// Switched on while a chord rings: that chord is no cue, the next hit is,
+    /// however soon it comes.
+    #[test]
+    fn joining_a_sounding_signal_cues_only_the_next_hit() {
+        for sr in RATES {
+            for (name, freq) in [("chord", 220.0), ("bass", 41.2)] {
+                for hit_ms in [30.0, 100.0, 180.0] {
+                    let hit = samples_at(hit_ms, sr);
+                    let signal: Vec<f32> = (0..samples_at(1000.0, sr))
+                        .map(|i| {
+                            let t = i as f32 / sr;
+                            let mut x = 0.1 * (TAU * freq * t + 1.0).sin();
+                            if i >= hit {
+                                x += 0.5 * (TAU * 330.0 * (t - hit as f32 / sr)).sin();
+                            }
+                            x
+                        })
+                        .collect();
+                    let mut d = detector_at(sr);
+                    d.join();
+                    let ringing = detect(&mut d, &signal[..hit], &signal[..hit], 64);
+                    assert_eq!(ringing, [], "{name}, {sr} Hz");
+                    let found = detect(&mut d, &signal[hit..], &signal[hit..], 64);
+                    assert_eq!(found.len(), 1, "{name}, {hit_ms} ms, {sr} Hz: {found:?}");
+                    assert!(found[0] < samples_at(15.0, sr), "{found:?}");
+                }
+            }
+        }
     }
 
     #[test]
     fn onsets_do_not_depend_on_block_size() {
-        let signal = plucks();
+        let signal = plucks(SR);
         let reference = cues(&signal);
         assert_eq!(reference.len(), 4);
-        let long = strums(40.0, 1.0);
+        let long = strums(40.0, 1.0, SR);
         let long_reference = cues(&long);
         for block in [1, 64, 4096] {
             let found = detect(&mut detector(), &long, &long, block);
@@ -547,7 +633,7 @@ mod tests {
 
     #[test]
     fn reset_equals_fresh() {
-        let signal = plucks();
+        let signal = plucks(SR);
         let mut d = detector();
         let first = detect(&mut d, &signal, &signal, 256);
         d.reset();
@@ -562,7 +648,7 @@ mod tests {
         d.process(&[1.0e30], &[-1.0e30]);
         let silence = vec![0.0; samples(1000.0)];
         assert!(d.process(&silence, &silence).is_empty());
-        let signal = plucks();
+        let signal = plucks(SR);
         assert_eq!(detect(&mut d, &signal, &signal, 256), cues(&signal));
     }
 }
