@@ -390,6 +390,102 @@ fn a_much_quieter_chord_sinks_the_wall_gently() {
     assert!(step < 4.0, "{step}: {levels:.1?}");
 }
 
+/// Plays `chord` at `level_db` for 2 s and lets the change end.
+fn play(rig: &mut Rig, chord: usize, level_db: f32) -> Vec<f32> {
+    let gain = db_to_gain(level_db);
+    let src: Vec<f32> = stab(chord, 2.0, 4.0).iter().map(|v| v * gain).collect();
+    let y = rig.chord(&src);
+    assert!(!rig.r.live_layer_running());
+    y
+}
+
+/// A chord the make-up gain cannot bring all the way does not move the wall's
+/// reference: the next normal one is back at the first one's level, also
+/// after a host reset in between.
+#[test]
+fn a_quiet_chord_does_not_pull_the_wall_down_for_good() {
+    for (melt, reset) in [(0.0, false), (0.6, false), (0.6, true)] {
+        let mut rig = Rig::new(ReverbParams { melt, ..FOLLOW });
+        play(&mut rig, 1, 0.0);
+        let first = rig.level(4.0);
+        play(&mut rig, 0, -15.0);
+        let quiet = rig.level(4.0);
+        if reset {
+            rig.r.reset();
+        }
+        let y = play(&mut rig, 2, 0.0);
+        let third = rig.level(4.0);
+        // A loud one beyond the reach the other way does not lift it either.
+        play(&mut rig, 3, 6.0);
+        let last = rig.level(4.0);
+        assert_eq!(rig.changes, 3);
+        let step = windows(&y)
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .fold(0.0, f32::max);
+        eprintln!(
+            "melt {melt}: quiet {:.1}, then {:+.1}, {:+.1} dB, at most {step:+.1} dB per 100 ms",
+            quiet - first,
+            third - first,
+            last - first
+        );
+        assert!(quiet - first < -2.5, "the quiet chord was no test");
+        assert!((third - first).abs() < 1.5, "{first} {third}");
+        assert!((last - first).abs() < 1.5, "{first} {last}");
+        assert!(step < 4.5, "jumped back by {step} dB");
+        assert_no_click("back up", &y);
+    }
+}
+
+/// Freeze pressed over what is left of a tail: the first chord sets the
+/// level, as loud as with a fresh Freeze, and the later ones keep to it.
+#[test]
+fn a_faint_tail_does_not_set_the_level() {
+    let mut fresh = Rig::new(FOLLOW);
+    play(&mut fresh, 0, 0.0);
+    let normal = fresh.level(4.0);
+
+    let mut rig = Rig::new(ReverbParams {
+        freeze: false,
+        ..FOLLOW
+    });
+    rig.run(&stab(0, 1.0, 1.0), &[]);
+    while rig.level(0.1) > -46.0 {}
+    rig.p.freeze = true;
+    rig.run(&silence(0.2), &[]);
+    assert_eq!(rig.r.freeze_state(), (false, true));
+    let tail = rig.level(1.0);
+    assert!((-52.0..-42.0).contains(&tail), "{tail}");
+    // The third one is louder: by then the level is set.
+    for (chord, level) in [(0, 0.0), (1, 0.0), (2, 6.0)] {
+        let y = play(&mut rig, chord, level);
+        assert_no_click("over a tail", &y);
+        let off = rig.level(4.0) - normal;
+        eprintln!("tail {tail:.0} dB, chord {chord}: {off:+.1} dB from a fresh Freeze");
+        assert!(off.abs() < 3.0, "chord {chord}: {off}");
+    }
+    assert_eq!(rig.changes, 3);
+}
+
+/// Freeze pressed over a loud tail: a quieter first chord is brought up to it,
+/// and that stays the level.
+#[test]
+fn a_loud_tail_sets_the_level() {
+    let mut rig = Rig::new(ReverbParams {
+        freeze: false,
+        ..FOLLOW
+    });
+    rig.run(&stab(0, 2.0, 2.0), &[]);
+    rig.p.freeze = true;
+    rig.run(&silence(0.1), &[]);
+    let wall = rig.level(4.0);
+    for (chord, level) in [(1, -8.0), (2, 0.0), (3, 6.0)] {
+        play(&mut rig, chord, level);
+        let off = rig.level(4.0) - wall;
+        assert!(off.abs() < 1.5, "chord {chord}: {off:+.1} dB");
+    }
+}
+
 /// At every cue, lock, hurried change and unfreeze.
 #[test]
 fn changes_are_click_free() {

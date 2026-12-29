@@ -42,7 +42,8 @@
 //! once the playing stops, and the wall melts from the old chord to the new
 //! one: the new tank fades in over the Melt time and the old one leaves only
 //! as fast as the new one replaces its power. A make-up gain, kept for as long
-//! as the new tank stays frozen, holds the wall at the old chord's level. Then
+//! as the new tank stays frozen, holds the wall at one reference loudness, set
+//! by the first chord (see `Reference`). Then
 //! the tanks swap roles and the old one is cleared, so between changes one
 //! tank runs. A cue during a change hurries it to its end first. A re-catch is
 //! Follow for a single cue. Follow and Play Over share the spare tank, so Play
@@ -341,10 +342,6 @@ struct Tank {
     /// Mean square of `wet` (measured for a while after a lock, and during a
     /// capture).
     loudness: Meter,
-    /// Loudness of the wall this chord was matched to (0: not matched, its own
-    /// loudness counts). Handed on from chord to chord instead of measured
-    /// again, so the wall does not creep over many changes.
-    matched: f32,
 }
 
 impl Default for Tank {
@@ -364,7 +361,6 @@ impl Default for Tank {
             freeze: Ramp::new(0.0),
             gain: Ramp::new(1.0),
             loudness: Meter::default(),
-            matched: 0.0,
         }
     }
 }
@@ -378,7 +374,6 @@ impl Tank {
         self.level = 0.0;
         self.wet = [0.0; 2];
         self.loudness = Meter::default();
-        self.matched = 0.0;
         self.shimmer.clear();
         for (i, phase) in self.lfo_phase.iter_mut().enumerate() {
             *phase = i as f32 / N as f32;
@@ -405,7 +400,6 @@ impl Tank {
         self.freeze.set_target(0.0, freeze_len);
         self.hold = None;
         self.gain.set_target(1.0, gain_len);
-        self.matched = 0.0;
     }
 
     fn is_locked(&self) -> bool {
@@ -420,12 +414,8 @@ impl Tank {
     /// Loudness of this tank in the wall.
     #[inline]
     fn wall_loudness(&self) -> f32 {
-        if self.matched > 0.0 {
-            self.matched
-        } else {
-            let gain = self.gain.value();
-            self.loudness.mean * gain * gain
-        }
+        let gain = self.gain.value();
+        self.loudness.mean * gain * gain
     }
 
     /// Glides the delays towards `base * scale` (or the latched delays).
@@ -566,6 +556,20 @@ struct TickCtl {
     level_coeff: f32,
 }
 
+/// The loudness new chords are matched to while Freeze is on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reference {
+    /// Not fixed yet: that of the chord Freeze locked onto.
+    Wall,
+    /// Freeze was pressed over a tail, however faint: the first new chord may
+    /// raise it to its own loudness.
+    Tail,
+    /// Fixed by the first change. It stays while chords come and go that the
+    /// make-up gain cannot bring all the way, so the wall neither creeps nor
+    /// stays down after a quiet one.
+    Fixed(f32),
+}
+
 /// Where a chord change is heading, with its speed (progress per sample).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Pace {
@@ -629,8 +633,13 @@ struct Melt {
     open: Ramp,
     /// The new tank has been audible.
     heard: bool,
-    /// Loudness of the wall, which the new chord is brought to.
+    /// Loudness of the wall as the old chord left it.
     wall: f32,
+    /// Loudness the new chord is brought to, and how far the wall has moved
+    /// there, `0..=1` (with the fade, but never in less than `SETTLE_MS`).
+    target: f32,
+    rise: f32,
+    rise_step: f32,
     /// Started by a re-catch, which takes a chord however quiet.
     recatch: bool,
 }
@@ -647,6 +656,9 @@ impl Melt {
             open,
             heard: false,
             wall: 0.0,
+            target: 0.0,
+            rise: 0.0,
+            rise_step: 0.0,
             recatch: cue.recatch,
         }
     }
@@ -662,6 +674,7 @@ impl Melt {
     /// Goes to the end within `len` samples.
     fn hurry(&mut self, len: u32) {
         self.pace = Pace::Hurry((1.0 - self.pos) / len as f32);
+        self.rise_step = (1.0 - self.rise) / len as f32;
         self.settle(len);
         if let Some(s) = &mut self.settle {
             s.step = s.step.max((1.0 - s.pos) / len as f32);
@@ -680,7 +693,18 @@ impl Melt {
 
     /// One sample further. Returns whether the change is over.
     #[inline]
-    fn advance(&mut self, melt_step: f32) -> bool {
+    fn advance(&mut self, melt_step: f32, settle_len: u32) -> bool {
+        if self.pace == Pace::Melt && self.rise < 1.0 {
+            // 100 ms per dB, up to the reach of the make-up gain.
+            let far = if self.wall > 0.0 && self.target > 0.0 {
+                10.0 * (self.target / self.wall).log10().abs()
+            } else {
+                0.0
+            };
+            let len = settle_len as f32 * (far / 3.0).clamp(1.0, 3.0);
+            self.rise_step = melt_step.min(1.0 / len);
+        }
+        self.rise = (self.rise + self.rise_step).min(1.0);
         self.pos = match self.pace {
             Pace::Melt => self.pos + melt_step,
             Pace::Hurry(step) => self.pos + step,
@@ -697,13 +721,23 @@ impl Melt {
         if self.is_dropping() {
             self.pos <= 0.0
         } else {
-            settled && self.pos >= 1.0
+            settled && self.pos >= 1.0 && self.rise >= 1.0
         }
     }
 
-    /// Output gains `(old, new)`, from the loudness of the new tank. The
-    /// powers add up to the wall's: the new chord has the share `r * fade^2`
-    /// and the old one keeps the rest.
+    /// Loudness of the wall at this point of the change.
+    #[inline]
+    fn level(&self) -> f32 {
+        if self.wall <= 0.0 || self.target <= 0.0 || self.rise >= 1.0 {
+            self.target
+        } else {
+            self.wall * (self.target / self.wall).powf(self.rise)
+        }
+    }
+
+    /// Output gains `(old, new)`, from the loudness of the new tank. The new
+    /// chord has the share `r * fade^2` of the wall's power and the old one
+    /// keeps the rest.
     #[inline]
     fn gains(&self, new: f32) -> (f32, f32) {
         let mut r = share(self.wall, new);
@@ -725,7 +759,7 @@ impl Melt {
         let left = (1.0 - r * fade * fade).max(0.0);
         let round = LEAVE_ROUND;
         let old = ((left + round * round).sqrt() - round) / ((1.0 + round * round).sqrt() - round);
-        (old, fade * make_up(r * self.wall, new))
+        (old, fade * make_up(r * self.level(), new))
     }
 }
 
@@ -743,7 +777,7 @@ fn roles(tanks: &mut [Tank; 2], held: usize) -> [&mut Tank; 2] {
 /// Whether a capture caught a chord that may replace the wall.
 #[inline]
 fn is_chord(m: &Melt, new: &Tank) -> bool {
-    m.heard && (m.recatch || new.loudness.mean >= STRAY_CAPTURE * m.wall)
+    m.heard && (m.recatch || new.loudness.mean >= STRAY_CAPTURE * m.target)
 }
 
 /// How much of the wall's power the new chord can replace by itself: about
@@ -800,6 +834,7 @@ pub struct LushReverb {
     held: usize,
     spare: Spare,
     queued: Option<Cue>,
+    reference: Reference,
     diffusers: [[Allpass; 4]; 2],
     lfo_inc: [f32; N],
     max_depth: f32,
@@ -870,6 +905,7 @@ impl LushReverb {
             held: 0,
             spare: Spare::Asleep,
             queued: None,
+            reference: Reference::Wall,
             diffusers: Default::default(),
             lfo_inc: [0.0; N],
             max_depth: 0.0,
@@ -1013,7 +1049,7 @@ impl LushReverb {
     pub fn reset(&mut self) {
         if let Spare::Melt(m) = self.spare {
             if self.tanks[1 - self.held].is_locked() {
-                self.swap_tanks(m.wall);
+                self.swap_tanks(m.target);
             }
         }
         self.tanks[1 - self.held].vacate();
@@ -1070,6 +1106,7 @@ impl LushReverb {
         self.armed = true;
         self.arm_count = 0;
         self.first = None;
+        self.reference = Reference::Wall;
     }
 
     /// Locks the held tank.
@@ -1112,16 +1149,18 @@ impl LushReverb {
 
     /// Freeze goes on.
     fn freeze(&mut self) {
-        // Within the few ms a change needs to end after Freeze went off, the
-        // chord it ends on.
-        if let Spare::Melt(m) = &self.spare {
-            if m.is_dropping() {
-                self.lock();
-            } else {
+        match &self.spare {
+            // Within the few ms a change needs to end after Freeze went off:
+            // it goes on as if nothing happened.
+            Spare::Melt(m) if !m.is_dropping() => {
                 self.room_quiet = false;
                 self.tanks[1 - self.held].lock(self.freeze_len);
+                return;
             }
-        } else if self.tanks[self.held].level > AUDIBLE_TANK {
+            _ => {}
+        }
+        if self.tanks[self.held].level > AUDIBLE_TANK {
+            self.reference = Reference::Tail;
             self.lock();
         } else {
             self.arm();
@@ -1232,12 +1271,11 @@ impl LushReverb {
     }
 
     /// The new chord's tank takes the held role, at its make-up gain.
-    fn swap_tanks(&mut self, wall: f32) {
+    fn swap_tanks(&mut self, target: f32) {
         let new = &mut self.tanks[1 - self.held];
-        let gain = make_up(wall, new.loudness.mean);
-        new.gain.snap(gain);
-        new.matched = new.loudness.mean * gain * gain;
+        new.gain.snap(make_up(target, new.loudness.mean));
         self.held = 1 - self.held;
+        self.reference = Reference::Fixed(target);
     }
 
     /// Watches a capture and moves a chord change on by one sample.
@@ -1258,6 +1296,13 @@ impl LushReverb {
         if held.level > TANK_EMPTY {
             m.wall = held.wall_loudness();
         }
+        if !m.is_dropping() {
+            m.target = match self.reference {
+                Reference::Wall => m.wall,
+                Reference::Tail => m.wall.max(spare.loudness.mean),
+                Reference::Fixed(loudness) => loudness,
+            };
+        }
         if m.settle.is_none() && !m.is_dropping() {
             m.heard |= spare.level > AUDIBLE_TANK;
             if m.watch.is_over(self.capture_min) || m.watch.age >= self.capture_len {
@@ -1275,17 +1320,16 @@ impl LushReverb {
                 }
             }
         }
-        if !m.advance(self.melt_step) {
+        if !m.advance(self.melt_step, self.settle_len) {
             return;
         }
-        let (done, wall) = (!m.is_dropping(), m.wall);
+        let (done, target) = (!m.is_dropping(), m.target);
         self.spare = Spare::Asleep;
         if done {
-            self.swap_tanks(wall);
+            self.swap_tanks(target);
             if !self.freeze_param {
                 let len = self.settle_len;
                 self.tanks[self.held].gain.set_target(1.0, len);
-                self.tanks[self.held].matched = 0.0;
             }
         }
         self.tanks[1 - self.held].vacate();
