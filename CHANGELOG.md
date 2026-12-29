@@ -8,6 +8,7 @@ All notable changes to Fraility Synth and Fraility FX. The format follows [Keep 
 
 - Follow, a switch next to Freeze. While a chord is frozen, the next chord you play melts into the wall and replaces it, so you can play a whole progression as one endless wall. On the FX, a clear new hit in your input does it. While Follow is on, Play Over has no effect. While Freeze and Follow are both on, the synth cuts long releases short.
 - Melt sets how long that change takes, from 50 ms to 10 s.
+- Your own presets: save what you hear under a name, load it and delete it, in a YOURS column of the preset menu. Both plugins see the same list. A preset of yours puts Follow and Melt back too; the FX keeps its Input Gain, Dry/Wet and Sidechain.
 - Loading a factory preset leaves Follow and Melt as you set them, and Mutate never switches Follow.
 
 ### Changed

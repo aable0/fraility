@@ -43,7 +43,7 @@ The sound runs through eight stages, left to right in the window.
 | Chop Sequencer | 16 steps that can cut, stutter, swell, reverse, tape-stop or smear. With Glide and the slow rates it turns into gentle motion. |
 | Mix Pocket | Clears room in the middle for your other tracks, sets the width, and limits the output so it can't clip. |
 
-There are 18 presets (drones, walls and glitches) and an A/B switch. Mutate changes the sound by a little or a lot, depending on Amount. You can lock the sections you want to keep, and Undo takes you back.
+There are 18 presets (drones, walls and glitches) and an A/B switch. Mutate changes the sound by a little or a lot, depending on Amount. You can lock the sections you want to keep, and Undo takes you back. You can also save your own presets from the preset menu. They are kept in `~/.local/share/fraility/presets` on Linux and `%APPDATA%\Fraility\Presets` on Windows.
 
 ## Good to know
 
