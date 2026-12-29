@@ -10,6 +10,7 @@
 
 use fraility_common::formatters as fmt;
 use fraility_common::{gui, host_transport, FeedWriter, UiFeed, WallParams, PROCESS_STATUS};
+use fraility_dsp::follow::{ChordCues, CueSource};
 use fraility_dsp::synth::{
     DropSource, NoiseMode, OscParams, SynthParams, SynthSource, Waveform, ATTACK_RANGE_MS,
     DECAY_RANGE_MS, DETUNE_RANGE_CENTS, MAX_UNISON, OCTAVE_RANGE, RELEASE_RANGE_MS,
@@ -460,6 +461,9 @@ impl Plugin for FrailitySynth {
                 // The sub skips the wall and follows the step level.
                 sub: Some(self.source.sub_bus(end - start)),
                 sidechain: None,
+                // Not wired yet; never the onset detector of the FX.
+                cues: CueSource::Notes(ChordCues::NONE),
+                recatch: false,
             };
             // The mod wheel adds Grain and Blur (nothing at rest).
             let mut params = engine_params;

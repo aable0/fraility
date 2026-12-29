@@ -403,6 +403,7 @@ fn render(clip: &Clip, beds: bool) -> (Vec<f32>, Vec<f32>) {
                 .extra
                 .kick
                 .then(|| (&kick_track[pos..pos + len], &kick_track[pos..pos + len])),
+            ..BlockInputs::default()
         };
         let beats = pos as f64 * BPM / 60.0 / f64::from(SR);
         engine.process_block_with(

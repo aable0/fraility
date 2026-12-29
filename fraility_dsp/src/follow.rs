@@ -44,10 +44,31 @@ impl ChordCues {
         self.at.iter().take(self.len).copied()
     }
 
+    /// The cues within `len` samples from `start` on, as offsets from there.
+    pub fn within(&self, start: usize, len: usize) -> Self {
+        let mut cues = Self::NONE;
+        for at in self.iter() {
+            if (start..start.saturating_add(len)).contains(&at) {
+                cues.push(at - start);
+            }
+        }
+        cues
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+}
+
+/// Where the chord cues of a block come from.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum CueSource {
+    /// Hits in the engine's input (FX).
+    #[default]
+    Detect,
+    /// Note-ons, as offsets into the block (synth).
+    Notes(ChordCues),
 }
 
 /// Turns note-ons into cues: one per chord, however it is strummed.

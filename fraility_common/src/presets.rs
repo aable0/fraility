@@ -13,6 +13,7 @@
 
 use crate::ab::ParamStore;
 use crate::wall::WallParams;
+use fraility_dsp::follow::{ChordCues, CueSource};
 use fraility_dsp::presets::{
     BREATHING, BROKEN_TAPE, DROP_SWAP, FULL_WALL, GATE, GLITCH_FILL, PULSE, SMEAR_DRIFT,
     STUTTER_FILL, TIDE,
@@ -587,6 +588,8 @@ pub fn render(v: &Voicing, seconds: f32, chord_s: f32, sample_rate: f32) -> (Vec
             notes: HeldNotes::from_notes(synth.sounding_notes(), v.synth.osc1.octave),
             sub: Some(synth.sub_bus(len)),
             sidechain: None,
+            cues: CueSource::Notes(ChordCues::NONE),
+            recatch: false,
         };
         let beats = pos as f64 * RENDER_BPM / 60.0 / f64::from(sample_rate);
         engine.process_block_with(

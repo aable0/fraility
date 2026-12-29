@@ -24,8 +24,8 @@ Source -> Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop Sequen
 - `params.rs`: plain parameter structs (`EngineParams` and one struct per stage), enums, the packed `Step`, the 0.1.0 factory patterns (`LEGACY_PATTERNS`).
 - `dirt.rs`: Dirt 1 and Dirt 2: five analog circuits (4x oversampled, loudness-matched), three crush modes, Mix, Stereo Offset.
 - `oversample.rs`: 4x linear-phase half-band oversampler, constant latency `LATENCY` (19 samples).
-- `reverb.rs`: Lush Reverb: 8-line FDN, Sway, rooms below Size 0.4, Shimmer, Freeze, Play Over.
-- `follow.rs`: chord cues for Follow: `CueGate` (note-ons, strums merged) and `OnsetDetector` (attacks in audio, on the whole signal and on the highs). Not wired into the engine yet.
+- `reverb.rs`: Lush Reverb: 8-line FDN, Sway, rooms below Size 0.4, Shimmer, Freeze, Play Over, Follow (its tests are in `reverb/follow_tests.rs`).
+- `follow.rs`: chord cues for Follow: `CueGate` (note-ons, strums merged) and `OnsetDetector` (attacks in audio, on the whole signal and on the highs).
 - `texture/`: Texture stage. `mod.rs` wiring and drift, `grain.rs` grain cloud, `tape.rs` wow, Age and Blur, `beds.rs` noise beds, `tests.rs`.
 - `sculpt.rs`: Sculpt EQ (low cut, mid boost, high cut).
 - `chop.rs`: Chop Sequencer: sample-exact host-synced clock, gain followers, the ring player (Stutter, Reverse, Tape Stop, Smear).
@@ -58,7 +58,7 @@ Large files (1,500 lines or more): `fraility_dsp/src/synth.rs`, `reverb.rs`, `en
 
 ## Audio thread and GUI
 
-- Once per block, `process()` reads every param with `.value()` into a stack-only `EngineParams` (`WallParams::engine_params()`), reads the host transport, and calls `WallEngine::process_block_with(left, right, &BlockInputs, &EngineParams, &Transport)`. `BlockInputs` carries the drop tap, held notes (Tuned bed), the Sub bus and the sidechain.
+- Once per block, `process()` reads every param with `.value()` into a stack-only `EngineParams` (`WallParams::engine_params()`), reads the host transport, and calls `WallEngine::process_block_with(left, right, &BlockInputs, &EngineParams, &Transport)`. `BlockInputs` carries the drop tap, held notes (Tuned bed), the Sub bus, the sidechain, the chord cues (`CueSource`) and the re-catch request.
 - The params use no nih-plug smoothing. Each stage smooths its own controls.
 - The GUI changes params through nih-plug's `ParamSetter` (host gestures). A/B, Mutate, Undo and presets write through `GuiParamStore`.
 - Patterns are not params: the GUI writes `PatternBank` atomics, the audio thread does 64 relaxed loads per block.
@@ -94,6 +94,12 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - Freeze ramps the tank's feedback to exactly 1 and mutes its input; the frozen loop is lossless. A host `reset()` keeps a fully frozen tank.
 - Freeze on over silence or an inaudible tail is armed: the reverb runs until the tank is audible for a moment, then locks. The editor shows FREEZE, ARMED or FROZEN from `EngineReport`.
 - Play Over sends new input to a second, live tank while frozen. It sleeps when unused.
+- Follow (`ReverbParams::follow`, `melt`; no host params yet) changes the frozen chord at a cue. Cues are note offsets or, by default, hits the engine finds in its input after Input Gain (`OnsetDetector`, which runs only while Follow is on or a re-catch is pending).
+- The two tanks have roles, `held` (the reverb and the wall) and spare (asleep, Play Over's layer, or a chord change). At a cue the spare one is cleared and captures the input. It locks 1.5 s after the cue, or once at least 150 ms have passed and the input has fallen by 30 dB. The first chord of an armed Freeze locks by the same rule while Follow is on.
+- The melt keeps the wall's power: the new chord fades in over the Melt time and the old one leaves only as fast as the new one replaces its power. A make-up gain (at most 9 dB either way) matches the new chord to the wall's loudness, which is handed on from chord to chord and not measured again, so it does not creep. When both are done the roles swap and the old tank is cleared: one tank runs between changes.
+- A cue during a change ends it in 60 ms, then starts the next capture. A capture that was never audible, or is more than 20 dB below the wall, is dropped and the old chord stays. Freeze off keeps the newest audible chord as the live reverb, and the make-up gain returns to 1. A host `reset()` keeps the newest locked tank.
+- While Follow is on, Play Over has no effect. A layer still ringing at a cue fades out in 60 ms before its tank is reused.
+- A re-catch (`BlockInputs::recatch`) is Follow for one cue, whatever its loudness. Freeze off clears it, and so does an armed Freeze locking. It survives a host reset.
 
 ## Tests
 
