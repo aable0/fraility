@@ -2,8 +2,13 @@
 //!
 //! The synth passes its note-ons through a [`CueGate`]; the FX finds hits in
 //! its input with an [`OnsetDetector`]. Neither allocates.
+//!
+//! The detector listens for attacks, so a smooth legato change with none may be
+//! missed.
 
+use crate::biquad::{Biquad, Coeffs};
 use crate::util::{db_to_gain, flush_denormal, ms_to_samples, sanitize, time_coeff};
+use std::f32::consts::FRAC_1_SQRT_2;
 
 /// Notes closer than this to the last cue are a strum and join it.
 pub const STRUM_MS: f32 = 150.0;
@@ -92,7 +97,9 @@ impl CueGate {
 }
 
 // The detector compares a fast envelope (the level now) with a slow one that
-// trails it (the level just before). A hit makes the first jump ahead.
+// trails it (the level just before). A hit makes the first jump ahead. It does
+// so twice: on the whole signal, and on the highs alone, where a new pick
+// attack stands out over a chord that is still ringing.
 /// Fast envelope: quick up, so a cue lands within a few ms of the hit.
 const FAST_ATTACK_MS: f32 = 1.0;
 /// Long enough not to follow the cycles of a low note.
@@ -103,78 +110,130 @@ const SLOW_ATTACK_MS: f32 = 40.0;
 const SLOW_RELEASE_MS: f32 = 60.0;
 /// Fast over slow that counts as a hit (6 dB), above what tremolo reaches.
 const ONSET_RATIO: f32 = 2.0;
-/// The detector listens again once fast is back within this ratio of slow.
+/// A band listens again once its fast is back within this ratio of its slow.
 const REARM_RATIO: f32 = 1.2;
 /// Quieter than this is noise floor, never a chord.
 const FLOOR_DB: f32 = -50.0;
+/// Cutoff of the high band (24 dB per octave): above the body of guitar and
+/// piano notes.
+const HIGH_HZ: f32 = 2500.0;
+/// The high band's floor; less of a signal lives up there.
+const HIGH_FLOOR_DB: f32 = -50.0;
 /// Closest two cues can be.
 const SPACING_MS: f32 = 250.0;
 /// Input clamp, so a wild sample cannot park the envelopes up high.
 const INPUT_LIMIT: f32 = 64.0;
 
-/// Finds new hits in a stereo signal.
+/// The envelope time constants, as one-pole coefficients.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct OnsetDetector {
+struct Times {
     fast_attack: f32,
     fast_release: f32,
     slow_attack: f32,
     slow_release: f32,
+}
+
+/// The envelope pair of one band.
+#[derive(Debug, Clone, Copy, Default)]
+struct Band {
     floor: f32,
-    spacing: u32,
     fast: f32,
     slow: f32,
     armed: bool,
+}
+
+impl Band {
+    fn reset(&mut self) {
+        self.fast = 0.0;
+        self.slow = 0.0;
+        self.armed = true;
+    }
+
+    /// Takes one rectified sample; true while the band is jumping.
+    #[inline]
+    fn jumps(&mut self, x: f32, t: &Times) -> bool {
+        let fast = if x > self.fast {
+            t.fast_attack
+        } else {
+            t.fast_release
+        };
+        self.fast = flush_denormal(x + fast * (self.fast - x));
+        let slow = if self.fast > self.slow {
+            t.slow_attack
+        } else {
+            t.slow_release
+        };
+        self.slow = flush_denormal(self.fast + slow * (self.slow - self.fast));
+        self.armed |= self.fast < self.slow * REARM_RATIO;
+        self.armed && self.fast > self.floor && self.fast > self.slow * ONSET_RATIO
+    }
+}
+
+/// Two highpasses in a row, so the body of a ringing chord stays out.
+#[inline]
+fn steep(filters: &mut [Biquad; 2], x: f32) -> f32 {
+    let [first, second] = filters;
+    second.process(first.process(x))
+}
+
+/// Finds new hits in a stereo signal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnsetDetector {
+    times: Times,
+    full: Band,
+    high: Band,
+    /// Left and right of the high band.
+    highpass: [[Biquad; 2]; 2],
+    spacing: u32,
     /// Samples left before another cue is allowed.
     hold: u32,
 }
 
 impl OnsetDetector {
     pub fn initialize(&mut self, sample_rate: f32) {
-        self.fast_attack = time_coeff(FAST_ATTACK_MS, sample_rate);
-        self.fast_release = time_coeff(FAST_RELEASE_MS, sample_rate);
-        self.slow_attack = time_coeff(SLOW_ATTACK_MS, sample_rate);
-        self.slow_release = time_coeff(SLOW_RELEASE_MS, sample_rate);
-        self.floor = db_to_gain(FLOOR_DB);
+        self.times = Times {
+            fast_attack: time_coeff(FAST_ATTACK_MS, sample_rate),
+            fast_release: time_coeff(FAST_RELEASE_MS, sample_rate),
+            slow_attack: time_coeff(SLOW_ATTACK_MS, sample_rate),
+            slow_release: time_coeff(SLOW_RELEASE_MS, sample_rate),
+        };
+        self.full.floor = db_to_gain(FLOOR_DB);
+        self.high.floor = db_to_gain(HIGH_FLOOR_DB);
+        let coeffs = Coeffs::highpass(HIGH_HZ, FRAC_1_SQRT_2, sample_rate);
+        for filter in self.highpass.iter_mut().flatten() {
+            filter.coeffs = coeffs;
+        }
         self.spacing = ms_to_samples(SPACING_MS, sample_rate);
         self.reset();
     }
 
     pub fn reset(&mut self) {
-        self.fast = 0.0;
-        self.slow = 0.0;
-        self.armed = true;
+        self.full.reset();
+        self.high.reset();
+        for filter in self.highpass.iter_mut().flatten() {
+            filter.reset();
+        }
         self.hold = 0;
     }
 
     /// Runs over one block and returns where in it new chords start.
     pub fn process(&mut self, left: &[f32], right: &[f32]) -> ChordCues {
         let mut cues = ChordCues::NONE;
+        let [high_left, high_right] = &mut self.highpass;
         for (at, (&l, &r)) in left.iter().zip(right).enumerate() {
-            let x = sanitize(l, INPUT_LIMIT)
-                .abs()
-                .max(sanitize(r, INPUT_LIMIT).abs());
-            let fast = if x > self.fast {
-                self.fast_attack
-            } else {
-                self.fast_release
-            };
-            self.fast = flush_denormal(x + fast * (self.fast - x));
-            let slow = if self.fast > self.slow {
-                self.slow_attack
-            } else {
-                self.slow_release
-            };
-            self.slow = flush_denormal(self.fast + slow * (self.slow - self.fast));
+            let l = sanitize(l, INPUT_LIMIT);
+            let r = sanitize(r, INPUT_LIMIT);
+            let high = steep(high_left, l).abs().max(steep(high_right, r).abs());
+            // Both bands run on every sample, whichever of them jumps.
+            let full_jumps = self.full.jumps(l.abs().max(r.abs()), &self.times);
+            let high_jumps = self.high.jumps(high, &self.times);
 
             self.hold = self.hold.saturating_sub(1);
-            self.armed |= self.fast < self.slow * REARM_RATIO;
-            if self.armed
-                && self.hold == 0
-                && self.fast > self.floor
-                && self.fast > self.slow * ONSET_RATIO
-            {
+            if self.hold == 0 && (full_jumps || high_jumps) {
                 cues.push(at);
-                self.armed = false;
+                // One hit, one cue: neither band may answer it again.
+                self.full.armed = false;
+                self.high.armed = false;
                 self.hold = self.spacing;
             }
         }
@@ -224,6 +283,115 @@ mod tests {
             }
         }
         out
+    }
+
+    const STRUMS: usize = 6;
+
+    fn strum_start(i: usize) -> usize {
+        samples(100.0 + 1000.0 * i as f32)
+    }
+
+    /// Guitar-like strums 1 s apart, every other one 6 dB down: four notes
+    /// spread over `spread_ms`, each with `pick` noise at its start, upper
+    /// harmonics that die fast and a body (time constant 2 s) that rings into
+    /// the next.
+    fn strums(spread_ms: f32, pick: f32) -> Vec<f32> {
+        const CHORDS: [[f32; 4]; 2] = [
+            [110.0, 164.81, 220.0, 277.18],
+            [98.0, 146.83, 196.0, 246.94],
+        ];
+        let mut out = vec![0.0; strum_start(STRUMS)];
+        let mut noise = Noise::new(11);
+        for i in 0..STRUMS {
+            let level = if i % 2 == 0 { 0.08 } else { 0.04 };
+            for (n, f) in CHORDS[i % 2].into_iter().enumerate() {
+                let start = strum_start(i) + samples(spread_ms * n as f32 / 3.0);
+                let mut last = 0.0;
+                for (j, x) in out[start..].iter_mut().enumerate() {
+                    let t = j as f32 / SR;
+                    let body = (-t / 2.0).exp();
+                    let (upper, top) = ((-t / 0.2).exp(), (-t / 0.1).exp());
+                    let mut note = 0.0;
+                    for k in 1..=20 {
+                        let decay = match k {
+                            1..=4 => body,
+                            5..=8 => upper,
+                            _ => top,
+                        };
+                        note += decay * (TAU * f * k as f32 * t).sin() / k as f32;
+                    }
+                    if t < 0.02 {
+                        let white = noise.next();
+                        note += pick * (white - last) * (-t / 0.004).exp();
+                        last = white;
+                    }
+                    *x += level * note;
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_one_cue_per_strum(signal: &[f32]) {
+        let found = cues(signal);
+        assert_eq!(found.len(), STRUMS, "{found:?}");
+        for (i, at) in found.into_iter().enumerate() {
+            let start = strum_start(i);
+            assert!(
+                (start..=start + samples(15.0)).contains(&at),
+                "cue at {at}, strum at {start}"
+            );
+        }
+    }
+
+    /// Naive saws, two per note slightly detuned, with 5 Hz vibrato of
+    /// `depth` (fraction of the pitch).
+    fn saw_chord(n: usize, detune: f32, depth: f32) -> Vec<f32> {
+        let mut out = vec![0.0; n];
+        for f in [130.81, 164.81, 196.0, 246.94] {
+            for f in [f, f * (1.0 + detune)] {
+                let mut phase = 0.0_f32;
+                for (i, x) in out.iter_mut().enumerate() {
+                    let lfo = (TAU * 5.0 * i as f32 / SR).sin();
+                    phase = (phase + f * (1.0 + depth * lfo) / SR).fract();
+                    *x += 0.08 * (2.0 * phase - 1.0);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn strums_over_a_long_ringing_tail_each_cue_once() {
+        assert_one_cue_per_strum(&strums(0.0, 1.0));
+    }
+
+    #[test]
+    fn a_spread_strum_is_one_cue() {
+        assert_one_cue_per_strum(&strums(40.0, 1.0));
+    }
+
+    /// The upper harmonics alone give a soft attack away, so the ringing body
+    /// must stay out of the high band.
+    #[test]
+    fn a_strum_without_pick_noise_still_cues() {
+        assert_one_cue_per_strum(&strums(40.0, 0.0));
+    }
+
+    #[test]
+    fn bright_steady_material_does_not_cue() {
+        let n = samples(5000.0);
+        for (name, signal) in [
+            ("detuned saws", saw_chord(n, 0.004, 0.0)),
+            ("wider detune", saw_chord(n, 0.012, 0.0)),
+            ("vibrato", saw_chord(n, 0.0, 0.01)),
+            ("deep vibrato", saw_chord(n, 0.004, 0.03)),
+            ("hiss", Noise::new(5).block(n, 0.05)),
+            ("faint hiss", Noise::new(9).block(n, 0.006)),
+        ] {
+            let found = cues(&signal);
+            assert!(found.len() <= 1, "{name}: {found:?}");
+        }
     }
 
     #[test]
@@ -344,6 +512,12 @@ mod tests {
         let signal = plucks();
         let reference = cues(&signal);
         assert_eq!(reference.len(), 4);
+        let long = strums(40.0, 1.0);
+        let long_reference = cues(&long);
+        for block in [1, 64, 4096] {
+            let found = detect(&mut detector(), &long, &long, block);
+            assert_eq!(found, long_reference, "strums, block {block}");
+        }
         for block in [1, 64, 4096, signal.len()] {
             let found = detect(&mut detector(), &signal, &signal, block);
             assert_eq!(found, reference, "block {block}");
