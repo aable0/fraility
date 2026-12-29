@@ -1738,3 +1738,31 @@ fn a_value_that_changes_nothing_does_not_hold_a_save_back() {
     toggle_menu(&mut rig, &mut h);
     assert!(saves(&mut rig, &mut h));
 }
+
+#[test]
+fn the_replace_question_keeps_its_tag_with_a_long_name() {
+    let name = "Very long preset name, saved by the synth".to_owned() + " once";
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    put(&rig, &name, PluginKind::Synth, &preset_with(&rig, &[]));
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "PRESET NAME");
+    h.type_text(&name, rig.ui());
+    press(&mut rig, &mut h, "SAVE");
+    let text = painted(&mut rig, &mut h);
+    let question = text
+        .iter()
+        .find(|t| t.starts_with("REPLACE \u{201c}"))
+        .expect("question");
+    assert!(question.ends_with("\u{201d} (SYNTH)?"), "{question}");
+    assert!(question.contains('\u{2026}'), "the name is shortened");
+}
+
+#[test]
+fn a_pasted_line_break_becomes_a_space() {
+    let (mut rig, mut h) = open_menu(&[]);
+    press(&mut rig, &mut h, "PRESET NAME");
+    h.paste("Night\nPad\t2\r\n", rig.ui());
+    press(&mut rig, &mut h, "SAVE");
+    assert_eq!(saved_names(&rig), ["Night Pad 2"]);
+}

@@ -205,6 +205,12 @@ impl Harness {
         self.frame(&mut ui);
     }
 
+    /// Pastes `text` into the focused field.
+    pub fn paste(&mut self, text: &str, mut ui: impl FnMut(&Context)) {
+        self.events.push(Event::Paste(text.to_owned()));
+        self.frame(&mut ui);
+    }
+
     /// A primary click (press and release on consecutive frames).
     pub fn click(&mut self, pos: Pos2, mut ui: impl FnMut(&Context)) {
         self.move_to(pos);

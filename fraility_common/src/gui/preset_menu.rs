@@ -498,8 +498,19 @@ fn save_row(
                 .find(|e| e.kind != spec.kind && e.name.to_lowercase() == name.to_lowercase())
         });
         let other = other.map_or(String::new(), |e| format!(" ({})", tag(e.kind)));
-        let question = format!("REPLACE \u{201c}{name}\u{201d}{other}?");
-        text(ui, &question, width - 2.0 * (button.x + 6.0));
+        // Too long a question loses some of the name, never its end.
+        let room = width - 2.0 * (button.x + 6.0);
+        let ask = |name: &str| format!("REPLACE \u{201c}{name}\u{201d}{other}?");
+        let around = ui
+            .painter()
+            .layout_no_wrap(ask(""), mono(theme::TEXT_BODY), AMBER);
+        let short = elide(
+            ui,
+            &name,
+            mono(theme::TEXT_BODY),
+            room - around.size().x - 2.0,
+        );
+        text(ui, &ask(&short), room);
         if flat_button(ui, button, "REPLACE", MAGENTA, false).clicked() {
             save = Some((name, true));
         }
@@ -539,6 +550,10 @@ fn name_edit(ui: &mut Ui, menu: &mut PresetMenu, width: f32) -> (bool, String) {
         .text_color(AMBER)
         .show(ui);
     mark(ui, "PRESET NAME", out.response.rect);
+    // A paste can bring line breaks, which a name cannot hold.
+    if menu.name.contains(char::is_control) {
+        menu.name = menu.name.replace(char::is_control, " ");
+    }
     menu.select |= out.response.gained_focus();
     if menu.select {
         // Typing replaces the offered name. Until the click is over, egui
