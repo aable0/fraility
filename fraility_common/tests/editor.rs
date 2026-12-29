@@ -2,17 +2,19 @@
 //! fits, every param is reachable with a tooltip, and knobs, the
 //! sequencer, A/B, Mutate, Undo and the preset menus do what they say.
 
-use fraility_common::ab::AbSlot;
+use fraility_common::ab::{AbSlot, Snapshot, SNAPSHOT_VERSION};
+use fraility_common::gui::editor::Menu;
 use fraility_common::gui::scale::{fit, SCALES};
-use fraility_common::gui::testing::{vertical_path, Gesture, Harness, RecordingContext};
+use fraility_common::gui::testing::{vertical_path, Gesture, Harness, RecordingContext, TempDir};
 use fraility_common::gui::widgets::{reached, record_reach, Reach};
 use fraility_common::gui::{self, EditorLayout, EditorSpec, EditorState, EngineStatus, UiScale};
 use fraility_common::presets::Voicing;
+use fraility_common::user_presets::{Library, PluginKind};
 use fraility_common::{FeedWriter, UiFeed, WallParams};
-use fraility_dsp::{EngineReport, PatternSlot, StepMode, STEPS};
+use fraility_dsp::{EngineReport, PatternSlot, Step, StepMode, STEPS};
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
-use nih_plug_egui::egui::{pos2, vec2, Context, Key, PointerButton, Pos2, Rect};
+use nih_plug_egui::egui::{pos2, vec2, Context, Key, PointerButton, Pos2, Rect, Shape};
 use std::sync::Arc;
 
 #[derive(Params)]
@@ -22,12 +24,15 @@ struct TestParams {
 }
 
 struct Rig {
-    params: TestParams,
+    /// Boxed: the editor keeps param pointers, so they must not move.
+    params: Box<TestParams>,
     feed: Arc<UiFeed>,
     status: EngineStatus,
     scale: UiScale,
     recorder: RecordingContext,
     state: EditorState,
+    /// The preset folder of this rig's own.
+    dir: TempDir,
     source_w: f32,
     /// Makes the source panel deliberately too tall (overflow self-check).
     oversized_source: bool,
@@ -37,15 +42,18 @@ struct Rig {
 
 impl Rig {
     fn new(source_w: f32) -> Self {
+        let dir = TempDir::create();
+        let state = EditorState::with_preset_dir(Some(dir.0.clone()));
         Self {
-            params: TestParams {
+            params: Box::new(TestParams {
                 wall: WallParams::default(),
-            },
+            }),
             feed: UiFeed::new(),
             status: EngineStatus::default(),
             scale: UiScale::default(),
             recorder: RecordingContext::default(),
-            state: EditorState::default(),
+            state,
+            dir,
             source_w,
             oversized_source: false,
             host_loads: false,
@@ -77,21 +85,29 @@ impl Rig {
             source_w,
             oversized_source,
             host_loads,
+            dir: _,
         } = self;
         move |ctx| {
             let setter = ParamSetter::new(&*recorder);
             let extra = |_: &Voicing| Vec::new();
+            let scratch = || -> Box<dyn Params> {
+                Box::new(TestParams {
+                    wall: WallParams::default(),
+                })
+            };
             let spec = EditorSpec {
                 title: "FRAILITY TEST",
                 source_title: "SOURCE",
                 source_width: *source_w,
-                params: &*params,
+                params: &**params,
                 wall: &params.wall,
                 feed,
                 status,
                 scale,
                 sidechain: None,
                 preset_extra: &extra,
+                kind: PluginKind::Fx,
+                scratch: &scratch,
             };
             gui::draw(
                 ctx,
@@ -516,7 +532,7 @@ fn ab_mutate_undo_and_presets() {
     h.click(item, &mut ui);
     drop(ui);
     assert!(!rig.recorder.take().is_empty(), "the preset writes params");
-    assert_eq!(rig.state.preset, Some("Stutter Gate"));
+    assert_eq!(rig.state.preset.as_deref(), Some("Stutter Gate"));
     assert_eq!(rig.state.menu, None);
     assert_eq!(rig.state.history.len(), 4);
 
@@ -619,7 +635,7 @@ fn a_forced_smaller_window_still_takes_input_where_it_is_drawn() {
     let mut ui = rig.ui();
     h.click(item, &mut ui);
     drop(ui);
-    assert_eq!(rig.state.preset, Some("Porch Light"));
+    assert_eq!(rig.state.preset.as_deref(), Some("Porch Light"));
     assert_eq!(rig.state.menu, None);
 }
 
@@ -643,7 +659,7 @@ fn undo_stays_in_its_ab_slot() {
     drop(ui);
     let mutated = rig.params.wall.patterns.bits();
     assert_ne!(mutated, before);
-    rig.state.preset = Some("Porch Light");
+    rig.state.preset = Some("Porch Light".into());
 
     let mut ui = rig.ui();
     h.click(b_cell, &mut ui);
@@ -1085,4 +1101,708 @@ fn a_mutate_that_only_moves_steps_tells_the_host() {
     let before = rig.params.wall.patterns.bits();
     click_nudges_once(&mut rig, &mut h, mutate, "mutate");
     assert_ne!(rig.params.wall.patterns.bits(), before);
+}
+
+// ---------------------------------------------------------------------------
+// The user's own presets
+
+/// Every text painted in one frame.
+fn painted(rig: &mut Rig, h: &mut Harness) -> Vec<String> {
+    painted_at(rig, h)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// The same, with where each one is.
+fn painted_at(rig: &mut Rig, h: &mut Harness) -> Vec<(String, Rect)> {
+    fn walk(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let output = h.frame(rig.ui());
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn says(rig: &mut Rig, h: &mut Harness, part: &str) -> bool {
+    painted(rig, h).iter().any(|t| t.contains(part))
+}
+
+/// What is on screen now, forgetting earlier frames.
+fn now(rig: &mut Rig, h: &mut Harness) -> Reach {
+    record_reach(&h.ctx);
+    rig.reach(h)
+}
+
+fn shows(rig: &mut Rig, h: &mut Harness, label: &str) -> bool {
+    now(rig, h).button(label).is_some()
+}
+
+fn press(rig: &mut Rig, h: &mut Harness, label: &str) {
+    h.press(label, rig.ui());
+}
+
+/// Clicks the preset menu button, whatever preset it names.
+fn toggle_menu(rig: &mut Rig, h: &mut Harness) {
+    let reach = now(rig, h);
+    let layout = EditorLayout::new(rig.source_w);
+    let row = layout.controls()[0];
+    let (_, button) = reach
+        .buttons
+        .iter()
+        .find(|(l, r)| l.ends_with('▾') && row.contains(r.center()))
+        .expect("preset menu button");
+    h.click(button.center(), rig.ui());
+}
+
+fn focused(h: &Harness) -> bool {
+    h.ctx.memory(|m| m.focused()).is_some()
+}
+
+fn library(rig: &Rig) -> Library {
+    Library::open(rig.dir.0.clone())
+}
+
+fn saved_names(rig: &Rig) -> Vec<String> {
+    library(rig).list().iter().map(|e| e.name.clone()).collect()
+}
+
+fn saved(rig: &Rig, name: &str) -> Snapshot {
+    let lib = library(rig);
+    let entry = lib.list().iter().find(|e| e.name == name).expect(name);
+    let scratch = WallParams::default();
+    lib.load(entry, &scratch).expect("loads").snapshot
+}
+
+/// A current snapshot with the live values, except `params`, and one painted
+/// step.
+fn preset_with(rig: &Rig, params: &[(&str, f32)]) -> Snapshot {
+    let mut steps = rig.params.wall.patterns.bits();
+    steps[0][3] = Step::at(StepMode::Stutter, 40).pack();
+    Snapshot {
+        version: SNAPSHOT_VERSION,
+        params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+        steps,
+    }
+}
+
+fn put(rig: &Rig, name: &str, kind: PluginKind, snapshot: &Snapshot) {
+    library(rig).save(name, kind, snapshot, false).expect(name);
+}
+
+fn put_plain(rig: &Rig, names: &[&str]) {
+    for name in names {
+        put(rig, name, PluginKind::Fx, &preset_with(rig, &[]));
+    }
+}
+
+/// Long enough that the next click is not part of a double click.
+fn pause(rig: &mut Rig, h: &mut Harness) {
+    for _ in 0..30 {
+        h.frame(rig.ui());
+    }
+}
+
+/// Blocks of audio, after which the host has applied what was written.
+fn run_audio(rig: &Rig) {
+    let mut feed = FeedWriter::new(rig.feed.clone());
+    feed.initialize(48_000.0);
+    for _ in 0..2 {
+        feed.push(&[0.0; 64], &[0.0; 64], &EngineReport::default());
+    }
+}
+
+fn press_delete(rig: &mut Rig, h: &mut Harness, name: &str) {
+    pause(rig, h);
+    press(rig, h, &format!("DELETE {name}"));
+}
+
+fn open_menu(names: &[&str]) -> (Rig, Harness) {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    put_plain(&rig, names);
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    (rig, h)
+}
+
+#[test]
+fn a_preset_saved_under_a_typed_name_is_listed() {
+    let (mut rig, mut h) = open_menu(&[]);
+    assert!(says(&mut rig, &mut h, "NOTHING SAVED YET"));
+    assert!(!focused(&h), "opening the menu takes no keys");
+    press(&mut rig, &mut h, "PRESET NAME");
+    assert!(focused(&h));
+    // The prefilled name is selected, so typing replaces it.
+    h.type_text("Night Pad", rig.ui());
+    press(&mut rig, &mut h, "SAVE");
+    assert!(shows(&mut rig, &mut h, "YOURS Night Pad"));
+    assert_eq!(saved_names(&rig), ["Night Pad"]);
+    assert_eq!(rig.state.preset.as_deref(), Some("Night Pad"));
+    assert!(shows(&mut rig, &mut h, "NIGHT PAD ▾"));
+    let snapshot = saved(&rig, "Night Pad");
+    assert_eq!(snapshot.steps, rig.params.wall.patterns.bits());
+    for id in ["rv_follow", "rv_melt", "rv_freeze", "d1_drive"] {
+        assert!(snapshot.params.contains_key(id), "{id}");
+    }
+}
+
+#[test]
+fn saving_needs_no_typing() {
+    let (mut rig, mut h) = open_menu(&[]);
+    press(&mut rig, &mut h, "SAVE");
+    assert_eq!(saved_names(&rig), ["My preset"]);
+    // After loading a preset, its name is offered.
+    press(&mut rig, &mut h, "Porch Light");
+    run_audio(&rig);
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "SAVE");
+    assert_eq!(saved_names(&rig), ["My preset", "Porch Light"]);
+}
+
+#[test]
+fn enter_saves_and_escape_leaves_no_focus() {
+    let (mut rig, mut h) = open_menu(&[]);
+    press(&mut rig, &mut h, "PRESET NAME");
+    h.type_text("Typed", rig.ui());
+    h.key(Key::Enter, rig.ui());
+    assert_eq!(saved_names(&rig), ["Typed"]);
+    assert!(!focused(&h));
+
+    press(&mut rig, &mut h, "PRESET NAME");
+    h.type_text("Not saved", rig.ui());
+    h.key(Key::Escape, rig.ui());
+    assert_eq!(rig.state.menu, None);
+    assert!(!focused(&h));
+    assert_eq!(saved_names(&rig), ["Typed"]);
+}
+
+#[test]
+fn a_click_outside_closes_the_menu_and_drops_the_focus() {
+    let (mut rig, mut h) = open_menu(&[]);
+    press(&mut rig, &mut h, "PRESET NAME");
+    let outside = EditorLayout::new(rig.source_w).chop.center();
+    h.click(outside, rig.ui());
+    assert_eq!(rig.state.menu, None);
+    h.frame(rig.ui());
+    assert!(!focused(&h));
+    // The menu button closes it too.
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "PRESET NAME");
+    toggle_menu(&mut rig, &mut h);
+    h.frame(rig.ui());
+    assert_eq!(rig.state.menu, None);
+    assert!(!focused(&h));
+}
+
+#[test]
+fn saving_over_a_name_asks_first() {
+    let (mut rig, mut h) = open_menu(&["Pad"]);
+    let old = saved(&rig, "Pad");
+    rig.params.wall.patterns.cycle_step(PatternSlot::A, 9);
+    let new = rig.params.wall.patterns.bits();
+    let type_and_save = |rig: &mut Rig, h: &mut Harness| {
+        press(rig, h, "PRESET NAME");
+        h.type_text("pad", rig.ui());
+        press(rig, h, "SAVE");
+    };
+    type_and_save(&mut rig, &mut h);
+    assert!(says(&mut rig, &mut h, "REPLACE \u{201c}pad\u{201d}?"));
+    assert!(!focused(&h));
+    assert_eq!(saved(&rig, "Pad"), old);
+    press(&mut rig, &mut h, "CANCEL");
+    assert!(shows(&mut rig, &mut h, "SAVE"));
+    assert_eq!(saved(&rig, "Pad"), old);
+
+    // Escape drops the question, not the menu.
+    type_and_save(&mut rig, &mut h);
+    h.key(Key::Escape, rig.ui());
+    assert_eq!(rig.state.menu, Some(Menu::Presets));
+    assert!(shows(&mut rig, &mut h, "SAVE"));
+    assert_eq!(saved(&rig, "Pad"), old);
+
+    type_and_save(&mut rig, &mut h);
+    press(&mut rig, &mut h, "REPLACE");
+    assert_eq!(saved_names(&rig), ["pad"]);
+    assert_eq!(saved(&rig, "pad").steps, new);
+    assert!(shows(&mut rig, &mut h, "SAVE"));
+}
+
+#[test]
+fn deleting_needs_a_second_click_on_the_same_preset() {
+    let (mut rig, mut h) = open_menu(&["One", "Two"]);
+    press_delete(&mut rig, &mut h, "One");
+    assert!(says(&mut rig, &mut h, "DELETE?"));
+    assert_eq!(saved_names(&rig), ["One", "Two"]);
+    // Moving to another entry resets it.
+    let two = now(&mut rig, &mut h).button("YOURS Two").expect("two");
+    h.move_to(two.center());
+    h.frame(rig.ui());
+    assert!(!says(&mut rig, &mut h, "DELETE?"));
+    press_delete(&mut rig, &mut h, "One");
+    assert_eq!(saved_names(&rig), ["One", "Two"]);
+    // So does Escape, which keeps the menu open.
+    h.key(Key::Escape, rig.ui());
+    assert_eq!(rig.state.menu, Some(Menu::Presets));
+    press_delete(&mut rig, &mut h, "One");
+    assert_eq!(saved_names(&rig), ["One", "Two"]);
+    // And closing the menu.
+    toggle_menu(&mut rig, &mut h);
+    toggle_menu(&mut rig, &mut h);
+    press_delete(&mut rig, &mut h, "One");
+    assert_eq!(saved_names(&rig), ["One", "Two"]);
+
+    press_delete(&mut rig, &mut h, "One");
+    assert_eq!(saved_names(&rig), ["Two"]);
+    assert!(!shows(&mut rig, &mut h, "YOURS One"));
+    assert_eq!(rig.state.menu, Some(Menu::Presets));
+}
+
+#[test]
+fn loading_your_preset_restores_it_in_one_undo_step() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let values = [
+        ("rv_freeze", 1.0),
+        ("rv_follow", 1.0),
+        ("rv_melt", 0.2),
+        ("d1_drive", 0.8),
+    ];
+    put(&rig, "Mine", PluginKind::Fx, &preset_with(&rig, &values));
+    let before = rig.params.wall.patterns.bits();
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    rig.recorder.take();
+    press(&mut rig, &mut h, "YOURS Mine");
+
+    let log = rig.recorder.take();
+    assert_eq!(sets_of(&log, "Reverb Freeze"), [1.0]);
+    assert_eq!(sets_of(&log, "Reverb Follow"), [1.0]);
+    assert_eq!(sets_of(&log, "Reverb Melt"), [0.2]);
+    assert_eq!(sets_of(&log, "Dirt 1 Drive"), [0.8]);
+    assert_eq!(rig.params.wall.patterns.bits(), saved(&rig, "Mine").steps);
+    assert_eq!(rig.state.menu, None);
+    assert_eq!(rig.state.preset.as_deref(), Some("Mine"));
+    assert_eq!(rig.state.history.len(), 1);
+    assert!(rig.params.wall.take_recatch(), "Freeze is on");
+    assert!(shows(&mut rig, &mut h, "MINE ▾"));
+
+    // The host applies what was written; Undo takes all of it back.
+    let melt_before = rig.params.wall.reverb_melt.value();
+    rig.params.wall.reverb_follow = BoolParam::new("Reverb Follow", true);
+    rig.params.wall.reverb_melt = FloatParam::new(
+        "Reverb Melt",
+        0.2,
+        FloatRange::Linear { min: 0.0, max: 1.0 },
+    );
+    press(&mut rig, &mut h, "UNDO 1");
+    let undone = rig.recorder.take();
+    assert_eq!(sets_of(&undone, "Reverb Follow"), [0.0]);
+    assert_eq!(sets_of(&undone, "Reverb Melt"), [melt_before]);
+    assert_eq!(rig.params.wall.patterns.bits(), before);
+    assert!(rig.state.history.is_empty());
+}
+
+#[test]
+fn a_preset_without_freeze_drops_a_pending_recatch() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    put(
+        &rig,
+        "Dry",
+        PluginKind::Fx,
+        &preset_with(&rig, &[("rv_freeze", 0.0)]),
+    );
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    rig.params.wall.request_recatch();
+    press(&mut rig, &mut h, "YOURS Dry");
+    assert!(!rig.params.wall.take_recatch());
+}
+
+#[test]
+fn a_preset_that_only_moves_patterns_marks_the_project_changed() {
+    let (mut rig, mut h) = open_menu(&["Steps"]);
+    rig.recorder.take();
+    press(&mut rig, &mut h, "YOURS Steps");
+    h.frame(rig.ui());
+    assert_one_nudge(&rig, "loading patterns");
+    // Saving, deleting and opening the menu change nothing in the project.
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "SAVE");
+    press(&mut rig, &mut h, "REPLACE");
+    press_delete(&mut rig, &mut h, "Steps");
+    press_delete(&mut rig, &mut h, "Steps");
+    assert!(rig.recorder.take().is_empty());
+}
+
+#[test]
+fn undoing_a_mutate_still_leaves_follow() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    press(&mut rig, &mut h, "MUTATE");
+    rig.params.wall.reverb_follow = BoolParam::new("Reverb Follow", true);
+    rig.recorder.take();
+    press(&mut rig, &mut h, "UNDO 1");
+    assert!(sets_of(&rig.recorder.take(), "Reverb Follow").is_empty());
+}
+
+#[test]
+fn the_folder_is_read_when_the_menu_opens_and_only_then() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    h.frame(rig.ui());
+    put_plain(&rig, &["Before"]);
+    toggle_menu(&mut rig, &mut h);
+    assert!(shows(&mut rig, &mut h, "YOURS Before"));
+    put_plain(&rig, &["While open"]);
+    assert!(!shows(&mut rig, &mut h, "YOURS While open"));
+    toggle_menu(&mut rig, &mut h);
+    toggle_menu(&mut rig, &mut h);
+    assert!(shows(&mut rig, &mut h, "YOURS While open"));
+}
+
+#[test]
+fn library_errors_are_shown_in_the_menu() {
+    // A file where the folder should be.
+    let spoil = |rig: &Rig| {
+        std::fs::remove_dir_all(&rig.dir.0).expect("remove");
+        std::fs::write(&rig.dir.0, "").expect("write");
+    };
+    let errors = |rig: &mut Rig, h: &mut Harness| {
+        let text = painted(rig, h);
+        let failed = text.iter().filter(|t| t.starts_with("Could not"));
+        failed.count()
+    };
+
+    // Saving fails: the folder was fine when the menu opened.
+    let (mut rig, mut h) = open_menu(&[]);
+    spoil(&rig);
+    assert_eq!(errors(&mut rig, &mut h), 0);
+    press(&mut rig, &mut h, "SAVE");
+    assert_eq!(errors(&mut rig, &mut h), 1);
+    assert_eq!(rig.state.preset, None);
+    std::fs::remove_file(&rig.dir.0).expect("remove");
+
+    // Reading the list fails.
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    spoil(&rig);
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    assert_eq!(errors(&mut rig, &mut h), 1);
+    std::fs::remove_file(&rig.dir.0).expect("remove");
+}
+
+#[test]
+fn a_preset_that_no_longer_loads_says_why() {
+    let (mut rig, mut h) = open_menu(&["Gone"]);
+    let file = rig.dir.0.join("Gone.fraility.json");
+    std::fs::write(&file, "{").expect("write");
+    rig.recorder.take();
+    press(&mut rig, &mut h, "YOURS Gone");
+    assert!(says(&mut rig, &mut h, "damaged or too big"));
+    assert_eq!(rig.state.menu, Some(Menu::Presets));
+    assert!(rig.recorder.take().is_empty());
+    assert!(rig.state.history.is_empty());
+    assert!(
+        !shows(&mut rig, &mut h, "YOURS Gone"),
+        "the list is read again"
+    );
+}
+
+#[test]
+fn without_a_folder_the_menu_says_presets_cannot_be_saved() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    rig.state = EditorState::default();
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    assert!(says(&mut rig, &mut h, "CANNOT BE SAVED"));
+    assert!(!shows(&mut rig, &mut h, "SAVE"));
+    press(&mut rig, &mut h, "Porch Light");
+    assert_eq!(rig.state.preset.as_deref(), Some("Porch Light"));
+}
+
+#[test]
+fn only_the_other_plugins_presets_say_where_they_are_from() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    put(&rig, "Ours", PluginKind::Fx, &preset_with(&rig, &[]));
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    let tags = |rig: &mut Rig, h: &mut Harness| {
+        let text = painted(rig, h);
+        text.iter().filter(|t| *t == "SYNTH" || *t == "FX").count()
+    };
+    assert_eq!(tags(&mut rig, &mut h), 0);
+    put(&rig, "Theirs", PluginKind::Synth, &preset_with(&rig, &[]));
+    toggle_menu(&mut rig, &mut h);
+    toggle_menu(&mut rig, &mut h);
+    assert_eq!(tags(&mut rig, &mut h), 1);
+}
+
+#[test]
+fn long_names_are_shortened_and_shown_in_full_in_the_tooltip() {
+    let name = "W".repeat(48);
+    let (mut rig, mut h) = open_menu(&[&name]);
+    assert!(!says(&mut rig, &mut h, &name), "too wide for its row");
+    let row = now(&mut rig, &mut h)
+        .button(&format!("YOURS {name}"))
+        .expect("row");
+    h.move_to(row.center());
+    for _ in 0..60 {
+        h.frame(rig.ui());
+    }
+    assert!(says(&mut rig, &mut h, &name), "tooltip");
+    press(&mut rig, &mut h, &format!("YOURS {name}"));
+    let away = EditorLayout::new(rig.source_w).chop.center();
+    h.move_to(away);
+    h.frame(rig.ui());
+    assert!(!says(&mut rig, &mut h, &name), "menu button and notice");
+    assert!(rig.state.overflowing().is_empty());
+}
+
+#[test]
+fn the_menu_fits_every_scale_and_scrolls() {
+    // The longest names there are.
+    let many: Vec<String> = (0..200)
+        .map(|i| format!("{i:03} {}", "W".repeat(44)))
+        .collect();
+    for count in [0, 1, 200] {
+        for source_w in [gui::SYNTH_SOURCE_W, gui::FX_SOURCE_W] {
+            let mut rig = Rig::new(source_w);
+            let names: Vec<&str> = many.iter().take(count).map(String::as_str).collect();
+            // Half from the other plugin, so their rows carry a tag too.
+            for (i, name) in names.iter().enumerate() {
+                let kind = [PluginKind::Fx, PluginKind::Synth][i % 2];
+                put(&rig, name, kind, &preset_with(&rig, &[]));
+            }
+            let design = rig.design();
+            let full = Rect::from_min_size(Pos2::ZERO, vec2(design.0 as f32, design.1 as f32));
+            for scale in SCALES {
+                rig.state = EditorState::with_preset_dir(Some(rig.dir.0.clone()));
+                let state = &mut rig.state;
+                let size = gui::scale::scaled_size(design, scale);
+                let mut h =
+                    Harness::scaled(size, scale as f32 / 100.0, |ctx| gui::build(ctx, state));
+                rig.state.menu = Some(Menu::Presets);
+                record_reach(&h.ctx);
+                h.frame(rig.ui());
+                let reach = now(&mut rig, &mut h);
+                let menu = reach.button("PRESET MENU").expect("menu");
+                assert!(full.contains_rect(menu), "{count} at {scale}: {menu:?}");
+                for (label, r) in &reach.buttons {
+                    if label.starts_with("YOURS ") || label == "SAVE" {
+                        assert!(menu.expand(0.5).contains_rect(*r), "{label}: {r:?}");
+                    }
+                }
+                assert!(reach.button("SAVE").is_some());
+                // No name is painted into the delete buttons or past them.
+                let buttons = reach.buttons.iter();
+                let delete = buttons
+                    .filter(|(l, _)| l.starts_with("DELETE "))
+                    .map(|(_, r)| r.left())
+                    .fold(f32::INFINITY, f32::min);
+                let rows = painted_at(&mut rig, &mut h);
+                let rows: Vec<_> = rows.iter().filter(|(t, _)| t.contains("WW")).collect();
+                assert_eq!(rows.is_empty(), count == 0);
+                for (text, r) in rows {
+                    assert!(r.right() <= delete + 0.5, "{scale}: {text} {r:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_list_scrolls_without_touching_the_knobs_below() {
+    let names: Vec<String> = (0..200).map(|i| format!("Preset {i:03}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (mut rig, mut h) = open_menu(&names);
+    let first = now(&mut rig, &mut h)
+        .button("YOURS Preset 000")
+        .expect("first row");
+    assert!(!shows(&mut rig, &mut h, "YOURS Preset 199"));
+    rig.recorder.take();
+    h.wheel(first.center(), -1000.0, rig.ui());
+    for _ in 0..60 {
+        h.frame(rig.ui());
+    }
+    assert!(shows(&mut rig, &mut h, "YOURS Preset 199"));
+    assert!(!shows(&mut rig, &mut h, "YOURS Preset 000"));
+    assert!(rig.recorder.take().is_empty());
+    press(&mut rig, &mut h, "YOURS Preset 199");
+    assert_eq!(rig.state.preset.as_deref(), Some("Preset 199"));
+}
+
+/// Fault: a scroll bar floating over the list took the clicks meant for the
+/// delete button, and moved the list.
+#[test]
+fn delete_works_beside_the_scroll_bar_of_a_long_list() {
+    let names: Vec<String> = (0..12).map(|i| format!("Preset {i:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (mut rig, mut h) = open_menu(&names);
+    pause(&mut rig, &mut h);
+    let reach = now(&mut rig, &mut h);
+    let first = reach.button("YOURS Preset 00").expect("first row");
+    let at = reach.button("DELETE Preset 01").expect("delete").center();
+    // The pointer rests there, so a floating bar would have widened.
+    for _ in 0..2 {
+        h.move_to(at);
+        pause(&mut rig, &mut h);
+        h.click(at, rig.ui());
+    }
+    let left = saved_names(&rig);
+    assert_eq!(left.len(), 11, "{left:?}");
+    assert!(!left.contains(&"Preset 01".to_owned()));
+    let after = now(&mut rig, &mut h).button("YOURS Preset 00");
+    assert_eq!(after, Some(first), "the list did not move");
+}
+
+#[test]
+fn a_double_click_does_not_confirm_a_delete() {
+    let (mut rig, mut h) = open_menu(&["One", "Three", "Two"]);
+    let at = now(&mut rig, &mut h)
+        .button("DELETE One")
+        .expect("delete")
+        .center();
+    h.double_click(at, rig.ui());
+    assert_eq!(saved_names(&rig).len(), 3, "double click");
+    h.double_click(at, rig.ui());
+    assert_eq!(saved_names(&rig).len(), 3, "four fast clicks");
+    assert!(says(&mut rig, &mut h, "DELETE?"), "still asking");
+    pause(&mut rig, &mut h);
+    h.click(at, rig.ui());
+    assert_eq!(saved_names(&rig), ["Three", "Two"]);
+}
+
+fn drive_param(value: f32) -> FloatParam {
+    let range = FloatRange::Linear { min: 0.0, max: 1.0 };
+    FloatParam::new("Dirt 1 Drive", value, range)
+}
+
+/// A rig that has just loaded a preset writing Drive, with the host not
+/// having applied it, and the menu open again.
+fn after_an_unapplied_load() -> (Rig, Harness) {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let values = [("d1_drive", 0.8)];
+    put(&rig, "Loud", PluginKind::Fx, &preset_with(&rig, &values));
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "YOURS Loud");
+    toggle_menu(&mut rig, &mut h);
+    (rig, h)
+}
+
+/// Presses SAVE under a new name and says whether a file was written.
+fn saves(rig: &mut Rig, h: &mut Harness) -> bool {
+    let before = saved_names(rig).len();
+    press(rig, h, "PRESET NAME");
+    h.type_text("Fresh", rig.ui());
+    press(rig, h, "SAVE");
+    saved_names(rig).len() > before
+}
+
+/// Fault: a bypassed plugin may not apply what a load wrote, and SAVE then
+/// stored the old knobs with the new patterns.
+#[test]
+fn a_save_before_the_loaded_preset_arrived_is_refused() {
+    let (mut rig, mut h) = after_an_unapplied_load();
+    assert!(!saves(&mut rig, &mut h));
+    assert!(says(&mut rig, &mut h, "has not reached the knobs"));
+    assert_eq!(rig.state.preset.as_deref(), Some("Loud"));
+    // Replacing is refused too.
+    press(&mut rig, &mut h, "PRESET NAME");
+    h.type_text("Loud", rig.ui());
+    let old = saved(&rig, "Loud");
+    press(&mut rig, &mut h, "SAVE");
+    assert!(!shows(&mut rig, &mut h, "REPLACE"));
+    assert_eq!(saved(&rig, "Loud"), old);
+
+    // Once audio runs, what the knobs hold is what is heard.
+    run_audio(&rig);
+    assert!(saves(&mut rig, &mut h));
+    assert!(!says(&mut rig, &mut h, "has not reached the knobs"));
+}
+
+#[test]
+fn a_save_is_not_refused_once_the_knob_has_moved() {
+    // The host applied the load; the user turned the knob back.
+    let (mut rig, mut h) = after_an_unapplied_load();
+    let old = rig.params.wall.dirt1.drive.value();
+    rig.params.wall.dirt1.drive = drive_param(0.8);
+    h.frame(rig.ui());
+    rig.params.wall.dirt1.drive = drive_param(old);
+    assert!(saves(&mut rig, &mut h));
+
+    // The load never arrived, but automation or the user moved the knob.
+    let (mut rig, mut h) = after_an_unapplied_load();
+    rig.params.wall.dirt1.drive = drive_param(0.55);
+    assert!(saves(&mut rig, &mut h));
+}
+
+#[test]
+fn a_factory_preset_that_has_not_arrived_refuses_a_save_too() {
+    let (mut rig, mut h) = open_menu(&[]);
+    press(&mut rig, &mut h, "Porch Light");
+    toggle_menu(&mut rig, &mut h);
+    assert!(!saves(&mut rig, &mut h));
+    run_audio(&rig);
+    assert!(saves(&mut rig, &mut h));
+}
+
+/// A value the param snaps to what it already holds never "arrives".
+#[test]
+fn a_value_that_changes_nothing_does_not_hold_a_save_back() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let values = [("rv_freeze", 0.3)];
+    put(&rig, "Odd", PluginKind::Fx, &preset_with(&rig, &values));
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "YOURS Odd");
+    toggle_menu(&mut rig, &mut h);
+    assert!(saves(&mut rig, &mut h));
+}
+
+#[test]
+fn the_replace_question_keeps_its_tag_with_a_long_name() {
+    let name = "Very long preset name, saved by the synth".to_owned() + " once";
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    put(&rig, &name, PluginKind::Synth, &preset_with(&rig, &[]));
+    let mut h = rig.harness();
+    toggle_menu(&mut rig, &mut h);
+    press(&mut rig, &mut h, "PRESET NAME");
+    h.type_text(&name, rig.ui());
+    press(&mut rig, &mut h, "SAVE");
+    let text = painted(&mut rig, &mut h);
+    let question = text
+        .iter()
+        .find(|t| t.starts_with("REPLACE \u{201c}"))
+        .expect("question");
+    assert!(question.ends_with("\u{201d} (SYNTH)?"), "{question}");
+    assert!(question.contains('\u{2026}'), "the name is shortened");
+}
+
+#[test]
+fn a_pasted_line_break_becomes_a_space() {
+    let (mut rig, mut h) = open_menu(&[]);
+    press(&mut rig, &mut h, "PRESET NAME");
+    h.paste("Night\nPad\t2\r\n", rig.ui());
+    press(&mut rig, &mut h, "SAVE");
+    assert_eq!(saved_names(&rig), ["Night Pad 2"]);
+}
+
+#[test]
+fn undoing_a_pattern_load_leaves_follow() {
+    let mut rig = Rig::new(gui::FX_SOURCE_W);
+    let mut h = rig.harness();
+    press(&mut rig, &mut h, "PRESETS ▾");
+    press(&mut rig, &mut h, "PATTERN Gate");
+    rig.params.wall.reverb_follow = BoolParam::new("Reverb Follow", true);
+    rig.recorder.take();
+    press(&mut rig, &mut h, "UNDO 1");
+    assert!(rig.state.history.is_empty());
+    assert!(sets_of(&rig.recorder.take(), "Reverb Follow").is_empty());
 }

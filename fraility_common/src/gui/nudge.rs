@@ -25,7 +25,7 @@ use std::sync::{Mutex, MutexGuard};
 
 /// Blocks the audio thread must publish after a write before the param is
 /// believed: the first may have been under way when the write was made.
-const SETTLE_BEATS: u32 = 2;
+pub(super) const SETTLE_BEATS: u32 = 2;
 
 /// A write to the switch that the param may not show yet.
 #[derive(Debug, Clone, Copy, PartialEq)]

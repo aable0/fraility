@@ -9,6 +9,7 @@ use fraility_common::gui::widgets::{
 };
 use fraility_common::gui::{self, EditorSpec, EditorState, EngineStatus};
 use fraility_common::presets::Voicing;
+use fraility_common::user_presets::PluginKind;
 use fraility_common::UiFeed;
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui::{vec2, Context, Ui};
@@ -34,6 +35,8 @@ pub fn draw(
         scale: &params.ui_scale,
         sidechain: None,
         preset_extra: &extra,
+        kind: PluginKind::Synth,
+        scratch: &|| Box::new(FrailitySynthParams::default()),
     };
     gui::draw(
         ctx,

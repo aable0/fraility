@@ -44,10 +44,11 @@ Source -> Dirt 1 -> Lush Reverb -> Texture -> Sculpt EQ -> Dirt 2 -> Chop Sequen
 - `migrate.rs`: loading projects saved by older versions: `LEGACY_PARAMS`, `APPENDED_ENUMS`.
 - `mutate.rs`: Mutate as a pure function of state, options and seed.
 - `audible.rs`: which params can be heard right now (dims controls, steers Mutate).
-- `history.rs`: 16-level undo for Mutate and preset loads, per A/B slot, not saved. It never restores Follow, and undoing a preset load leaves Melt too.
+- `history.rs`: 16-level undo for Mutate, pattern loads and preset loads, per A/B slot, not saved. It restores Follow only for the user's own presets, and undoing a factory preset load leaves Melt too.
 - `presets.rs`: the 18 factory presets (`FACTORY`), `load_preset` (which leaves `PLAYING_PARAMS`, Follow and Melt, as they are), `render`.
+- `user_presets.rs`: the user's own presets, one JSON file each (`Library`); older snapshots are converted through `migrate` on load. GUI thread only.
 - `formatters.rs`: value and string formatters. Every float param parses typed text through one of these, which refuse NaN and infinity.
-- `gui/`: the shared egui editor. `editor.rs` layout and stage panels, `chop.rs` sequencer strip, `widgets.rs` knobs and switches, `scope.rs`, `curves.rs` EQ and decay displays, `scale.rs` window scale and fit, `status.rs` Freeze state, `store.rs` `GuiParamStore`, `nudge.rs` marking the project changed, `theme.rs`, `texture.rs` panel grain, `testing.rs` headless test harness.
+- `gui/`: the shared egui editor. `editor.rs` layout and stage panels, `chop.rs` sequencer strip, `widgets.rs` knobs and switches, `scope.rs`, `curves.rs` EQ and decay displays, `scale.rs` window scale and fit, `status.rs` Freeze state, `preset_menu.rs` factory presets and the user's own, `store.rs` `GuiParamStore`, `nudge.rs` marking the project changed, `theme.rs`, `texture.rs` panel grain, `testing.rs` headless test harness.
 - `examples/render_presets.rs`: renders every factory preset to `target/demos/presets/`.
 
 `fraility_synth` and `fraility_fx`: the plugins. `lib.rs` holds the params struct, `filter_state`, `initialize`, `process`, `CLAP_ID` and `VST3_CLASS_ID`; `editor.rs` draws the Source panel; `main.rs` is the dev-only standalone.
@@ -75,6 +76,11 @@ Persisted with the project:
 - `editor-state`: the egui window size, reset to the base size on every open
 - `ui-scale`: the window scale, 75 to 200 %, applied when the editor reopens
 
+The user's own presets live outside the project, one `*.fraility.json` file each, shared by both plugins: `$XDG_DATA_HOME/fraility/presets` or `~/.local/share/fraility/presets` on Linux, `%APPDATA%\Fraility\Presets` on Windows. A file is `{"format":1,"plugin":"synth"|"fx","name":...,"snapshot":...}`, where the snapshot is the A/B `Snapshot` and migrates the same way. Files are untrusted: over 256 KiB, damaged or newer ones are left out and never written over, and values are clamped.
+
+- The editor reads the folder when the preset menu opens and writes it on a click, never per frame and never on the audio thread. `EditorState::with_preset_dir` injects the folder; a default `EditorState` has none, so tests cannot reach the user's.
+- A save is `Snapshot::capture` of the live state. It is refused while something the last preset load wrote has not reached its param (a bypassed plugin may not apply writes): until the param moves or two audio blocks have run. A load writes the params the plugin's presets can set (the wall, and the synth source in the synth), Follow and Melt included, and the patterns; the FX's Input Gain, Dry/Wet and Sidechain stay. A preset from the other plugin sets the shared wall params only, so an FX preset leaves the synth source alone whatever migration added to it.
+
 Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - nih-plug restores only the params a state contains. Every `LEGACY_PARAMS` row the state lacks gets its legacy value, the one that reproduces the old sound (new features load switched off).
 - A 0.1.0 `patterns` field (2 bits per step) becomes `steps`. A state with neither loads the 0.1.0 factory patterns.
@@ -99,7 +105,7 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - The melt keeps the wall's power: the new chord fades in over the Melt time and the old one leaves only as fast as the new one replaces its power. A make-up gain (at most 9 dB either way) matches the new chord to a reference loudness (`Reference`): that of the chord Freeze locked onto, or, when Freeze was pressed over a tail, that of the tail or the first new chord, whichever is louder. The first change fixes it until Freeze goes off, so the wall does not creep, and a chord out of the gain's reach sits lower or higher without moving it. One exception: a chord more than 12 dB above the reference shows that the reference was noise or a faint tail, not playing. It keeps its own loudness and becomes the reference. This is decided once, at its lock; until then it is turned down by up to 9 dB, and it comes up over the rest of the Melt time, at least 100 ms per dB. When both are done the roles swap and the old tank is cleared: one tank runs between changes.
 - A cue during a change ends it in 60 ms, then starts the next capture. A capture that was never audible, or is more than 20 dB below the reference, is dropped and the old chord stays. Freeze off keeps the newest audible chord as the live reverb, and the make-up gain returns to 1. A host `reset()` keeps the newest locked tank.
 - While Follow is on, Play Over has no effect. A layer still ringing at a cue fades out in 60 ms before its tank is reused.
-- A re-catch (`BlockInputs::recatch`) is Follow for one cue, whatever its loudness. `load_preset` asks for one when the preset has Freeze on (`WallParams::request_recatch`, a one-shot atomic that `process()` takes for one block). Freeze off clears it, and so does an armed Freeze locking. It survives a host reset.
+- A re-catch (`BlockInputs::recatch`) is Follow for one cue, whatever its loudness. `load_preset` asks for one when the preset has Freeze on (`WallParams::request_recatch`, a one-shot atomic that `process()` takes for one block). Freeze off clears it, and so does an armed Freeze locking. It survives a host reset. The user's own presets ask the same way (`presets::set_recatch`).
 - While Freeze and Follow are both on, the synth caps releases at 150 ms (`SynthParams::release_cap_ms`), so an old chord does not bleed into the next capture.
 
 ## Tests
@@ -112,12 +118,12 @@ Loading an old project (`Plugin::filter_state` calls `migrate::migrate_state`):
 - Param-ID stability: `wall.rs` `param_ids_are_stable` (the exact wall set), the synth's `param_ids_are_unique_and_stable` and the FX's `defaults_and_ids` (plugin IDs present, no duplicates), and `targets_cover_every_param_and_match_the_defaults`.
 - Migration: `migrate.rs` tests (a 0.1.0 state, version 1 and 2 snapshots, new state untouched) and `old_state_migrates_through_filter_state` in each plugin. `STATE_010` in `migrate.rs` and the saved-state fixtures under `tests/fixtures/` pin that saved projects keep loading.
 - Saved projects: `tests/saved_state.rs` in each plugin loads `tests/fixtures/state-0.2.0.json` through the plugin's own state filter and compares every parameter, step and A/B slot with `expected-0.2.0.json`; a param added since must load at its `LEGACY_PARAMS` value. The checker is shared in `fraility_common/tests/support/saved_state.rs`. The fixtures were generated from the 0.2.0 code; they are never edited, and each release adds a new pair.
-- Editor: `fraility_common/tests/editor.rs` and `editor_fits_every_scale_and_reaches_every_param` in each plugin: every scale and forced window size fits, every param is on screen with a tooltip, controls, A/B, Mutate, Undo and preset menus work.
+- Editor: `fraility_common/tests/editor.rs` and `editor_fits_every_scale_and_reaches_every_param` in each plugin: every scale and forced window size fits, every param is on screen with a tooltip, controls, A/B, Mutate, Undo and preset menus work, and saving, loading and deleting the user's own presets (in temp folders).
 - `fraility_dsp/examples/render_demos.rs` and `fraility_common/examples/render_presets.rs` write WAVs for listening; render_demos also checks for silence, clipping and clicks.
 
 ## Permanent IDs
 
-Renaming any of these breaks saved projects and automation.
+Renaming any of these breaks saved projects, automation or presets.
 
 Wall params (both plugins):
 - Dirt 1 and 2: `d1_analog d1_drive d1_digital d1_crush d1_mix d1_offset`, `d2_analog d2_drive d2_digital d2_crush d2_mix d2_offset`
@@ -133,6 +139,8 @@ FX only: `in_gain dry_wet sc_amount`
 
 Persisted fields: `steps ab editor-state ui-scale`
 
+User preset files: the suffix `.fraility.json` and the keys `format`, `plugin` (`synth` or `fx`), `name` and `snapshot`.
+
 Plugin IDs: synth `CLAP_ID = "com.fraility.synth"`, `VST3_CLASS_ID = *b"FrailitySynthPlg"`; FX `CLAP_ID = "com.fraility.fx"`, `VST3_CLASS_ID = *b"FrailityFxPlugin"`.
 
 Also permanent: enum variant `#[id]` strings and order, `StepMode` codes, the `Step::pack` bit layout.
@@ -141,6 +149,9 @@ Also permanent: enum variant `#[id]` strings and order, `StepMode` codes, the `S
 
 - Pattern edits, A/B switches and copies and the window scale are not params, and nih-plug has no call to mark the project changed (a TODO in `params/persist.rs`). After such an edit the editor writes Dirt 2 Stereo Offset's own value back (`gui/nudge.rs`), which can record an automation point on that switch if automation recording is armed; with the track in latch or write mode the gesture may start writing automation for it. REAPER 7.86 on Linux (VST3 and CLAP) then marks the project changed, unless nothing saved differs. Other hosts are untested.
 - Loading a Freeze preset over an already frozen tank keeps the old chord until the next chord is played: the re-catch needs a cue.
+- Undo of a Freeze preset load does not cancel its re-catch: the next chord still replaces the wall.
+- While the host applies no writes and runs no audio (a bypassed VST3, for example), saving a preset is refused after a preset load, also when that load was undone. It works again once audio runs.
+- The preset menu reads at most 1000 files from the preset folder.
 - The synth has no sidechain: nih-plug's VST3 `setBusArrangements` (pinned rev, `wrapper.rs` line 744) reads past the host's array for a plugin with an aux input and no main input. The FX keeps its 0.1 layout (no aux) as a second layout.
 - `1 Bar` and `2 Bars` are 4 and 8 quarter notes (`ChopRate::steps_per_beat`), whatever the time signature.
 - After a transport reset, the first Reverse or Smear step plays silence until the ring has audio.

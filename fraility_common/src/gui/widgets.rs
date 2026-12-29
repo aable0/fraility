@@ -16,8 +16,8 @@
 use super::theme::{self, lit_fill, mono, text_on_well, RAILING, RAILING_DIM, WELL};
 use nih_plug::prelude::{BoolParam, Param, ParamSetter};
 use nih_plug_egui::egui::{
-    pos2, vec2, Align2, Color32, Event, Id, Key, MouseWheelUnit, Pos2, Rect, Response, Sense,
-    Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    pos2, vec2, Align2, Color32, Event, FontId, Id, Key, MouseWheelUnit, Pos2, Rect, Response,
+    Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use std::f32::consts::PI;
 
@@ -266,6 +266,27 @@ impl<'a> Ctl<'a> {
 
 // ---------------------------------------------------------------------------
 // Captions and cells
+
+/// `text`, cut short with an ellipsis if it is wider than `width`.
+pub fn elide(ui: &Ui, text: &str, font: FontId, width: f32) -> String {
+    let fits = |t: String| {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(t, font.clone(), Color32::PLACEHOLDER);
+        galley.size().x <= width
+    };
+    if fits(text.to_owned()) {
+        return text.to_owned();
+    }
+    let mut cut = text.to_owned();
+    while cut.pop().is_some() {
+        let short = format!("{cut}\u{2026}");
+        if fits(short.clone()) {
+            return short;
+        }
+    }
+    String::new()
+}
 
 /// A caption plate as wide as its text (or `width`), charcoal with railing
 /// text: the "label tape" every caption sits on.

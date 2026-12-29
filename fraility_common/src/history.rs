@@ -7,7 +7,9 @@
 //! reverts the active slot's own actions: undoing in B never pours A's old
 //! state into B. Undo restores only the params the action could change
 //! (`restores`), so knobs no preset or Mutate touches (the FX's Input Gain,
-//! Dry/Wet and Sidechain) keep what the user set since.
+//! Dry/Wet and Sidechain) keep what the user set since. An entry can also
+//! leave out params its action never writes ([`History::record_keeping`]):
+//! Follow, except for the user's own presets, and Melt for factory ones.
 
 use crate::ab::{AbSlot, ParamStore, Snapshot};
 

@@ -15,6 +15,7 @@
 use super::chop::{sequencer, SeqLayout, SeqState};
 use super::curves::{decay_db, sculpt_db};
 use super::nudge::Nudge;
+use super::preset_menu::{self, menu_item, PresetMenu, COL_W, ITEM_H};
 use super::scale::{fit, UiScale, SCALES};
 use super::scope::{merge_columns, paint_peak, paint_scope, PX, SCOPE_READ};
 use super::status::{EngineStatus, FreezeState};
@@ -24,14 +25,15 @@ use super::theme::{
     self, mono, ACID, AMBER, BLEACH, CANVAS, CYAN, MAGENTA, RAILING, RAILING_DIM, SAGE, WELL,
 };
 use super::widgets::{
-    choice_cells, drag_number, flat_button, gr_meter, group, knob, knobs_w, labeled, mark, plate,
-    row, segmented, segmented_mapped, to_layer, toggle, Ctl, CAPTION_H, KNOB_CELL, SWITCH_H,
+    choice_cells, drag_number, elide, flat_button, gr_meter, group, knob, knobs_w, labeled, mark,
+    plate, row, segmented, segmented_mapped, to_layer, toggle, Ctl, CAPTION_H, KNOB_CELL, SWITCH_H,
 };
 use crate::ab::{AbSlot, ParamStore};
 use crate::audible::audible;
 use crate::history::History;
 use crate::mutate::{apply_mutation, MutateOptions, Section};
-use crate::presets::{load_preset, PresetGroup, Voicing, FACTORY, PLAYING_PARAMS};
+use crate::presets::{Voicing, FACTORY};
+use crate::user_presets::PluginKind;
 use crate::wall::{ids, DirtGroup, WallParams};
 use fraility_dsp::feed::{Column, UiFeed};
 use fraility_dsp::reverb::rt60_for_size;
@@ -42,6 +44,7 @@ use nih_plug_egui::egui::{
     Order, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder,
     Vec2,
 };
+use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
 // Pixel budget (points at 100 %)
@@ -198,9 +201,10 @@ pub struct EditorState {
     pub mutate: MutateOptions,
     pub menu: Option<Menu>,
     menu_anchor: [Rect; 2],
-    /// The last factory preset loaded, and a one-line notice.
-    pub preset: Option<&'static str>,
+    /// The name of the last preset loaded or saved, and a one-line notice.
+    pub preset: Option<String>,
     pub notice: String,
+    pub(super) presets: PresetMenu,
 }
 
 impl Default for EditorState {
@@ -222,11 +226,22 @@ impl Default for EditorState {
             menu_anchor: [Rect::NOTHING; 2],
             preset: None,
             notice: String::new(),
+            presets: PresetMenu::default(),
         }
     }
 }
 
 impl EditorState {
+    /// `dir` is where the user's own presets live: the plugins pass
+    /// [`crate::user_presets::Library::default_dir`], tests a temp folder.
+    /// The default has none, so it never touches the disk.
+    pub fn with_preset_dir(dir: Option<PathBuf>) -> Self {
+        Self {
+            presets: PresetMenu::new(dir),
+            ..Self::default()
+        }
+    }
+
     /// Panels whose contents spilled outside their frame in the last frame
     /// (layout regression check for tests).
     pub fn overflowing(&self) -> &[String] {
@@ -253,6 +268,11 @@ pub struct EditorSpec<'a> {
     /// The FX's sidechain amount (drawn in Mix Pocket).
     pub sidechain: Option<&'a FloatParam>,
     pub preset_extra: PresetExtra<'a>,
+    /// Which plugin this is, as saved in the user's presets.
+    pub kind: PluginKind,
+    /// A default instance of the plugin's params, for loading a preset from
+    /// an older version.
+    pub scratch: &'a dyn Fn() -> Box<dyn Params>,
 }
 
 /// The editor's `build` callback: theme and textures.
@@ -393,6 +413,7 @@ pub fn draw(
             }
             menus(ui, setter, state, spec, full);
         });
+    preset_menu::settle(ctx, state, spec.feed.heartbeat());
     state.overflow = overflow;
     let pointer_down = ctx.input(|i| i.pointer.any_down());
     nudge.flush(pointer_down, setter.raw_context);
@@ -613,8 +634,14 @@ fn top_bar(
     spilled |= child(ui, row1, |ui| {
         row(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-            let name = state.preset.unwrap_or("FACTORY PRESETS");
-            let label = format!("{} ▾", name.to_uppercase());
+            let name = state.preset.as_deref().unwrap_or("FACTORY PRESETS");
+            let name = name.to_uppercase();
+            let short = elide(ui, &name, mono(theme::TEXT_BODY), 164.0);
+            let label = format!("{short} ▾");
+            let mut tip = "Factory presets (Drones, Walls and Glitches) and your own. Loading one can be undone".to_owned();
+            if short != name {
+                tip = format!("{name}\n{tip}");
+            }
             let r = flat_button(
                 ui,
                 vec2(196.0, SWITCH_H + 4.0),
@@ -622,9 +649,7 @@ fn top_bar(
                 AMBER,
                 state.menu == Some(Menu::Presets),
             )
-            .on_hover_text(
-                "Factory presets: Drones, Walls and Glitches. Loading one can be undone",
-            );
+            .on_hover_text(tip);
             state.menu_anchor[0] = r.rect;
             if r.clicked() {
                 state.menu = match state.menu {
@@ -674,7 +699,7 @@ fn top_bar(
                 .on_hover_text(tip)
                 .clicked()
             {
-                let restores = undoable_ids(spec);
+                let restores = preset_ids(spec);
                 if let Some((label, moved)) = state
                     .history
                     .undo(active, &store(), |id| restores.contains(&id))
@@ -692,6 +717,7 @@ fn top_bar(
             } else {
                 state.notice.clone()
             };
+            let notice = elide(ui, &notice, mono(theme::TEXT_CAPTION), 194.0);
             plate(ui, &notice, Some(200.0), AMBER);
         });
     });
@@ -702,9 +728,12 @@ fn top_bar(
                 .on_hover_text("Nudge the unlocked sections: circuits, drives, reverb, textures, EQ and a few steps. Only changes you can hear")
                 .clicked()
             {
-                state
-                    .history
-                    .record("MUTATE", wall.ab.active(), &store());
+                state.history.record_keeping(
+                    "MUTATE",
+                    wall.ab.active(),
+                    &store(),
+                    &[ids::RV_FOLLOW],
+                );
                 if apply_mutation(wall, &store(), &state.mutate, seed_from_clock()) {
                     nudge.mark();
                 }
@@ -774,23 +803,29 @@ fn top_bar(
     spilled.then(|| "TOP BAR".to_owned())
 }
 
-/// The params Undo puts back: everything a preset or Mutate can write (the
-/// wall and the plugin's preset extras). Others, such as the FX's Input
-/// Gain and Dry/Wet, keep what the user set since; so does Follow, which
-/// neither writes. Allocates (on click).
-fn undoable_ids(spec: &EditorSpec) -> Vec<&'static str> {
-    let any = FACTORY.first().map(|p| (p.voicing)());
+/// The params a preset can set here, and Undo can put back: the wall and
+/// the plugin's preset extras. Others, such as the FX's Input Gain and
+/// Dry/Wet, are never touched. Allocates (on click).
+pub(super) fn preset_ids(spec: &EditorSpec) -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = spec
         .wall
         .targets(&spec.wall.engine_params())
         .into_iter()
         .map(|(id, _)| id)
-        .filter(|id| *id != ids::RV_FOLLOW)
         .collect();
-    if let Some(v) = any {
-        ids.extend((spec.preset_extra)(&v).into_iter().map(|(id, _)| id));
-    }
+    ids.extend(extra_ids(spec));
     ids
+}
+
+/// The plugin's own params that presets set (the synth's source).
+pub(super) fn extra_ids(spec: &EditorSpec) -> Vec<&'static str> {
+    let Some(v) = FACTORY.first().map(|p| (p.voicing)()) else {
+        return Vec::new();
+    };
+    (spec.preset_extra)(&v)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -807,22 +842,22 @@ fn menus(
         return;
     };
     if ui.input(|i| i.key_pressed(Key::Escape)) {
-        state.menu = None;
+        // A question in the preset menu goes first.
+        if menu != Menu::Presets || !state.presets.cancel() {
+            state.menu = None;
+        }
         return;
     }
-    let wall = spec.wall;
-    let nudge = spec.scale.nudge();
-    let store = || GuiParamStore::new(setter.raw_context, spec.params, &wall.patterns, nudge);
-    const ITEM_H: f32 = 20.0;
-    const COL_W: f32 = 176.0;
-    let (anchor, cols, rows) = match menu {
-        Menu::Presets => (state.menu_anchor[0], 3, 6),
-        Menu::Patterns => (state.menu_anchor[1], 1, PATTERN_PRESETS.len()),
+    let (anchor, size) = match menu {
+        Menu::Presets => (state.menu_anchor[0], preset_menu::SIZE),
+        Menu::Patterns => (
+            state.menu_anchor[1],
+            vec2(
+                COL_W + 8.0,
+                ITEM_H * (PATTERN_PRESETS.len() as f32 + 1.0) + 8.0,
+            ),
+        ),
     };
-    let size = vec2(
-        COL_W * cols as f32 + 8.0,
-        ITEM_H * (rows as f32 + 1.0) + 8.0,
-    );
     let mut min = pos2(anchor.left(), anchor.bottom() + 2.0);
     if min.y + size.y > full.bottom() {
         min.y = anchor.top() - 2.0 - size.y;
@@ -840,109 +875,57 @@ fn menus(
     painter.rect_filled(rect, 0.0, WELL);
     painter.rect_stroke(rect, 0.0, theme::rail(), StrokeKind::Inside);
 
-    let mut chosen: Option<usize> = None;
-    let mut item = |ui: &mut Ui, r: Rect, i: usize, text: &str, help: &str, color: Color32| {
-        let resp = ui
-            .interact(r, Id::new(("fraility-menu-item", i)), Sense::click())
-            .on_hover_text(help);
-        let painter = ui.painter();
-        if resp.hovered() {
-            painter.rect_filled(r, 0.0, theme::lit_fill(color));
-        }
-        painter.text(
-            pos2(r.left() + 6.0, r.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            mono(theme::TEXT_BODY),
-            if resp.hovered() { WELL } else { RAILING },
-        );
-        if resp.clicked() {
-            chosen = Some(i);
-        }
-    };
     match menu {
-        Menu::Presets => {
-            for (c, g) in PresetGroup::ALL.iter().enumerate() {
-                let x = rect.left() + 4.0 + c as f32 * COL_W;
-                ui.painter().text(
-                    pos2(x + 6.0, rect.top() + 4.0 + ITEM_H / 2.0),
-                    Align2::LEFT_CENTER,
-                    g.name(),
-                    mono(theme::TEXT_CAPTION),
-                    AMBER,
-                );
-                for (r, (i, p)) in FACTORY
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| p.group == *g)
-                    .enumerate()
-                {
-                    let y = rect.top() + 4.0 + ITEM_H * (r as f32 + 1.0);
-                    let cell = Rect::from_min_size(pos2(x, y), vec2(COL_W - 4.0, ITEM_H));
-                    mark(ui, p.name, cell);
-                    let color = [ACID, CYAN, MAGENTA][c % 3];
-                    item(ui, cell, i, p.name, p.note, color);
-                }
-            }
-            if let Some(p) = chosen.and_then(|i| FACTORY.get(i)) {
-                let s = store();
-                state.history.record_keeping(
-                    &format!("PRESET {}", p.name.to_uppercase()),
-                    wall.ab.active(),
-                    &s,
-                    &PLAYING_PARAMS,
-                );
-                let extra = (spec.preset_extra)(&(p.voicing)());
-                if load_preset(p, wall, &s, &extra) {
-                    nudge.mark();
-                }
-                state.preset = Some(p.name);
-                state.notice = format!("LOADED {}", p.name.to_uppercase());
-                state.menu = None;
-            }
-        }
-        Menu::Patterns => {
-            ui.painter().text(
-                pos2(rect.left() + 10.0, rect.top() + 4.0 + ITEM_H / 2.0),
-                Align2::LEFT_CENTER,
-                "INTO THE ACTIVE PATTERN",
-                mono(theme::TEXT_CAPTION),
-                AMBER,
-            );
-            for (i, p) in PATTERN_PRESETS.iter().enumerate() {
-                let y = rect.top() + 4.0 + ITEM_H * (i as f32 + 1.0);
-                let cell =
-                    Rect::from_min_size(pos2(rect.left() + 4.0, y), vec2(COL_W - 4.0, ITEM_H));
-                mark(ui, &format!("PATTERN {}", p.name), cell);
-                item(
-                    ui,
-                    cell,
-                    i,
-                    p.name,
-                    "Load this pattern into the active slot (undoable)",
-                    AMBER,
-                );
-            }
-            if let Some(p) = chosen.and_then(|i| PATTERN_PRESETS.get(i)) {
-                let s = store();
-                state.history.record(
-                    &format!("PATTERN {}", p.name.to_uppercase()),
-                    wall.ab.active(),
-                    &s,
-                );
-                if s.patterns().set_pattern(wall.active_slot(), &p.steps) {
-                    nudge.mark();
-                }
-                state.notice = format!("PATTERN {}", p.name.to_uppercase());
-                state.menu = None;
-            }
-        }
+        Menu::Presets => preset_menu::show(ui, setter, state, spec, rect),
+        Menu::Patterns => pattern_menu(ui, setter, state, spec, rect),
     }
     // A press outside the menu and its button closes it.
     let (pressed, pos) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
     let pos = to_layer(ui, pos);
     let anchor_hit = pos.is_some_and(|p| anchor.contains(p));
     if pressed && !anchor_hit && pos.is_some_and(|p| !rect.contains(p)) {
+        state.menu = None;
+    }
+}
+
+fn pattern_menu(
+    ui: &mut Ui,
+    setter: &ParamSetter,
+    state: &mut EditorState,
+    spec: &EditorSpec,
+    rect: Rect,
+) {
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.top() + 4.0 + ITEM_H / 2.0),
+        Align2::LEFT_CENTER,
+        "INTO THE ACTIVE PATTERN",
+        mono(theme::TEXT_CAPTION),
+        AMBER,
+    );
+    let mut chosen = None;
+    for (i, p) in PATTERN_PRESETS.iter().enumerate() {
+        let y = rect.top() + 4.0 + ITEM_H * (i as f32 + 1.0);
+        let cell = Rect::from_min_size(pos2(rect.left() + 4.0, y), vec2(COL_W - 4.0, ITEM_H));
+        mark(ui, &format!("PATTERN {}", p.name), cell);
+        let help = "Load this pattern into the active slot (undoable)";
+        if menu_item(ui, cell, ("fraility-pattern", i), p.name, help, AMBER) {
+            chosen = Some(p);
+        }
+    }
+    if let Some(p) = chosen {
+        let wall = spec.wall;
+        let nudge = spec.scale.nudge();
+        let store = GuiParamStore::new(setter.raw_context, spec.params, &wall.patterns, nudge);
+        state.history.record_keeping(
+            &format!("PATTERN {}", p.name.to_uppercase()),
+            wall.ab.active(),
+            &store,
+            &[ids::RV_FOLLOW],
+        );
+        if store.patterns().set_pattern(wall.active_slot(), &p.steps) {
+            nudge.mark();
+        }
+        state.notice = format!("PATTERN {}", p.name.to_uppercase());
         state.menu = None;
     }
 }

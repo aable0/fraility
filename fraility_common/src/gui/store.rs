@@ -4,6 +4,7 @@ use super::nudge::Nudge;
 use crate::ab::ParamStore;
 use crate::patterns::PatternBank;
 use nih_plug::prelude::{GuiContext, ParamPtr, Params};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// Writes parameters as host-visible gestures (begin/set/end), so A/B and
@@ -13,6 +14,7 @@ pub struct GuiParamStore<'a> {
     map: Vec<(String, ParamPtr)>,
     patterns: &'a PatternBank,
     nudge: &'a Nudge,
+    changes: RefCell<Vec<(ParamPtr, f32)>>,
 }
 
 impl<'a> GuiParamStore<'a> {
@@ -33,7 +35,14 @@ impl<'a> GuiParamStore<'a> {
                 .collect(),
             patterns,
             nudge,
+            changes: RefCell::default(),
         }
+    }
+
+    /// The params written that should now change, each with the value it had:
+    /// the host may apply a write later, or never.
+    pub(super) fn take_changes(&self) -> Vec<(ParamPtr, f32)> {
+        self.changes.take()
     }
 }
 
@@ -54,8 +63,18 @@ impl ParamStore for GuiParamStore<'_> {
         let ptr = *ptr;
         // SAFETY: as above; the GuiContext methods are made for this use.
         unsafe {
-            if ptr.unmodulated_normalized_value() == normalized {
+            let before = ptr.unmodulated_normalized_value();
+            if before == normalized {
                 return;
+            }
+            // A value that snaps to the present one changes nothing.
+            let snapped = match ptr {
+                // `ParamPtr`'s previews leave a switch's value as it is.
+                ParamPtr::BoolParam(_) => f32::from(normalized > 0.5),
+                _ => ptr.preview_normalized(ptr.preview_plain(normalized)),
+            };
+            if snapped != before {
+                self.changes.borrow_mut().push((ptr, before));
             }
             self.context.raw_begin_set_parameter(ptr);
             self.context.raw_set_parameter_normalized(ptr, normalized);

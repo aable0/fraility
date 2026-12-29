@@ -6,7 +6,8 @@
 //! synth also writes its own params, the FX keeps its Input Gain, Dry/Wet
 //! and Sidechain. Follow and Melt are playing controls ([`PLAYING_PARAMS`]):
 //! both plugins keep them too. A load is recorded in the editor's undo
-//! history like Mutate.
+//! history like Mutate. The user's own presets ([`crate::user_presets`]) do
+//! set Follow and Melt.
 //!
 //! Freeze presets load with Freeze on over an empty tank: Freeze is armed,
 //! so the first chord fills the tank and then locks. A tank that is already
@@ -62,7 +63,8 @@ pub struct FactoryPreset {
 }
 
 /// Wall params that say how the user is playing, not what the preset sounds
-/// like: loading a preset leaves them, and so does undoing that load.
+/// like: loading a factory preset leaves them, and so does undoing that
+/// load.
 pub const PLAYING_PARAMS: [&str; 2] = [ids::RV_FOLLOW, ids::RV_MELT];
 
 /// Writes the preset's wall params (all but [`PLAYING_PARAMS`]) and patterns,
@@ -88,14 +90,20 @@ pub fn load_preset(
     for (slot, pattern) in PatternSlot::ALL.iter().zip(v.engine.chop.patterns) {
         moved |= store.patterns().set_pattern(*slot, &pattern);
     }
-    // The host may apply the writes above after the audio thread has taken
-    // the request (CLAP queues them); the engine keeps it pending until then.
-    if v.engine.reverb.freeze {
+    set_recatch(wall, v.engine.reverb.freeze);
+    moved
+}
+
+/// Call after a preset's params are written: with Freeze on, a tank that is
+/// already frozen catches the next chord.
+pub(crate) fn set_recatch(wall: &WallParams, freeze: bool) {
+    // The host may apply the writes after the audio thread has taken the
+    // request (CLAP queues them); the engine keeps it pending until then.
+    if freeze {
         wall.request_recatch();
     } else {
         wall.cancel_recatch();
     }
-    moved
 }
 
 // ---------------------------------------------------------------------------
